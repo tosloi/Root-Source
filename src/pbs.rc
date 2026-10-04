@@ -1,0 +1,7 @@
+101 ICON "../assets/root.ico"
+201 RCDATA "../assets/fonts/Poppins-Regular.ttf"
+202 RCDATA "../assets/fonts/Poppins-Bold.ttf"
+203 RCDATA "../assets/fonts/Poppins-SemiBold.ttf"
+301 RCDATA "report/report.html"
+
+302 RCDATA "../assets/summer-oak.rgba"

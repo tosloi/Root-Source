@@ -1,0 +1,25 @@
+# Build outputs
+build/
+bin/
+obj/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Scratch and test scratch
+scratch/
+backups/
+outputs/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Blender auto-backups
+*.blend1
+
+# Session files
+*session*.exe
+PRIVATE_SESSION*.json

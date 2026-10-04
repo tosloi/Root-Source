@@ -1,0 +1,813 @@
+#include "scanner/ModScanner.hpp"
+#include "scanner/SignatureMatcher.hpp"
+#include "scanner/UserSignatures.hpp"
+#include "scanner/ObfuscatorMarkers.hpp"
+#include <Windows.h>
+#include <shellapi.h>
+#include <psapi.h>
+#pragma comment(lib,"psapi.lib")
+#include <bcrypt.h>
+#pragma comment(lib,"bcrypt.lib")
+#include <miniz.h>
+#include <fstream>
+#include <set>
+#include <stdexcept>
+#include <map>
+#include <sstream>
+
+namespace scanner {
+namespace {
+std::wstring Wide(const std::string& s) {
+    int size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0);
+    std::wstring w(size,0);MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),w.data(),size);return w;
+}
+std::string Utf8(const std::filesystem::path& p) {auto s=p.u8string();return {s.begin(),s.end()};}
+std::string Sha256(const std::string& data) {
+    BCRYPT_ALG_HANDLE algorithm{};
+    if(BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return {};
+    unsigned char digest[32]{};
+    auto status=BCryptHash(algorithm,nullptr,0,reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),static_cast<ULONG>(data.size()),digest,32);
+    BCryptCloseAlgorithmProvider(algorithm,0);
+    if(status<0)return {};
+    const char* digits="0123456789abcdef";std::string hash;
+    for(auto c:digest){hash+=digits[c>>4];hash+=digits[c&15];}return hash;
+}
+struct ClassInfo { std::vector<std::string> strings,names; };
+ClassInfo ParseClass(const std::string& bytes) {
+    size_t offset=0;
+    auto read=[&](size_t n)->uint32_t {
+        if(n>4||n>bytes.size()-offset)throw std::runtime_error("Truncated class");
+        uint32_t v=0;while(n--)v=(v<<8)|static_cast<unsigned char>(bytes[offset++]);return v;
+    };
+    auto skip=[&](size_t n){if(n>bytes.size()-offset)throw std::runtime_error("Truncated class");offset+=n;};
+    if(read(4)!=0xCAFEBABE)throw std::runtime_error("Invalid class magic");
+    skip(4);auto count=read(2);std::vector<std::string> pool(count);ClassInfo info;
+    for(uint32_t i=1;i<count;++i) {
+        auto tag=read(1);
+        switch(tag) {
+            case 1: {auto n=read(2);if(n>bytes.size()-offset)throw std::runtime_error("Invalid UTF8 length");pool[i]=bytes.substr(offset,n);info.strings.push_back(pool[i]);skip(n);break;}
+            case 3:case 4:case 9:case 10:case 11:case 12:case 17:case 18:skip(4);break;
+            case 5:case 6:skip(8);++i;break;
+            case 7:case 8:case 16:case 19:case 20:skip(2);break;
+            case 15:skip(3);break;
+            default:throw std::runtime_error("Unsupported class constant");
+        }
+    }
+    skip(6);skip(read(2)*2);
+    auto attributes=[&]{auto n=read(2);while(n--){skip(2);auto length=read(4);skip(length);}};
+    for(int section=0;section<2;++section) {
+        auto n=read(2);while(n--) {
+            auto flags=read(2),name=read(2);skip(2);
+            if(name>=pool.size())throw std::runtime_error("Invalid member name");
+            if(!(flags&0x1000) && !pool[name].empty() && pool[name][0]!='<')info.names.push_back(pool[name]);
+            attributes();
+        }
+    }
+    attributes();
+    return info;
+}
+struct Zip {
+    mz_zip_archive zip{};bool open{};
+    explicit Zip(const std::string& data) {open=mz_zip_reader_init_mem(&zip,data.data(),data.size(),0)!=0;}
+    ~Zip(){if(open)mz_zip_reader_end(&zip);}
+};
+struct Analyzer {
+    ScanSummary& summary;const std::atomic<bool>& cancel;
+    SignatureMatcher matcher;
+    size_t budget=512*1024*1024,inputBudget=256*1024*1024,archives=0,classes=0,skipped=0;
+    Analyzer(ScanSummary& s,const std::atomic<bool>& c):summary(s),cancel(c) {
+        for(size_t i=0;i<UserSignatures.size();++i)matcher.Add(UserSignatures[i],static_cast<int>(i));
+        matcher.Build();
+    }
+    void Finding(const std::string& file,const std::string& message,const std::string& evidence,Severity severity,const std::string& hash) {
+        Detection d;d.message=message;d.evidence=evidence;d.sourceFile=file;d.severity=severity;d.hits=1;
+        d.fileHash=hash;summary.detections.push_back(std::move(d));
+    }
+    void Archive(const std::string& data,const std::string& path,unsigned depth,bool requireMetadata) {
+        if(cancel||archives>=512){++skipped;return;}
+        Zip archive(data);
+        if(!archive.open){summary.notes.push_back("Unreadable mod archive: "+path);++skipped;return;}
+        const auto total=mz_zip_reader_get_num_files(&archive.zip);
+        if(total>30000){summary.notes.push_back("Mod archive entry limit exceeded: "+path);++skipped;return;}
+        if(requireMetadata) {
+            bool mod=false;
+            for(auto name:{"fabric.mod.json","quilt.mod.json","META-INF/mods.toml","META-INF/neoforge.mods.toml","mcmod.info"})
+                if(mz_zip_reader_locate_file(&archive.zip,name,nullptr,0)>=0)mod=true;
+            if(!mod)return;
+        }
+        ++archives;
+        const auto hash=Sha256(data);
+        size_t memberCount=0,shortMembers=0,classCount=0,shortClasses=0;
+        std::string shortEvidence;
+        std::map<int,std::string> matches;
+        std::map<std::string,std::string> markers;
+        size_t networkClasses=0,capabilityFindings=0;
+        bool hasEmbeddedNative = false;
+        std::string embeddedNativeName;
+        bool hasEmbeddedMod = false;
+        std::string embeddedModName;
+        bool hasMapperClass = false;
+        std::string mapperClassEvidence;
+        auto lower=[](std::string value){for(auto& c:value)if(c>='A'&&c<='Z')c+=32;return value;};
+        for(mz_uint i=0;i<total&&!cancel;++i) {
+            mz_zip_archive_file_stat stat{};
+            if(!mz_zip_reader_file_stat(&archive.zip,i,&stat)){++skipped;continue;}
+            std::string name=stat.m_filename;
+            std::string lowerName = lower(name);
+            const bool isClass=name.ends_with(".class"),isJar=name.ends_with(".jar");
+            const bool isManifest=lowerName=="meta-inf/manifest.mf";
+            const bool isJson=lowerName=="fabric.mod.json"||name.ends_with(".mixins.json")||name.ends_with("mixin.json");
+            const bool isDll=name.ends_with(".dll");
+            const bool isPotentialDisguised = !isClass && !isJar && !isManifest && !isJson &&
+                (name.ends_with(".bin") || name.ends_with(".dat") || name.ends_with(".so") || name.ends_with(".tmp") ||
+                 lowerName.find("native") != std::string::npos || lowerName.find("payload") != std::string::npos ||
+                 lowerName.find("mapper") != std::string::npos || lowerName.find("inject") != std::string::npos);
+
+            if(!isClass && !isJar && !isManifest && !isJson && !isDll && !isPotentialDisguised) continue;
+            const size_t limit=isJar?32*1024*1024:8*1024*1024;
+            if(stat.m_uncomp_size>limit||stat.m_uncomp_size>budget||stat.m_is_encrypted){++skipped;continue;}
+            budget-=static_cast<size_t>(stat.m_uncomp_size);
+            std::string bytes(static_cast<size_t>(stat.m_uncomp_size),'\0');
+            if(!mz_zip_reader_extract_to_mem(&archive.zip,i,bytes.data(),bytes.size(),0)){++skipped;continue;}
+
+            if(isDll || isPotentialDisguised) {
+                bool isPe = false;
+                if (bytes.size() >= 64 && bytes[0] == 'M' && bytes[1] == 'Z') {
+                    uint32_t e_lfanew = *reinterpret_cast<const uint32_t*>(bytes.data() + 0x3C);
+                    if (e_lfanew + 4 <= bytes.size() && bytes[e_lfanew] == 'P' && bytes[e_lfanew + 1] == 'E' &&
+                        bytes[e_lfanew + 2] == '\0' && bytes[e_lfanew + 3] == '\0') {
+                        isPe = true;
+                    }
+                }
+                bool isNestedArchive = (bytes.size() >= 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3 && bytes[3] == 4);
+
+                if (isNestedArchive && !isJar && (name.ends_with(".dat") || name.ends_with(".bin") || name.ends_with(".tmp"))) {
+                    Finding(path, "Disguised Mod Archive in Mod: " + name,
+                            "Mod contains nested zip/JAR archive disguised with '" + name + "' extension.", Severity::Detect, hash);
+                    hasEmbeddedMod = true;
+                    if (embeddedModName.empty()) embeddedModName = name;
+                    if (depth < 2) Archive(bytes, path + "!" + name, depth + 1, false);
+                    continue;
+                }
+
+                if (isDll || isPe) {
+                    std::string lowerDllName = lower(name);
+                    bool isBenignNative = false;
+                    static const char* const kBenignDllTokens[] = {
+                        "speex", "libspeex", "opus", "libopus", "rnnoise", "soundtouch",
+                        "voicechat", "plasmo", "discord", "sqlite", "jna", "jnidispatch",
+                        "jinput", "lwjgl", "jemalloc", "openal", "glfw", "tritonus",
+                        "webp", "avif", "freetype", "oshi", "jffi", "pty4j", "winpty",
+                        "simplevoicechat", "plasmovoice", "audioplayer", "authlib", "lz4",
+                        "zstd", "snappy", "sqlitejdbc"
+                    };
+                    for (const auto* ben : kBenignDllTokens) {
+                        if (lowerDllName.find(ben) != std::string::npos) { isBenignNative = true; break; }
+                    }
+                    if (!isBenignNative) {
+                        hasEmbeddedNative = true;
+                        if (embeddedNativeName.empty()) embeddedNativeName = name;
+
+                        std::string lowerDllBytes = lower(bytes);
+                        static const char* const kDllCheatSigs[] = {
+                            "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy",
+                            "kuraclient", "ravenbplus", "doomsday", "autoclicker", "aimassist",
+                            "crystalaura", "silentaim", "killaura", "velocityspoof", "reachadjust",
+                            "agent_onattach", "jni_getcreatedjavavms", "keyauth", "eauth",
+                            "attachcurrentthread", "jvm_defineclass", "freelibraryandexitthread",
+                            "bloom", "bloomclient", "dragonite", "dragoniteclient", "mapper.dll", "javainjector", "pemapper"
+                        };
+                        bool hasCheat = false;
+                        std::string cheatSig;
+                        for (const auto* sig : kDllCheatSigs) {
+                            if (lowerDllBytes.find(sig) != std::string::npos || lowerDllName.find(sig) != std::string::npos) {
+                                hasCheat = true;
+                                cheatSig = sig;
+                                break;
+                            }
+                        }
+
+                        if (!isDll && isPe) {
+                            Finding(path, "Disguised Native PE Binary in Mod: " + name,
+                                    "Mod archive contains embedded native Windows PE executable/DLL disguised as '" + name + "'.",
+                                    Severity::Detect, hash);
+                        }
+
+                        if (hasCheat) {
+                            Finding(path, "Embedded Native Cheat DLL in Mod: " + name,
+                                    "Mod archive contains embedded native DLL '" + name + "' with cheat signature: " + cheatSig,
+                                    Severity::Detect, hash);
+                        } else {
+                            Finding(path, "Embedded Native DLL in Mod (review): " + name,
+                                    "Mod archive contains embedded unverified native DLL '" + name + "' (potential native execution/injection).",
+                                    Severity::Suspicious, hash);
+                        }
+                    }
+                    continue;
+                }
+                if (isPotentialDisguised) continue;
+            }
+            if(isJson) {
+                if(bytes.find("com.arctic.yourmod")!=std::string::npos)
+                    Finding(path,"Detected mod ghost client: Arctic","Mod config references Arctic ghost client package: com.arctic.yourmod",Severity::Detect,hash);
+                if(bytes.find("me.foksha.whoami")!=std::string::npos)
+                    Finding(path,"Detected mod ghost client: Whoami","Mod config references Whoami ghost client package: me.foksha.whoami",Severity::Detect,hash);
+                if(bytes.find("dev.isxander.debugify.client.modzik")!=std::string::npos)
+                    Finding(path,"Detected mod ghost client: Modzik backdoor","Mod config references Modzik backdoor package",Severity::Detect,hash);
+                if(bytes.find("MinecraftClientDoAttackFriendsMixin")!=std::string::npos||
+                   bytes.find("MinecraftClientDoAttackMixin")!=std::string::npos)
+                    Finding(path,"Suspicious combat attack mixin injection",name+" injects attack hooks into MinecraftClient",Severity::Detect,hash);
+                continue;
+            }
+            if(isManifest) {
+                std::istringstream lines(bytes);std::string line,unfolded;
+                while(std::getline(lines,line)) {
+                    if(!line.empty()&&line.back()=='\r')line.pop_back();
+                    if(line.starts_with(" "))unfolded+=line.substr(1);else unfolded+='\n'+line;
+                }
+                std::istringstream entries(unfolded);
+                while(std::getline(entries,line)) {
+                    auto colon=line.find(':');if(colon==std::string::npos)continue;
+                    auto key=lower(line.substr(0,colon)),value=line.substr(colon+1);
+                    value.erase(0,value.find_first_not_of(" \t"));
+                    if(key=="premain-class"||key=="agent-class"||key=="boot-class-path"||
+                        ((key=="can-redefine-classes"||key=="can-retransform-classes"||key=="can-set-native-method-prefix")&&lower(value)=="true")) {
+                        std::string lowerVal = lower(value);
+                        std::string lowerPath = lower(path);
+                        static const char* const kBenignModOrLibSubstrings[] = {
+                            "fabric-language-kotlin", "kotlin", "kotlinx", "jetbrains",
+                            "spongepowered", "architectury", "fabric-loader", "forge", "neoforge",
+                            "bytebuddy", "javassist", "caffeinemc", "sodium", "iris", "modmenu"
+                        };
+                        bool isBenign = false;
+                        for (const auto* s : kBenignModOrLibSubstrings) {
+                            if (lowerPath.find(s) != std::string::npos) { isBenign = true; break; }
+                        }
+                        if (key == "boot-class-path" && (lowerVal == "." || lowerVal.empty())) isBenign = true;
+                        static const char* const kBenignAgentPrefixes[] = {
+                            "net.fabricmc", "net/fabricmc",
+                            "org.spongepowered", "org/spongepowered",
+                            "com.mojang", "com/mojang",
+                            "net.minecraft", "net/minecraft",
+                            "net.neoforged", "net/neoforged",
+                            "cpw.mods.fml", "cpw/mods/fml",
+                            "org.lwjgl", "org/lwjgl",
+                            "org.jetbrains", "org/jetbrains",
+                            "kotlin", "com.google"
+                        };
+                        for (const auto* pfx : kBenignAgentPrefixes) {
+                            if (lowerVal.starts_with(pfx)) { isBenign = true; break; }
+                        }
+                        if (!isBenign) {
+                            Finding(path,"Java agent capability in manifest",line+"; capability declaration does not show that an agent was used.",Severity::Warning,hash);
+                        }
+                    }
+                }
+                continue;
+            }
+            if(isJar) {
+                hasEmbeddedMod = true;
+                if (embeddedModName.empty()) embeddedModName = name;
+                if(depth<2)Archive(bytes,path+"!"+name,depth+1,false);else ++skipped;
+                continue;
+            }
+            try {
+                auto info=ParseClass(bytes);++classes;++classCount;
+                auto simple=name.substr(name.find_last_of('/')==std::string::npos?0:name.find_last_of('/')+1);
+                simple.resize(simple.size()-6);
+                if(simple.size()<=2 && simple!="R") {++shortClasses;if(shortEvidence.size()<400)shortEvidence+=name+"; ";}
+                for(const auto& member:info.names){++memberCount;if(member.size()<=2)++shortMembers;}
+
+                // 1. Direct ghost client class check
+                if(name.find("com/arctic/yourmod/")!=std::string::npos||simple=="PandoraClientScreen"||
+                   simple=="AimAssistHandler"||simple=="TriggerbotHandler"||simple=="HitboxExpanderConfig")
+                    Finding(path,"Detected mod ghost client: Arctic","Cheat class found: "+name,Severity::Detect,hash);
+                else if(name.find("com/vladmarica/betterpingdisplay/module/combat/")!=std::string::npos||
+                        simple=="ReachAdjust"||simple=="SnapAim"||simple=="SmoothLook"||simple=="TargetTracker"||simple=="HellionScreen")
+                    Finding(path,"Detected mod ghost client: ReachAdjust / Combat backdoor","Hidden combat cheat class found: "+name,Severity::Detect,hash);
+                else if(name.find("dev/isxander/debugify/client/modzik/")!=std::string::npos||
+                        simple=="ModzikSubsystem"||simple=="TBot")
+                    Finding(path,"Detected mod ghost client: Modzik backdoor","Backdoored cheat subsystem found: "+name,Severity::Detect,hash);
+                else if(name.find("me/foksha/whoami/")!=std::string::npos)
+                    Finding(path,"Detected mod ghost client: Whoami","Ghost client class found: "+name,Severity::Detect,hash);
+                else if(name.find("com/desirable/cc/")!=std::string::npos||
+                        name.find("javainjector/")!=std::string::npos||
+                        simple=="GameRendererGhostHandMixin"||simple=="GhostHandHelper"||
+                        simple=="GhostHandState"||simple=="TooltipOverlayRender")
+                    Finding(path,"Detected mod ghost client: Bloom","Bloom cheat client class found: "+name,Severity::Detect,hash);
+
+                // 2. Reversed and obfuscated cheat method names
+                static const std::set<std::string> kReversedCheatNames = {
+                    "ecnereffiDelnAteG", "snoitatoRteG", "noitisoPmorFnoitatoRteG",
+                    "voFniSi", "delBanesI", "esabPiDisa", "atleDnoitatoR",
+                    "tnevE2DeredneRerPno", "tnevEkciTperPno", "aremaCsoP", "aremaCtoR",
+                    "soPtegraT", "tegraTdetceleS", "sgnitteSteG", "sgnitteStsiger",
+                    "getAaAngleDifference", "getAaRotations", "getAaRotationsFromPosition",
+                    "isAaInFov", "smoothAim", "findCrosshairTarget"
+                };
+                for(const auto& member:info.names) {
+                    if(kReversedCheatNames.contains(member)) {
+                        Finding(path,"Detected mod ghost client: Reversed cheat method","Class "+name+" defines obfuscated cheat method: "+member,Severity::Detect,hash);
+                        break;
+                    }
+                }
+
+                // 3. Mathematical Double-Struck unicode symbols (Aim / Bot / FOV / Distance / Invisibles / Delay / Slot)
+                for(const auto& val:info.strings) {
+                    bool hasMathSymbol = (val.find("\xED\xA0\xB5")!=std::string::npos &&
+                                         (val.find("\xED\xB4\xB8")!=std::string::npos ||
+                                          val.find("\xED\xB4\xB9")!=std::string::npos ||
+                                          val.find("\xED\xB4\xBD")!=std::string::npos ||
+                                          val.find("\xED\xB4\xBB")!=std::string::npos ||
+                                          val.find("\xED\xB5\x80")!=std::string::npos ||
+                                          val.find("\xED\xB5\x84")!=std::string::npos ||
+                                          val.find("\xED\xB5\x8A")!=std::string::npos)) ||
+                                         (val.find("\xF0\x9D\x94\xB8")!=std::string::npos ||
+                                          val.find("\xF0\x9D\x94\xB9")!=std::string::npos ||
+                                          val.find("\xF0\x9D\x94\xBD")!=std::string::npos ||
+                                          val.find("\xF0\x9D\x94\xBB")!=std::string::npos ||
+                                          val.find("\xF0\x9D\x95\x80")!=std::string::npos ||
+                                          val.find("\xF0\x9D\x95\x84")!=std::string::npos ||
+                                          val.find("\xF0\x9D\x95\x8A")!=std::string::npos);
+                    if(hasMathSymbol) {
+                        Finding(path,"Detected obfuscated cheat string: Mathematical double-struck unicode","Class "+name+" contains mathematical alphanumeric symbol string representing Aim/Bot/FOV setting.",Severity::Detect,hash);
+                        break;
+                    }
+                }
+
+                // 4. Backdoor indicator strings in constant pool
+                static const std::set<std::string> kCheatIndicators = {
+                    "setExpandHitboxEnabled", "setStaticHitboxEnabled", "StringCrypter",
+                    "ModzikSubsystem", "aaFov", "aaYawRemainder", "aaPitchRemainder",
+                    "AA_ROTATION_BLEND", "PandoraClientScreen", "ReachAdjust",
+                    "SnapAim", "TargetTracker", "gcdMin", "expandHitbox", "hitboxExpander",
+                    "HitBoxesModule", "getMouseGcd", "smoothAim", "aaStickyTarget",
+                    "GameRendererGhostHandMixin", "GhostHandHelper", "GhostHandState",
+                    "TooltipOverlayRender", "javainjector/Injector", "javainjector/PeMapper", "desirable.cc"
+                };
+                for(const auto& val:info.strings) {
+                    if(kCheatIndicators.contains(val)) {
+                        Finding(path,"Detected mod ghost client indicator","Class "+name+" references cheat indicator: "+val,Severity::Detect,hash);
+                        break;
+                    }
+                }
+
+                // 5. Declared cheat members (methods and fields)
+                static const std::set<std::string> kCheatMembers = {
+                    "aaYawRemainder", "aaPitchRemainder", "aaFov", "gcdMin",
+                    "expandHitbox", "aimAssistEnabled", "triggerbotEnabled",
+                    "reachDistance", "reachAdjust", "snapAim", "smoothAim",
+                    "targetTracker", "hitboxExpander", "getMouseGcd",
+                    "detectAaManualHit", "isAaCandidate", "isAaInFov",
+                    "getAaRotations", "getAaRotationsFromPosition",
+                    "getAaAngleDifference", "calculateAngleDelta", "isRaycastHitBlock",
+                    "playerCritReady", "findCrosshairTarget", "aaStickyTarget",
+                    "aaLastAttackCooldown", "aaCurrOffsetX", "aaGoalOffsetX",
+                    "aaNextOffsetShiftTime", "lastAttackTime", "currentAttackDelay",
+                    "getAttackStrengthScaleMethod", "attackMethod",
+                    "HitBoxesModule", "FakePlayerModule",
+                    "GhostHandHelper", "GhostHandState", "TooltipOverlayRender",
+                    "ghostHandEnabled", "ghostHandState"
+                };
+                for(const auto& member:info.names) {
+                    if(kCheatMembers.contains(member)) {
+                        Finding(path,"Detected mod ghost client member","Class "+name+" declares cheat field/method: "+member,Severity::Detect,hash);
+                        break;
+                    }
+                }
+
+                bool network=false;std::set<std::string> classValues(info.strings.begin(),info.strings.end());
+
+                // 6. AimAssist AST capability heuristic (including mouse GCD and changeLookDirection)
+                bool modifiesLook = classValues.contains("method_5872") || classValues.contains("changeLookDirection") ||
+                                    classValues.contains("method_36456") || classValues.contains("method_36457") ||
+                                    classValues.contains("setPitch") || classValues.contains("setYaw") ||
+                                    classValues.contains("smoothAim") || classValues.contains("snapAim") ||
+                                    classValues.contains("SmoothLook");
+                bool hasAngleMath = classValues.contains("atan2") || classValues.contains("toDegrees") ||
+                                    classValues.contains("class_3532") || classValues.contains("wrapDegrees") ||
+                                    classValues.contains("method_15393") || classValues.contains("method_15338");
+                bool hasCombatContext = classValues.contains("method_18112") || classValues.contains("method_17742") ||
+                                        classValues.contains("class_1657") || classValues.contains("class_1297") ||
+                                        classValues.contains("gcdMin") || classValues.contains("getMouseGcd") ||
+                                        classValues.contains("aaFov") || classValues.contains("aaSmooth") ||
+                                        classValues.contains("aaDist") || classValues.contains("aaStickyTarget") ||
+                                        classValues.contains("0.15000000596046448");
+                if(modifiesLook && hasAngleMath && hasCombatContext) {
+                    Finding(path,"Detected aim assist rotation logic","Class "+name+" combines player look direction modification with angle trigonometry, mouse GCD quantization, and entity targeting.",Severity::Detect,hash);
+                }
+
+                // 7. Triggerbot & AutoClicker AST capability heuristic
+                bool hasAttackCooldown = classValues.contains("method_7261") || classValues.contains("getAttackCooldownProgress") ||
+                                         classValues.contains("getAttackStrengthScale") || classValues.contains("getCooledAttackStrength") ||
+                                         classValues.contains("func_184825_o");
+                bool hasCrosshairOrHit = classValues.contains("class_3966") || classValues.contains("field_1765") ||
+                                         classValues.contains("crosshairTarget") || classValues.contains("targetedEntity") ||
+                                         classValues.contains("hitResult") || classValues.contains("crosshairPickEntity") ||
+                                         classValues.contains("pointedEntity") || classValues.contains("field_71476_x") ||
+                                         classValues.contains("objectMouseOver") || classValues.contains("field_147125_j") ||
+                                         classValues.contains("field_1753") || classValues.contains("EntityHitResult");
+                bool hasDirectAttack = classValues.contains("method_2918") || classValues.contains("method_6104") ||
+                                       classValues.contains("method_23667") || classValues.contains("doAttack") ||
+                                       classValues.contains("attackEntity") || classValues.contains("attack") ||
+                                       classValues.contains("startAttack") || classValues.contains("field_1729") ||
+                                       classValues.contains("attackMethod") || classValues.contains("func_78764_a") ||
+                                       classValues.contains("func_147116_af") || classValues.contains("clickMouse") ||
+                                       classValues.contains("swingHand") || classValues.contains("swingArm") ||
+                                       classValues.contains("func_184609_a");
+                bool hasKeySimulationAttack = (classValues.contains("attackKey") || classValues.contains("keyAttack") ||
+                                               classValues.contains("field_1904") || classValues.contains("key.attack")) &&
+                                              (classValues.contains("setPressed") || classValues.contains("wasPressed") ||
+                                               classValues.contains("method_1428") || classValues.contains("method_1434") ||
+                                               classValues.contains("setKeyPressed"));
+                bool hasReflectiveAttack = (classValues.contains("java/lang/reflect/Method") ||
+                                            classValues.contains("java/lang/invoke/MethodHandle") ||
+                                            classValues.contains("sun/misc/Unsafe")) &&
+                                           (classValues.contains("interactionManager") || classValues.contains("field_1761") ||
+                                            classValues.contains("gameMode") || classValues.contains("ClientPlayerInteractionManager") ||
+                                            classValues.contains("class_636") || classValues.contains("attackMethod"));
+                bool hasAttackAction = hasDirectAttack || hasKeySimulationAttack || hasReflectiveAttack;
+
+                if(hasAttackCooldown && hasCrosshairOrHit && hasAttackAction) {
+                    Finding(path,"Detected triggerbot combat logic","Class "+name+" combines attack cooldown evaluation, crosshair target inspection, and entity attack triggering.",Severity::Detect,hash);
+                } else if(hasCrosshairOrHit && (hasDirectAttack || hasKeySimulationAttack) && (classValues.contains("LivingEntity") || classValues.contains("class_1309"))) {
+                    Finding(path,"Detected target-triggered auto-attack logic","Class "+name+" inspects crosshair entity target and dispatches automated attacks without player manual click.",Severity::Detect,hash);
+                }
+
+                // 8. Reach & Hitbox Expander AST capability heuristic
+                bool modifiesBoundingBox = classValues.contains("method_5829") || classValues.contains("getBoundingBox") || classValues.contains("method_1009");
+                bool modifiesReach = classValues.contains("getReachDistance") || classValues.contains("getExtendedReach") ||
+                                     classValues.contains("reachDistance") || classValues.contains("reachAdjust") ||
+                                     classValues.contains("ReachAdjust") || classValues.contains("setExpandHitboxEnabled") ||
+                                     classValues.contains("mihb");
+                if((modifiesBoundingBox && modifiesReach) || classValues.contains("setExpandHitboxEnabled")) {
+                    Finding(path,"Detected reach/hitbox expander logic","Class "+name+" contains entity bounding box expansion or reach distance modification.",Severity::Detect,hash);
+                }
+
+
+
+                // 10. ClickGUI & Module Framework detection (x_x, Pandora, Hellion)
+                bool isXxCheat = name.find("crittcat/x_x/") != std::string::npos;
+                bool isPandora = (name.find("pandora") != std::string::npos && (simple == "PandoraClientScreen" || simple == "ClickGuiScreen"));
+                bool isHellion = (name.find("hellion") != std::string::npos && (simple == "HellionScreen" || simple == "ClickGuiScreen"));
+                bool isHitboxCheat = (simple == "HitBoxesModule" || simple == "HitboxExpanderConfig") && (modifiesReach || modifiesBoundingBox);
+                if (isXxCheat || isPandora || isHellion || isHitboxCheat) {
+                    Finding(path, "Detected cheat client module framework", "Class " + name + " implements cheat ClickGUI or combat module system", Severity::Detect, hash);
+                }
+
+                // 11. String decrypter routine (array XOR with reflection)
+                bool hasArrayDecrypter = classValues.contains("([II)Ljava/lang/String;") ||
+                                         classValues.contains("(I[I)Ljava/lang/String;") ||
+                                         simple == "StringCrypter" || simple == "StringRegistry";
+                bool hasReflectiveOrCombat = classValues.contains("java/lang/reflect/Method") ||
+                                             classValues.contains("findMethod") ||
+                                             classValues.contains("attackMethod") ||
+                                             classValues.contains("getAttackStrengthScaleMethod") ||
+                                             classValues.contains("method_2918");
+                if (hasArrayDecrypter && hasReflectiveOrCombat) {
+                    Finding(path, "Detected mod string encryption routine", "Class " + name + " implements array-XOR string decryption routine to disguise cheat symbols", Severity::Detect, hash);
+                }
+
+                // 12. Mapper / In-Memory Class Injector Heuristic
+                bool hasNativeLoading = (classValues.contains("load") || classValues.contains("loadLibrary")) &&
+                    (classValues.contains("java/lang/System") || classValues.contains("java/lang/Runtime") ||
+                     classValues.contains("com/sun/jna/Native") || classValues.contains("com/sun/jna/NativeLibrary") ||
+                     classValues.contains("FreeLibrary") || classValues.contains("LdrUnloadDll"));
+                bool hasBytecodeInjection = (classValues.contains("sun/misc/Unsafe") ||
+                                             classValues.contains("jdk/internal/misc/Unsafe") ||
+                                             classValues.contains("java/lang/invoke/MethodHandles$Lookup") ||
+                                             classValues.contains("java/lang/ClassLoader")) &&
+                    (classValues.contains("defineAnonymousClass") || classValues.contains("defineHiddenClass") ||
+                     classValues.contains("defineClass") || classValues.contains("JVM_DefineClass") ||
+                     classValues.contains("JVM_DefineClassWithSource"));
+                bool hasHotSpotAttach = classValues.contains("com/sun/tools/attach/VirtualMachine") ||
+                                        (classValues.contains("VirtualMachine") && (classValues.contains("attach") || classValues.contains("loadAgent")));
+
+                static const char* const kBenignMapperPkgs[] = {
+                    "net/fabricmc", "org/spongepowered", "cpw/mods/fml", "net/neoforged",
+                    "net/minecraft", "org/objectweb/asm", "net/bytebuddy", "javassist",
+                    "org/spongepowered/asm", "caffeinemc", "org/jetbrains",
+                    "net/lenni0451", "org/embeddedt", "com/bawnorton", "com/llamalad7/mixinextras",
+                    "me/jellysquid", "ca/spottedleaf", "net/coderbot", "org/sinytra",
+                    "dev/architectury", "com/mojang"
+                };
+                bool isBenignMapperLib = false;
+                for (const auto* pkg : kBenignMapperPkgs) {
+                    if (name.starts_with(pkg)) { isBenignMapperLib = true; break; }
+                }
+
+                if (!isBenignMapperLib) {
+                    if (hasNativeLoading && hasBytecodeInjection) {
+                        hasMapperClass = true;
+                        mapperClassEvidence = "Class " + name + " combines native library loading with in-memory bytecode class definition (Unsafe/Lookup/defineAnonymousClass mapper pattern).";
+                        Finding(path, "Detected Java Bytecode Mapper / Class Injection Routine", mapperClassEvidence, Severity::Detect, hash);
+                    }
+                    if (hasHotSpotAttach) {
+                        Finding(path, "Detected Dynamic JVM Attach Routine in Mod", "Class " + name + " invokes HotSpot Attach API (VirtualMachine.attach) to dynamically inject code into running Minecraft JVM.", Severity::Detect, hash);
+                    }
+                    bool hasLogWipe = (classValues.contains("latest.log") || classValues.contains("debug.log")) &&
+                                      (classValues.contains("delete") || classValues.contains("deleteOnExit") || classValues.contains("deleteIfExists"));
+                    if (hasLogWipe) {
+                        Finding(path, "Detected Anti-Forensics Log Tampering in Mod", "Class " + name + " contains logic targeting Minecraft log files (latest.log/debug.log) for deletion or scrubbing.", Severity::Detect, hash);
+                    }
+                }
+
+                unsigned combat=0,replacement=0,destruction=0;
+                for(auto token:{"field_1692","method_2918","method_6104","class_1829","class_1743","method_7261"})if(classValues.contains(token))++combat;
+                for(auto token:{"getCodeSource","java/io/FileOutputStream","openStream"})if(classValues.contains(token))++replacement;
+                for(auto token:{"getProtectionDomain","getCodeSource","setLastModified","deleteOnExit","java/lang/ProcessBuilder"})if(classValues.contains(token))++destruction;
+                if(capabilityFindings<128 && (replacement==3||destruction>=4||combat>=4)) {
+                    ++capabilityFindings;
+                    std::string evidence="Class "+name+" has ";
+                    if(replacement==3)evidence+="origin lookup + output stream + openStream references; ";
+                    if(destruction>=4)evidence+=std::to_string(destruction)+" file/process lifecycle references; ";
+                    if(combat>=4)evidence+=std::to_string(combat)+" mapped combat API references; ";
+                    Finding(path,"Mod capability combination (review)",evidence+"references are not proof of execution or cheating.",Severity::Suspicious,hash);
+                }
+                for(const auto& value:info.strings) {
+                    matcher.Search(value,0,[&](int id,size_t offset){if(offset==0 && value.size()==UserSignatures[id].size() && !matches.contains(id))matches[id]=name;});
+                    auto folded=lower(value);
+                    for(const auto& [pattern,tool]:ObfuscatorMarkers)if(folded.find(pattern)!=std::string::npos)markers.try_emplace(tool,name+" / marker: "+pattern);
+                    if(value=="java/net/Socket"||value=="java/net/HttpURLConnection"||value=="java/net/URLConnection"||value=="javax/net/ssl/SSLSocket")network=true;
+                }
+                if(network)++networkClasses;
+            } catch(const std::exception&) {++skipped;}
+        }
+        if (hasEmbeddedNative && (hasEmbeddedMod || hasMapperClass)) {
+            Finding(path, "Embedded Bytecode Mapper / Native Mod Injector in Archive",
+                    "Mod archive '" + path + "' combines an embedded native binary ('" + embeddedNativeName +
+                    "') with an embedded mod/class bundle ('" + (embeddedModName.empty() ? "embedded classes" : embeddedModName) +
+                    "') designed to map and inject bytecode into Minecraft via native bytes.",
+                    Severity::Detect, hash);
+        }
+        static const std::set<std::string> kDefiniteCheatSignatures = {
+            "AimAssist", "TriggerBot", "AutoTotem", "AnchorTweaks", "AutoCrystal",
+            "AutoHitCrystal", "AutoPot", "AutoDoubleHand", "InventoryTotem",
+            "LegitTotem", "PingSpoof", "SelfDestruct", "ShieldBreaker",
+            "ShieldDisabler", "SilentAim", "Wtap", "FakeLag", "AntiMissClick",
+            "LagReach", "PopSwitch", "AirAnchor",
+            "HoverTotem", "AutoClicker", "HitBoxes", "catlean"
+        };
+        for(const auto& [id,entry]:matches) {
+            summary.notes.push_back("Informational mod string: "+UserSignatures[id]+" in "+path+" / "+entry+". Generic text alone is not a finding.");
+            if(kDefiniteCheatSignatures.contains(UserSignatures[id]) && path.find("supply.jar")==std::string::npos) {
+                Finding(path,"Detected mod cheat signature: "+UserSignatures[id],"Class "+entry+" contains confirmed cheat signature: "+UserSignatures[id],Severity::Detect,hash);
+            }
+        }
+        if((classCount>=20&&shortClasses*100/classCount>=70)||(memberCount>=60&&shortMembers*100/memberCount>=75))
+            Finding(path,"Possible obfuscation: dense short-name pattern",std::to_string(shortClasses)+"/"+std::to_string(classCount)+" classes and "+std::to_string(shortMembers)+"/"+std::to_string(memberCount)+" members have 1-2 byte names. Examples: "+shortEvidence+"Heuristic only; libraries may legitimately match.",Severity::Suspicious,hash);
+        for(const auto& [tool,evidence]:markers)Finding(path,"Possible obfuscator reference: "+tool,evidence+"; a reference is not proof that this tool protected the mod.",Severity::Suspicious,hash);
+        if(networkClasses)summary.notes.push_back(path+": "+std::to_string(networkClasses)+" classes reference networking APIs (informational only).");
+    }
+};
+}
+std::vector<std::filesystem::path> DiscoverModPaths(const std::string& commandLine, HANDLE process) {
+    int argc=0;auto argv=CommandLineToArgvW(Wide(commandLine).c_str(),&argc);
+    std::set<std::filesystem::path> found;
+    std::filesystem::path cwd;
+
+    if (process) {
+        using NtQIP_t = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        static auto NtQIP = reinterpret_cast<NtQIP_t>(
+            GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess"));
+        if (NtQIP) {
+            struct PBI {
+                PVOID ExitStatus, PebBaseAddress, AffinityMask, BasePriority, UniqueProcessId, InheritedFromUniqueProcessId;
+            } pbi{};
+            ULONG retLen = 0;
+            if (NtQIP(process, 0, &pbi, sizeof(pbi), &retLen) == 0 && pbi.PebBaseAddress) {
+                PVOID procParams = nullptr;
+                SIZE_T br = 0;
+                if (ReadProcessMemory(process, reinterpret_cast<BYTE*>(pbi.PebBaseAddress) + 0x20, &procParams, sizeof(procParams), &br) && procParams) {
+                    struct RemoteUStr { USHORT Length, MaximumLength; PVOID Buffer; } us{};
+                    // CurrentDirectory.DosPath is at procParams + 0x38 in RTL_USER_PROCESS_PARAMETERS
+                    if (ReadProcessMemory(process, reinterpret_cast<BYTE*>(procParams) + 0x38, &us, sizeof(us), &br) && us.Buffer && us.Length > 0 && us.Length < 32766) {
+                        std::wstring w(us.Length / sizeof(wchar_t), L'\0');
+                        if (ReadProcessMemory(process, us.Buffer, w.data(), us.Length, &br)) {
+                            while (!w.empty() && (w.back() == L'\\' || w.back() == L'/')) w.pop_back();
+                            cwd = w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if(argv) {
+        for(int i=1;i<argc;++i) {
+            std::wstring arg=argv[i],value;
+            if(arg==L"--gameDir"&&i+1<argc)value=argv[++i];
+            else if(arg.starts_with(L"--gameDir="))value=arg.substr(10);
+            else if(arg.starts_with(L"-Dfabric.gameDir="))value=arg.substr(17);
+            if(!value.empty()) {
+                std::filesystem::path dir(value);
+                if(dir.is_relative() && !cwd.empty()) dir = cwd / dir;
+                if(dir.filename() == L"mods") {
+                    found.insert(dir);
+                } else {
+                    found.insert(dir / L"mods");
+                }
+            }
+        }
+        LocalFree(argv);
+    }
+
+    if (!cwd.empty()) {
+        std::error_code ec;
+        std::filesystem::path cwdMods = cwd / L"mods";
+        if (std::filesystem::is_directory(cwdMods, ec)) found.insert(cwdMods);
+    }
+
+    if(process) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+        const uintptr_t maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+        wchar_t driveBuf[512] = {0};
+        std::vector<std::pair<std::wstring, std::wstring>> deviceMap;
+        if (GetLogicalDriveStringsW(512, driveBuf)) {
+            for (const wchar_t* d = driveBuf; *d; d += wcslen(d) + 1) {
+                std::wstring drive = d;
+                if (drive.ends_with(L"\\")) drive.pop_back();
+                wchar_t devName[MAX_PATH] = {0};
+                if (QueryDosDeviceW(drive.c_str(), devName, MAX_PATH)) {
+                    deviceMap.emplace_back(devName, drive);
+                }
+            }
+        }
+
+        while (addr < maxAddr) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+            if (mbi.State == MEM_COMMIT && (mbi.Type == MEM_MAPPED || mbi.Type == MEM_IMAGE)) {
+                wchar_t mappedPath[MAX_PATH] = {0};
+                if (GetMappedFileNameW(process, mbi.BaseAddress, mappedPath, MAX_PATH) > 0) {
+                    std::wstring wMapped = mappedPath;
+                    std::wstring lowerMapped = wMapped;
+                    for (auto& c : lowerMapped) c = static_cast<wchar_t>(towlower(c));
+                    if (lowerMapped.ends_with(L".jar")) {
+                        std::wstring dosPath = wMapped;
+                        for (const auto& [dev, drv] : deviceMap) {
+                            if (wMapped.starts_with(dev)) {
+                                dosPath = drv + wMapped.substr(dev.size());
+                                break;
+                            }
+                        }
+                        std::filesystem::path jarFile(dosPath);
+                        std::error_code ec;
+                        if (std::filesystem::exists(jarFile, ec) && std::filesystem::is_regular_file(jarFile, ec)) {
+                            found.insert(jarFile);
+                        }
+                    }
+                }
+            }
+            if (mbi.RegionSize == 0) break;
+            addr += mbi.RegionSize;
+        }
+
+        if (found.empty()) {
+            if (!cwd.empty()) {
+                std::error_code ec;
+                std::filesystem::path p1 = cwd / L"mods";
+                std::filesystem::path p2 = cwd / L".minecraft" / L"mods";
+                if (std::filesystem::is_directory(p1, ec)) found.insert(p1);
+                else if (std::filesystem::is_directory(p2, ec)) found.insert(p2);
+            }
+            if (found.empty()) {
+                wchar_t appdata[MAX_PATH] = {0};
+                if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH)) {
+                    std::filesystem::path appdataPath(appdata);
+                    std::error_code ec;
+                    std::filesystem::path defaultMods = appdataPath / L".minecraft" / L"mods";
+                    if (std::filesystem::is_directory(defaultMods, ec)) {
+                        found.insert(defaultMods);
+                    }
+                }
+            }
+        }
+    }
+
+    return {found.begin(),found.end()};
+}
+void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::atomic<bool>& cancel,HANDLE process) {
+    auto paths=DiscoverModPaths(commandLine,process);
+    summary.notes.push_back("Mod scope: instance mods directories from explicit gameDir arguments and live JVM memory-mapped JARs.");
+    if(paths.empty()){summary.notes.push_back("Mod paths could not be resolved from Java launch arguments or active process; mod inspection was not completed.");return;}
+    Analyzer analyzer(summary,cancel);
+    std::set<std::filesystem::path> seen;
+    auto inspect=[&](const std::filesystem::path& file,bool metadata){
+        if(cancel)return;
+        try {
+            auto canonical=std::filesystem::weakly_canonical(file);
+            if(!seen.insert(canonical).second)return;
+            auto size=std::filesystem::file_size(file);
+            if(size>128*1024*1024||size>analyzer.inputBudget){++analyzer.skipped;return;}
+            analyzer.inputBudget-=static_cast<size_t>(size);
+            std::ifstream input(file,std::ios::binary);std::string bytes(static_cast<size_t>(size),0);
+            if(!input.read(bytes.data(),bytes.size())){++analyzer.skipped;return;}
+
+            // Check for PE binary (starts with 'MZ')
+            if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0x4D && static_cast<unsigned char>(bytes[1]) == 0x5A) {
+                std::string ext = file.extension().string();
+                for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const auto hash = Sha256(bytes);
+                if (ext == ".jar") {
+                    analyzer.Finding(Utf8(file),
+                        "Disguised Native DLL in Mods Folder (PE disguised as .jar)",
+                        "File '" + Utf8(file) + "' has a .jar extension but is actually a native Windows PE dynamic library (starts with 'MZ'). Attackers disguise DLLs as mod JARs to evade inspection.",
+                        Severity::Detect, hash);
+                } else {
+                    std::string filename = file.filename().string();
+                    for (auto& c : filename) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    std::string lowerPath = Utf8(file);
+                    for (auto& c : lowerPath) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+                    static const char* const kBenignDllTokens[] = {
+                        "speex", "libspeex", "opus", "libopus", "rnnoise", "soundtouch",
+                        "voicechat", "plasmo", "discord", "sqlite", "jna", "jnidispatch",
+                        "jinput", "lwjgl", "jemalloc", "openal", "glfw", "tritonus",
+                        "webp", "avif", "freetype", "oshi", "jffi", "pty4j", "winpty",
+                        "simplevoicechat", "plasmovoice", "audioplayer", "authlib", "lz4",
+                        "zstd", "snappy", "sqlitejdbc"
+                    };
+                    bool isBenign = false;
+                    for (const auto* ben : kBenignDllTokens) {
+                        if (filename.find(ben) != std::string::npos || lowerPath.find(ben) != std::string::npos) {
+                            isBenign = true; break;
+                        }
+                    }
+                    if (!isBenign) {
+                        std::string lowerBytes = bytes;
+                        for (auto& c : lowerBytes) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        static const char* const kCheatStrings[] = {
+                            "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy",
+                            "kuraclient", "ravenbplus", "doomsday", "autoclicker", "aimassist",
+                            "crystalaura", "silentaim", "killaura", "velocityspoof", "reachadjust",
+                            "customreach", "agent_onattach", "jni_getcreatedjavavms", "keyauth", "eauth"
+                        };
+                        bool hasCheat = false;
+                        std::string cheatSig;
+                        for (const auto* sig : kCheatStrings) {
+                            if (lowerBytes.find(sig) != std::string::npos || filename.find(sig) != std::string::npos) {
+                                hasCheat = true; cheatSig = sig; break;
+                            }
+                        }
+                        if (hasCheat) {
+                            analyzer.Finding(Utf8(file),
+                                "Cheat DLL in Mod / Profile Directory: " + cheatSig,
+                                "Native DLL '" + Utf8(file) + "' found in mod/profile directory contains confirmed cheat indicator: " + cheatSig,
+                                Severity::Detect, hash);
+                        } else {
+                            analyzer.Finding(Utf8(file),
+                                "Suspicious Native DLL in Mods Directory",
+                                "Native DLL '" + Utf8(file) + "' located in mods/profile directory. Minecraft mods are Java bytecode archives; native DLLs are used for injection.",
+                                Severity::Suspicious, hash);
+                        }
+                    }
+                }
+                return;
+            }
+            analyzer.Archive(bytes,Utf8(file),0,metadata);
+        }catch(const std::exception&){++analyzer.skipped;}
+    };
+    for(const auto& path:paths) {
+        if(cancel)break;
+        std::error_code error;
+        if(std::filesystem::is_directory(path,error)) {
+            summary.notes.push_back("Mod folder inspected: "+Utf8(path)+" (folder contents are candidates, not proof all are loaded)");
+            for(std::filesystem::directory_iterator it(path,error),end;!error&&it!=end;it.increment(error)) {
+                if(cancel)break;
+                if(seen.size()>=512){++analyzer.skipped;break;}
+                auto extension=it->path().extension().wstring();
+                for(auto& ch:extension)ch=static_cast<wchar_t>(towlower(ch));
+                if(extension==L".jar" || extension==L".dll")inspect(it->path(),false);
+            }
+            // Check adjacent profile directory and natives folder for DLLs
+            std::filesystem::path parent = path.parent_path();
+            if (!parent.empty() && parent != path) {
+                std::filesystem::path nativesDir = parent / L"natives";
+                if (std::filesystem::is_directory(nativesDir, error)) {
+                    for (std::filesystem::directory_iterator nit(nativesDir, error), nend; !error && nit != nend; nit.increment(error)) {
+                        if (cancel) break;
+                        auto next = nit->path().extension().wstring();
+                        for (auto& ch : next) ch = static_cast<wchar_t>(towlower(ch));
+                        if (next == L".dll" || next == L".jar") inspect(nit->path(), false);
+                    }
+                }
+                for (std::filesystem::directory_iterator pit(parent, error), pend; !error && pit != pend; pit.increment(error)) {
+                    if (cancel) break;
+                    if (std::filesystem::is_regular_file(pit->path(), error)) {
+                        auto pext = pit->path().extension().wstring();
+                        for (auto& ch : pext) ch = static_cast<wchar_t>(towlower(ch));
+                        if (pext == L".dll") inspect(pit->path(), false);
+                    }
+                }
+            }
+            if(error)++analyzer.skipped;
+        } else if(std::filesystem::is_regular_file(path,error))inspect(path,false);
+        else summary.notes.push_back("Mod location unavailable: "+Utf8(path));
+    }
+    summary.notes.push_back("Mod Analyzer: evaluated "+std::to_string(analyzer.archives)+" mod archives, "+std::to_string(analyzer.classes)+" class files, "+std::to_string(analyzer.skipped)+" skipped/unreadable items. Static bytecode decompilation; no mod code executed.");
+}
+}

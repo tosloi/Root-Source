@@ -1,0 +1,22 @@
+from pathlib import Path
+p=Path('src/report/report.html');s=p.read_text();s=s.replace('</style>', '''
+/* Report layout: centered brand, left categories, right log workspace. */
+header{height:100px;padding:0 30px;position:relative;border:0}.brand{position:absolute;left:50%;transform:translateX(-50%);white-space:nowrap}.brand strong{font-size:30px;letter-spacing:-.8px}.brand span{font-size:26px;font-weight:600;color:#ddd;margin-left:12px;letter-spacing:-.6px}.brand svg{width:33px;height:33px}.header-links .local{display:none}main{max-width:none;padding:0 24px 24px;margin:0}.intro,.metrics{display:none}.workspace{grid-template-columns:290px minmax(0,1fr);gap:20px;align-items:start}.sidebar,.content{background:#0d0d0d;border-radius:16px;padding:24px}.sidebar>.eyebrow{font-size:16px;letter-spacing:-.4px;text-transform:none;color:#eee;margin-bottom:6px;font-weight:600}.side-caption{font-size:11px;color:#777;margin-bottom:22px}.filters{gap:7px}.filter{padding:13px 0;border:0;color:#909090}.filter.active{color:#fff}.filter svg{width:19px;height:19px;margin-right:2px}.filter b{color:#777}.filter.active b{color:#eee}.toolbar{margin-bottom:22px}.content{min-height:250px}.list{border-color:#202020}.bottom{margin-top:24px;padding-top:0;border:0}.context{margin-top:20px;padding-top:10px}.context details{border:0;margin-top:20px}.context summary{display:block;padding:0;color:#999;font-size:11px}.context ul{padding-left:16px;color:#777;font-size:10px;line-height:1.8;overflow-wrap:anywhere}.search{width:250px}.brand strong:before{content:''}.header-links{font-size:11px}.detail{background:#141414}.note{color:#777}.filter:hover{color:white}.filter.active:before{content:'';width:2px;height:14px;background:#fff;border-radius:1px;margin-right:2px}.filter.active svg{margin-left:-4px}@media(min-width:1500px){.workspace{grid-template-columns:310px minmax(0,1fr)}}@media(max-width:850px){header{height:120px;align-items:flex-end;padding-bottom:20px}.brand{top:20px}.brand span{font-size:19px}.brand strong{font-size:23px}.workspace{grid-template-columns:1fr}.filters{display:flex;flex-direction:row;flex-wrap:wrap}.filter{padding:8px 0}.context{display:block}.context>dt,.context>dd{display:none}.sidebar{padding:20px}.content{padding:20px}.toolbar{flex-wrap:wrap}.filter.active:before{display:none}}@media(max-width:540px){.brand span{font-size:16px}.brand svg{width:25px}.brand strong{font-size:21px}main{padding:0 12px 20px}.search{width:100%}}
+</style>''')
+s=s.replace('<symbol id="search"','''<symbol id="system" viewBox="0 0 24 24"><path d="m12 2 8 3v6c0 5-8 11-8 11S4 16 4 11V5zM8 11l3 3 5-6"/></symbol>
+<symbol id="bypass" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M9 10V6a4 4 0 0 1 8 0m-5 9v2"/></symbol>
+<symbol id="warning" viewBox="0 0 24 24"><path d="m12 3 10 18H2zm0 6v5m0 3h.01"/></symbol>
+<symbol id="eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="search"''')
+s=s.replace('<div class="eyebrow">FINDINGS</div>','<div class="eyebrow">Detection results</div><div class="side-caption" id="sideCaption">Scan findings by category</div>')
+s=s.replace('<dt>APPLICATION</dt>','<dt>SIGNATURES CHECKED</dt><dd id="ruleCount"></dd><dt>MEMORY READ</dt><dd id="readBytes"></dd><dt>UNREADABLE MEMORY</dt><dd id="skippedBytes"></dd><dt>APPLICATION</dt>')
+s=s.replace('<dd>Local to this device</dd></dl>','<dd>Local to this device</dd><details><summary>Check notes</summary><ul id="notes"></ul></details></dl>')
+s=s.replace("['system','System integrity','shield'],['bypass','Bypass indicators','shield'],['warning','Warnings','shield'],['suspicious','Suspicious','search']","['system','System integrity','system'],['bypass','Bypass indicators','bypass'],['warning','Warnings','warning'],['suspicious','Suspicious','eye']")
+s=s.replace("const nav=document.getElementById('filters');","""document.getElementById('sideCaption').textContent=rows.length+' unique findings across 5 categories';
+document.getElementById('ruleCount').textContent=data.rules||0;
+const memory=n=>((n||0)/1048576).toFixed(1)+' MB';
+document.getElementById('readBytes').textContent=memory(data.bytes_read);
+document.getElementById('skippedBytes').textContent=memory(data.bytes_skipped);
+(data.notes||[]).forEach(note=>document.getElementById('notes').append(el('li','',note)));
+const nav=document.getElementById('filters');""")
+p.write_text(s)

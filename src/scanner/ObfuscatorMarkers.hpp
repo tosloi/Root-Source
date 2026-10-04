@@ -1,0 +1,41 @@
+#pragma once
+#include <utility>
+#include <string>
+#include <vector>
+namespace scanner { inline const std::vector<std::pair<std::string,std::string>> ObfuscatorMarkers = {
+{"allatori","Allatori"},
+{"me/lpk/","SkidFuscator (LPK)"},
+{"zenix/skid","Zenix SkidFuscator"},
+{"radon/","Radon"},
+{"bozar","Bozar"},
+{"branchlock","Branchlock"},
+{"com/preemptive","DashO"},
+{"superblaubeere27","Superblaubeere27"},
+{"stringer","Stringer"},
+{"javaguard","JavaGuard"},
+{"de/xbrowniecodez","Branchlock/XBrownie"},
+{"com/yworks/yguard","yGuard"},
+{"dev/skidfuscator","Skidfuscator"},
+{"skidfuscator.dev","Skidfuscator"},
+{"paramorphism","Paramorphism"},
+{"paramorphism-","Paramorphism"},
+{"itzsomebody/radon","Radon"},
+{"sim0n/caesium","Caesium"},
+{"vimasig/bozar","Bozar"},
+{"branchlock.dev","Branchlock"},
+{"com/binscure","Binscure"},
+{"superblaubeere","SuperBlaubeere"},
+{"qprotect","QProtect"},
+{"mdma.dev/qprotect","QProtect"},
+{"zkmflow","Zelix KlassMaster"},
+{"zelixklassmaster","Zelix KlassMaster"},
+{"com/zelix","Zelix KlassMaster"},
+{"stringerjavaobfuscator","Stringer"},
+{"com/licel/stringer","Stringer"},
+{"jnic.obf","JNIC"},
+{"jnic-obfuscator","JNIC"},
+{"scutiobf","Scuti"},
+{"scuti.obf","Scuti"},
+{"smokeobf","Smoke"},
+{"smoke.obf","Smoke"}
+}; }
