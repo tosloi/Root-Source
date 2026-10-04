@@ -31,6 +31,9 @@ namespace scanner {
 // Validates whether an unbacked executable allocation belongs to genuine JVM CodeCache (HotSpot JIT)
 bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase);
 
+// Decodes detour hooks and breakpoints in function prologues
+bool AnalyzeFunctionPrologue(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType);
+
 void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel);
 
 } // namespace scanner

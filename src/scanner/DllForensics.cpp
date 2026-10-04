@@ -1,5 +1,6 @@
 // C++, src/scanner/DllForensics.cpp, MSVC x64 Native / Windows 10 & 11
 #include "scanner/DllForensics.hpp"
+#include "scanner/AdvancedDetections.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -8,8 +9,11 @@
 #include <winternl.h>
 #include <TlHelp32.h>
 #include <psapi.h>
+#include <wintrust.h>
+#include <softpub.h>
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "wintrust.lib")
 
 #include <algorithm>
 #include <cctype>
@@ -46,60 +50,9 @@ std::string Utf8FromWChar(const wchar_t* wstr, size_t len) {
     return out;
 }
 
+// Unified JIT CodeCache validation (#3 remediation)
 bool IsJvmCodeCacheAllocation(HANDLE process, PVOID allocBase) {
-    if (!allocBase) return false;
-    SIZE_T total = 0;
-    uintptr_t cur = reinterpret_cast<uintptr_t>(allocBase);
-    MEMORY_BASIC_INFORMATION q{};
-    while (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(cur), &q, sizeof(q)) == sizeof(q)) {
-        if (q.AllocationBase != allocBase) break;
-        total += q.RegionSize;
-        cur += q.RegionSize;
-        if (total >= 64 * 1024 * 1024) break;
-    }
-    // HotSpot JVM CodeCache on x64 reserves >= 32MB (default 240MB, minimum 32MB).
-    // An arbitrary 4MB - 16MB allocation is not the JVM CodeCache.
-    if (total < 32 * 1024 * 1024) {
-        return false;
-    }
-
-    // Inspect the first 4KB of committed memory in the allocation
-    BYTE hdr[4096] = {0};
-    SIZE_T r = 0;
-    if (ReadProcessMemory(process, allocBase, hdr, sizeof(hdr), &r) && r >= 64) {
-        // 1. Direct MZ header rejection
-        if (hdr[0] == 'M' && hdr[1] == 'Z') return false;
-
-        // 2. Reject if PE section table headers exist
-        for (size_t off = 0; off + sizeof(IMAGE_SECTION_HEADER) <= r && off <= 2048; off += 4) {
-            auto* sec = reinterpret_cast<PIMAGE_SECTION_HEADER>(&hdr[off]);
-            if (sec->VirtualAddress >= 0x1000 && sec->VirtualAddress <= 0x10000000 &&
-                sec->Misc.VirtualSize > 0 && sec->Misc.VirtualSize <= 0x10000000 &&
-                (sec->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE))) {
-                const BYTE* n = sec->Name;
-                if ((n[0] == '.' || n[0] == 't' || n[0] == 'r' || n[0] == 'd') &&
-                    (n[1] == 't' || n[1] == 'e' || n[1] == 'd' || n[1] == 'p' || n[1] == 'a')) {
-                    return false;
-                }
-            }
-        }
-
-        // 3. Reject if native Win32 DLL loader strings or CRT strings are present
-        std::string s(reinterpret_cast<const char*>(hdr), r);
-        std::string lower = ToLowerStr(s);
-        if (lower.find("kernel32") != std::string::npos ||
-            lower.find("ntdll") != std::string::npos ||
-            lower.find("virtualalloc") != std::string::npos ||
-            lower.find("virtualprotect") != std::string::npos ||
-            lower.find("loadlibrary") != std::string::npos ||
-            lower.find("getprocaddress") != std::string::npos ||
-            lower.find("bad allocation") != std::string::npos ||
-            lower.find(".rdata") != std::string::npos ||
-            lower.find(".text") != std::string::npos) {
-            return false;
-        }
-    }
-    return true;
+    return scanner::IsJvmCodeCacheRegion(process, allocBase);
 }
 
 struct RTL_UNLOAD_EVENT_TRACE {
@@ -122,23 +75,54 @@ typedef NTSTATUS(NTAPI* NtQueryInformationThread_t)(
 );
 constexpr ULONG kThreadQuerySetWin32StartAddress = 9;
 
-bool IsKnownSystemOrDriverDll(const std::string& lowerName) {
-    static const char* const kKnownPrefixes[] = {
-        "api-ms-", "ext-ms-", "d3d", "dxg", "nv", "amd", "atig", "atio", "ig9", "igc",
-        "core", "input", "textinput", "mmdevapi", "audioses", "avrt", "dsound", "msacm",
-        "openal", "wlan", "dnsapi", "iphlpapi", "crypt", "bcrypt", "cert", "rsaenh",
-        "version", "uxtheme", "dwmapi", "comctl", "shell", "shcore", "propsys", "clbcatq",
-        "msvcp", "vcruntime", "ucrt", "wldap", "kernel", "ntdll", "user32", "gdi32", "imm32",
-        "msctf", "ole32", "oleaut", "combase", "rpcrt", "ws2_32", "mswsock", "advapi", "sechost",
-        "sspicli", "profapi", "windows.storage", "wintypes", "opengl32", "glu32", "vulkan",
-        "discordhook", "gameoverlayrenderer", "rtsshooks", "graphics-hook", "obs",
-        "jvm", "java", "jawt", "zip", "net", "nio", "sunec", "fontmanager", "management",
-        "verify", "awt", "lwjgl", "glfw", "jemalloc", "jna", "openal",
-        "wbem", "fastprox", "wmi", "wmic", "jimage", "jli", "extnet", "sunmscapi",
-        "medal", "steelseries", "outplayed", "shadowplay", "windhawk", "mactype"
+bool HasCheatNamingPattern(const std::string& lowerName) {
+    static const char* const kCheatPatterns[] = {
+        "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy", "kuraclient", "ravenbplus", "ravenclient", "doomsday",
+        "autoclicker", "cheat", "hack", "injected", "hook_x64", "payload", "aimassist",
+        "autocrystal", "crystalaura", "grimvelocity", "velocityspoof", "reachadjust", "customreach", "reachmodule",
+        "bape_", "xenos", "injector", "bloom", "bloomclient", "dragonite", "dragoniteclient", "mapper.dll", "javainjector"
     };
-    for (const auto* pfx : kKnownPrefixes) {
-        if (lowerName.starts_with(pfx)) return true;
+    for (const auto* pat : kCheatPatterns) {
+        if (lowerName.find(pat) != std::string::npos) return true;
+    }
+    return false;
+}
+
+bool VerifyAuthenticodeSignature(const std::wstring& filePath) {
+    if (filePath.empty()) return false;
+    WINTRUST_FILE_INFO fileInfo{};
+    fileInfo.cbStruct = sizeof(fileInfo);
+    fileInfo.pcwszFilePath = filePath.c_str();
+
+    GUID actionGuid = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    WINTRUST_DATA trustData{};
+    trustData.cbStruct = sizeof(trustData);
+    trustData.dwUIChoice = WTD_UI_NONE;
+    trustData.fdwRevocationChecks = WTD_REVOKE_NONE;
+    trustData.dwUnionChoice = WTD_CHOICE_FILE;
+    trustData.pFile = &fileInfo;
+    trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+
+    LONG status = WinVerifyTrust(nullptr, &actionGuid, &trustData);
+
+    trustData.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &actionGuid, &trustData);
+
+    return status == ERROR_SUCCESS;
+}
+
+bool IsKnownSystemOrDriverDll(const std::string& lowerName, const std::string& lowerPath = "") {
+    if (HasCheatNamingPattern(lowerName)) return false;
+
+    // Evasion fix #7: Never trust unverified user-writable paths merely by filename
+    if (!lowerPath.empty()) {
+        if (lowerPath.find("\\temp\\") != std::string::npos ||
+            lowerPath.find("\\users\\public\\") != std::string::npos ||
+            lowerPath.find("\\downloads\\") != std::string::npos ||
+            lowerPath.find("\\desktop\\") != std::string::npos ||
+            lowerPath.find("\\appdata\\") != std::string::npos) {
+            return false;
+        }
     }
 
     char sysDir[MAX_PATH] = {0};
@@ -158,23 +142,16 @@ bool IsKnownSystemOrDriverDll(const std::string& lowerName) {
         if (GetFileAttributesA(wowWbemFile.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
     }
 
-    return false;
-}
-
-bool HasCheatNamingPattern(const std::string& lowerName) {
-    static const char* const kCheatPatterns[] = {
-        "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy", "kuraclient", "ravenbplus", "ravenclient", "doomsday",
-        "autoclicker", "cheat", "hack", "injected", "hook_x64", "payload", "aimassist",
-        "autocrystal", "crystalaura", "grimvelocity", "velocityspoof", "reachadjust", "customreach", "reachmodule",
-        "bape_", "xenos", "injector", "bloom", "bloomclient", "dragonite", "dragoniteclient", "mapper.dll", "javainjector"
-    };
-    for (const auto* pat : kCheatPatterns) {
-        if (lowerName.find(pat) != std::string::npos) return true;
+    if (!lowerPath.empty() && lowerPath.find("driverstore") != std::string::npos) {
+        return true;
     }
+
     return false;
 }
 
 bool IsKnownBenignExtractedNative(const std::string& lowerName, const std::string& lowerPath) {
+    if (HasCheatNamingPattern(lowerName)) return false;
+
     static const char* const kBenignExtractedLibs[] = {
         "speex", "libspeex", "opus", "libopus", "rnnoise", "soundtouch",
         "voicechat", "plasmo", "discord", "sqlite", "jna", "jnidispatch",
@@ -183,12 +160,34 @@ bool IsKnownBenignExtractedNative(const std::string& lowerName, const std::strin
         "simplevoicechat", "plasmovoice", "audioplayer", "authlib",
         "lz4", "zstd", "snappy", "sqlitejdbc", "discord-rpc", "discord_game_sdk", "jansi"
     };
+
+    // Evasion fix #7: Name must genuinely match an expected native library token.
+    // Substring in path alone does NOT grant trust.
+    bool nameMatches = false;
     for (const auto* lib : kBenignExtractedLibs) {
-        if (lowerName.find(lib) != std::string::npos || lowerPath.find(lib) != std::string::npos) {
-            return true;
+        if (lowerName.find(lib) != std::string::npos) {
+            nameMatches = true;
+            break;
         }
     }
-    return false;
+    if (!nameMatches) return false;
+
+    // Check that path is within expected game natives or extraction directories
+    if (!lowerPath.empty()) {
+        bool inExpectedDir = (lowerPath.find("natives") != std::string::npos ||
+                              lowerPath.find("extracted") != std::string::npos ||
+                              lowerPath.find(".minecraft") != std::string::npos ||
+                              lowerPath.find("prism") != std::string::npos ||
+                              lowerPath.find("curseforge") != std::string::npos ||
+                              lowerPath.find("feather") != std::string::npos ||
+                              lowerPath.find("lunar") != std::string::npos ||
+                              lowerPath.find("badlion") != std::string::npos ||
+                              lowerPath.find("modrinth") != std::string::npos ||
+                              lowerPath.find("temp") != std::string::npos);
+        if (!inExpectedDir) return false;
+    }
+
+    return true;
 }
 
 bool IsJdkOrJreModule(const std::string& lowerName, const std::string& lowerPath) {
@@ -413,51 +412,7 @@ uintptr_t GetRemoteProcAddress(HANDLE process, uintptr_t modBase, const char* pr
 }
 
 bool DecodePrologueHook(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType) {
-    BYTE code[16] = {0};
-    SIZE_T br = 0;
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(funcAddr), code, sizeof(code), &br) || br < 5) {
-        return false;
-    }
-
-    if (code[0] == 0xE9) {
-        int32_t disp = *reinterpret_cast<const int32_t*>(&code[1]);
-        destAddr = funcAddr + 5 + disp;
-        hookType = "JMP rel32 (0xE9)";
-        return true;
-    }
-    if (code[0] == 0xEB) {
-        int8_t disp = *reinterpret_cast<const int8_t*>(&code[1]);
-        destAddr = funcAddr + 2 + disp;
-        hookType = "JMP rel8 (0xEB)";
-        return true;
-    }
-    if (code[0] == 0xFF && code[1] == 0x25 && br >= 6) {
-        int32_t disp = *reinterpret_cast<const int32_t*>(&code[2]);
-        uintptr_t targetPtr = funcAddr + 6 + disp;
-        uintptr_t targetVal = 0;
-        SIZE_T readTarget = 0;
-        if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(targetPtr), &targetVal, sizeof(targetVal), &readTarget) && readTarget == sizeof(targetVal)) {
-            destAddr = targetVal;
-            hookType = "JMP [rip+disp32] (0xFF 0x25)";
-            return true;
-        }
-    }
-    if (code[0] == 0x48 && code[1] == 0xB8 && br >= 12) {
-        if ((code[10] == 0xFF && code[11] == 0xE0) || (code[10] == 0x50 && code[11] == 0xC3)) {
-            destAddr = *reinterpret_cast<const uint64_t*>(&code[2]);
-            hookType = "MOV RAX, imm64 / JMP RAX";
-            return true;
-        }
-    }
-    if (code[0] == 0x49 && code[1] == 0xBA && br >= 13) {
-        if (code[10] == 0x41 && code[11] == 0xFF && code[12] == 0xE2) {
-            destAddr = *reinterpret_cast<const uint64_t*>(&code[2]);
-            hookType = "MOV R10, imm64 / JMP R10";
-            return true;
-        }
-    }
-
-    return false;
+    return scanner::AnalyzeFunctionPrologue(process, funcAddr, destAddr, hookType);
 }
 
 bool ContainsEmbeddedPeSections(const BYTE* data, size_t len) {
@@ -871,10 +826,8 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                     }
                 }
 
-                // D. In-Memory Module Cheat String Scan for Any Non-System / Non-JDK Module
-                if (!IsWindowsSystemLocation(lowerPath) &&
-                    !IsJdkOrJreModule(lowerName, lowerPath) &&
-                    !IsKnownBenignExtractedNative(lowerName, lowerPath)) {
+                // D. In-Memory Module Cheat String Scan for Any Non-System Module
+                if (!IsWindowsSystemLocation(lowerPath)) {
                     std::string matchedPattern;
                     if (ScanModuleMemoryForCheats(process, base, matchedPattern)) {
                         Emit("Cheat Signatures in Loaded Module Memory",

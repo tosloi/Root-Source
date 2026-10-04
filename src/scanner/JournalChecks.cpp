@@ -633,10 +633,12 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
             }
         }
 
-        // 2. Scan MEM_PRIVATE committed memory for in-memory injected JAR archives (PK\x03\x04 with Manifest/Class entries)
+        // 2. Scan MEM_PRIVATE committed memory for in-memory injected JAR archives (PK\x03\x04) and bare .class files (0xCAFEBABE)
         if (isCommitted && mbi.Type == MEM_PRIVATE && isNotGuard && regionSize >= 1024 && regionSize <= 32 * 1024 * 1024) {
+            bool isExecutable = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+            bool isJvmCodeCache = scanner::IsJvmCodeCacheRegion(process, mbi.AllocationBase);
             bool isJvmHeap = false;
-            if (mbi.AllocationBase) {
+            if (!isExecutable && mbi.AllocationBase) {
                 SIZE_T totalAlloc = 0;
                 uintptr_t curP = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
                 MEMORY_BASIC_INFORMATION qmbi{};
@@ -644,18 +646,39 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                     if (qmbi.AllocationBase != mbi.AllocationBase) break;
                     totalAlloc += qmbi.RegionSize;
                     curP += qmbi.RegionSize;
-                    if (totalAlloc >= 16 * 1024 * 1024) {
-                        isJvmHeap = true;
-                        break;
-                    }
+                    if (totalAlloc >= 64 * 1024 * 1024) break;
+                }
+                // HotSpot JVM Java heap on x64 is a non-executable contiguous reservation >= 64MB (default >= 1GB)
+                if (totalAlloc >= 64 * 1024 * 1024) {
+                    isJvmHeap = true;
                 }
             }
+
+            // Whitelist benign standard Minecraft/Fabric/Java/library classes
+            static const char* const kBenignClassPrefixes[] = {
+                "net/minecraft/", "com/mojang/", "org/lwjgl/", "net/fabricmc/",
+                "org/spongepowered/", "com/google/", "it/unimi/", "org/objectweb/",
+                "java/", "javax/", "sun/", "com/sun/", "jdk/", "org/apache/",
+                "org/slf4j/", "ch/qos/logback/", "com/github/", "io/netty/",
+                "org/joml/", "com/google/gson/", "net/java/games/", "oshi/",
+                "me/jellysquid/", "net/coderbot/", "ca/spottedleaf/", "com/misterpemodder/"
+            };
+
+            static const char* const kCheatJarPatterns[] = {
+                "whoami", "arctic", "reachadjust", "modzik",
+                "pub/vape", "vape/", "vapeclient", "pub.vape",
+                "driplite", "drip/", "dripclient", "com/drip",
+                "skidfuscator", "aimassist", "triggerbot", "autoclicker",
+                "killaura", "modules/velocity", "velocitymodule", "cancelvelocity",
+                "zerovelocity", "grimvelocity", "velocityspoof", "bhop", "fastplacemodule"
+            };
 
             const size_t scanLimit = std::min<size_t>(regionSize, 64 * 1024);
             std::vector<BYTE> chunk(scanLimit);
             SIZE_T bytesRead = 0;
             if (ReadProcessMemory(process, mbi.BaseAddress, chunk.data(), chunk.size(), &bytesRead) && bytesRead >= 30) {
                 for (size_t i = 0; i + 30 < bytesRead; ++i) {
+                    // 2a. In-Memory JAR archive check (PK\x03\x04)
                     if (chunk[i] == 0x50 && chunk[i + 1] == 0x4B && chunk[i + 2] == 0x03 && chunk[i + 3] == 0x04) {
                         uint16_t nameLen = *reinterpret_cast<uint16_t*>(&chunk[i + 26]);
                         if (nameLen > 0 && nameLen < 256 && i + 30 + nameLen <= bytesRead) {
@@ -665,29 +688,12 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                             bool isManifest = (lowerEntry == "meta-inf/manifest.mf");
                             bool isClass = lowerEntry.ends_with(".class");
 
-                            // Whitelist benign standard Minecraft/Fabric/Java/library classes
-                            static const char* const kBenignClassPrefixes[] = {
-                                "net/minecraft/", "com/mojang/", "org/lwjgl/", "net/fabricmc/",
-                                "org/spongepowered/", "com/google/", "it/unimi/", "org/objectweb/",
-                                "java/", "javax/", "sun/", "com/sun/", "jdk/", "org/apache/",
-                                "org/slf4j/", "ch/qos/logback/", "com/github/", "io/netty/",
-                                "org/joml/", "com/google/gson/", "net/java/games/", "oshi/",
-                                "me/jellysquid/", "net/coderbot/", "ca/spottedleaf/", "com/misterpemodder/"
-                            };
                             bool isBenign = false;
                             for (const auto* pfx : kBenignClassPrefixes) {
                                 if (lowerEntry.starts_with(pfx)) { isBenign = true; break; }
                             }
                             if (isBenign) continue;
 
-                            static const char* const kCheatJarPatterns[] = {
-                                "whoami", "arctic", "reachadjust", "modzik",
-                                "pub/vape", "vape/", "vapeclient", "pub.vape",
-                                "driplite", "drip/", "dripclient", "com/drip",
-                                "skidfuscator", "aimassist", "triggerbot", "autoclicker",
-                                "killaura", "modules/velocity", "velocitymodule", "cancelvelocity",
-                                "zerovelocity", "grimvelocity", "velocityspoof", "bhop", "fastplacemodule"
-                            };
                             bool hasCheatIndicator = false;
                             for (const auto* pat : kCheatJarPatterns) {
                                 if (lowerEntry.find(pat) != std::string::npos) {
@@ -710,6 +716,88 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                                  " (unbacked injected archive).";
                                     summary.detections.push_back(std::move(d));
                                     break;
+                                }
+                            }
+                        }
+                    }
+
+                    // 2b. Bare in-memory .class file check (0xCAFEBABE) loaded via defineClass() without a JAR container
+                    if (i + 10 <= bytesRead &&
+                        chunk[i] == 0xCA && chunk[i + 1] == 0xFE && chunk[i + 2] == 0xBA && chunk[i + 3] == 0xBE) {
+                        uint16_t minorVer = (static_cast<uint16_t>(chunk[i + 4]) << 8) | chunk[i + 5];
+                        uint16_t majorVer = (static_cast<uint16_t>(chunk[i + 6]) << 8) | chunk[i + 7];
+                        uint16_t cpCount  = (static_cast<uint16_t>(chunk[i + 8]) << 8) | chunk[i + 9];
+
+                        if (majorVer >= 45 && majorVer <= 69 && cpCount >= 5 && cpCount < 10000) {
+                            size_t cpOff = i + 10;
+                            std::string detectedClassName;
+                            std::vector<std::string> cpStrings;
+                            bool hasCheatToken = false;
+                            std::string matchedCheat;
+
+                            for (uint16_t cpi = 1; cpi < cpCount && cpOff + 3 <= bytesRead; ++cpi) {
+                                uint8_t tag = chunk[cpOff++];
+                                if (tag == 1) { // CONSTANT_Utf8
+                                    if (cpOff + 2 > bytesRead) break;
+                                    uint16_t strLen = (static_cast<uint16_t>(chunk[cpOff]) << 8) | chunk[cpOff + 1];
+                                    cpOff += 2;
+                                    if (cpOff + strLen > bytesRead) break;
+                                    if (strLen > 0 && strLen < 512) {
+                                        std::string s(reinterpret_cast<const char*>(&chunk[cpOff]), strLen);
+                                        std::string lowerS = ToLowerStr(s);
+                                        cpStrings.push_back(s);
+                                        for (const auto* pat : kCheatJarPatterns) {
+                                            if (lowerS.find(pat) != std::string::npos) {
+                                                hasCheatToken = true;
+                                                matchedCheat = pat;
+                                                break;
+                                            }
+                                        }
+                                        if (detectedClassName.empty() && s.find('/') != std::string::npos && !s.starts_with("[")) {
+                                            detectedClassName = s;
+                                        }
+                                    }
+                                    cpOff += strLen;
+                                } else if (tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) {
+                                    cpOff += 4;
+                                } else if (tag == 5 || tag == 6) {
+                                    cpOff += 8;
+                                    ++cpi;
+                                } else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) {
+                                    cpOff += 2;
+                                } else if (tag == 15) {
+                                    cpOff += 3;
+                                } else {
+                                    break;
+                                }
+                            }
+
+                            if (detectedClassName.empty()) {
+                                detectedClassName = "InMemoryClass@" + HexStr(base + i);
+                            }
+
+                            bool isBenignClass = false;
+                            std::string lowerClass = ToLowerStr(detectedClassName);
+                            for (const auto* pfx : kBenignClassPrefixes) {
+                                if (lowerClass.starts_with(pfx)) { isBenignClass = true; break; }
+                            }
+
+                            if (!isBenignClass && (hasCheatToken || (!isJvmHeap && cpStrings.size() >= 3))) {
+                                std::string key = detectedClassName + "@" + HexStr(base + i);
+                                if (detectedInjectedJars.insert(key).second) {
+                                    Detection d;
+                                    d.message = hasCheatToken ? ("Injected Bare Class: Runtime-defined cheat class (" + detectedClassName + ")")
+                                                              : ("Injected Bare Class: Unbacked runtime-defined class (" + detectedClassName + ")");
+                                    d.severity = hasCheatToken ? Severity::Detect : Severity::Suspicious;
+                                    d.address = base + i;
+                                    d.baseAddress = base;
+                                    d.sourceFile = "In-Memory Class @ " + HexStr(base + i) + " (" + detectedClassName + ")";
+                                    d.hits = 1;
+                                    d.evidence = "Runtime-defined bare class file (0xCAFEBABE, Java v" + std::to_string(majorVer) +
+                                                 ", " + std::to_string(cpCount) + " CP entries) detected in private memory at " +
+                                                 HexStr(base + i) + " [Class: " + detectedClassName + "]" +
+                                                 (hasCheatToken ? (" matching cheat signature: " + matchedCheat) : " without backing JAR/disk image.");
+                                    summary.detections.push_back(std::move(d));
                                 }
                             }
                         }

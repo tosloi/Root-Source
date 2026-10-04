@@ -153,19 +153,33 @@ const std::vector<HookTarget> kHookTargets = {
     { "ntdll.dll", "NtCreateThread", "thread" },
     { "ntdll.dll", "NtCreateThreadEx", "thread" },
     { "ntdll.dll", "NtResumeThread", "thread" },
+    { "ntdll.dll", "NtSetInformationThread", "thread" },
     { "kernel32.dll", "CreateRemoteThread", "thread" },
+
+    // Generic Timing Hooking (triggerbot / tick spoofing)
+    { "winmm.dll", "timeGetTime", "timing" },
+    { "kernel32.dll", "QueryPerformanceCounter", "timing" },
+    { "kernel32.dll", "QueryPerformanceFrequency", "timing" },
 
     // Generic Render Hooking
     { "opengl32.dll", "wglSwapBuffers", "render" },
     { "opengl32.dll", "wglGetProcAddress", "render" },
+    { "opengl32.dll", "wglMakeCurrent", "render" },
+    { "opengl32.dll", "glDrawElements", "render" },
+    { "opengl32.dll", "glDrawArrays", "render" },
+    { "opengl32.dll", "glClear", "render" },
     { "gdi32.dll", "SwapBuffers", "render" },
     { "user32.dll", "PeekMessageW", "render" },
     { "user32.dll", "DispatchMessageW", "render" },
+    { "dxgi.dll", "CreateDXGIFactory", "render" },
+    { "d3d11.dll", "D3D11CreateDeviceAndSwapChain", "render" },
 
-    // Generic Detour Hooking
+    // Generic Detour & Anti-Analysis Hooking
     { "ntdll.dll", "LdrLoadDll", "detour" },
     { "ntdll.dll", "NtQuerySystemInformation", "detour" },
-    { "ntdll.dll", "NtQueryInformationProcess", "detour" }
+    { "ntdll.dll", "NtQueryInformationProcess", "detour" },
+    { "kernel32.dll", "IsDebuggerPresent", "detour" },
+    { "kernel32.dll", "CheckRemoteDebuggerPresent", "detour" }
 };
 
 struct ModuleExtent {
@@ -201,68 +215,101 @@ bool IsAddressInAnyModule(uintptr_t addr, const std::vector<ModuleExtent>& modul
     return false;
 }
 
-// Inspect export prologue for detour patterns (E9, EB, FF 25, 48 B8...FF E0, 48 B8...50 C3, CC)
+} // namespace
+
+// Inspect export prologue for detour patterns (E9, EB, FF 25, 48 B8...FF E0, 48 B8...50 C3, 49 BA...41 FF E2, 48 B9...FF E1, 68...C3, CC, 0F 0B)
 bool AnalyzeFunctionPrologue(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType) {
     BYTE code[16] = {0};
     SIZE_T br = 0;
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(funcAddr), code, sizeof(code), &br) || br < 8) {
+    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(funcAddr), code, sizeof(code), &br) || br < 5) {
         return false;
     }
 
     // 1. JMP rel32 (0xE9 disp32)
-    if (code[0] == 0xE9) {
-        int32_t disp = *reinterpret_cast<int32_t*>(&code[1]);
+    if (code[0] == 0xE9 && br >= 5) {
+        int32_t disp = *reinterpret_cast<const int32_t*>(&code[1]);
         destAddr = funcAddr + 5 + disp;
         hookType = "JMP rel32 (0xE9)";
         return true;
     }
 
     // 2. JMP rel8 (0xEB disp8)
-    if (code[0] == 0xEB) {
-        int8_t disp = static_cast<int8_t>(code[1]);
+    if (code[0] == 0xEB && br >= 2) {
+        int8_t disp = *reinterpret_cast<const int8_t*>(&code[1]);
         destAddr = funcAddr + 2 + disp;
         hookType = "JMP rel8 (0xEB)";
         return true;
     }
 
     // 3. JMP [RIP + disp32] (0xFF, 0x25)
-    if (code[0] == 0xFF && code[1] == 0x25) {
-        int32_t disp = *reinterpret_cast<int32_t*>(&code[2]);
+    if (code[0] == 0xFF && code[1] == 0x25 && br >= 6) {
+        int32_t disp = *reinterpret_cast<const int32_t*>(&code[2]);
         uintptr_t ptrAddr = funcAddr + 6 + disp;
         uintptr_t target = 0;
-        if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(ptrAddr), &target, sizeof(target), &br) && target != 0) {
+        SIZE_T readTarget = 0;
+        if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(ptrAddr), &target, sizeof(target), &readTarget) && target != 0) {
             destAddr = target;
             hookType = "JMP [RIP+disp32] (0xFF 0x25)";
             return true;
         }
     }
 
-    // 4. MOV RAX, imm64; JMP RAX (0x48, 0xB8 ... 0xFF, 0xE0)
-    if (code[0] == 0x48 && code[1] == 0xB8) {
-        uintptr_t imm = *reinterpret_cast<uintptr_t*>(&code[2]);
+    // 4. MOV RAX, imm64; JMP RAX (0x48, 0xB8 ... 0xFF, 0xE0) or PUSH RAX; RET (0x48, 0xB8 ... 0x50, 0xC3)
+    if (code[0] == 0x48 && code[1] == 0xB8 && br >= 12) {
+        uintptr_t imm = *reinterpret_cast<const uintptr_t*>(&code[2]);
         if (code[10] == 0xFF && code[11] == 0xE0) {
             destAddr = imm;
-            hookType = "MOV RAX, imm64; JMP RAX";
+            hookType = "MOV RAX, imm64 / JMP RAX";
             return true;
         }
         if (code[10] == 0x50 && code[11] == 0xC3) { // PUSH RAX; RET
             destAddr = imm;
-            hookType = "MOV RAX, imm64; PUSH RAX; RET";
+            hookType = "MOV RAX, imm64 / PUSH RAX / RET";
             return true;
         }
     }
 
-    // 5. INT3 software breakpoint (0xCC)
+    // 5. MOV R10, imm64; JMP R10 (0x49, 0xBA ... 0x41, 0xFF, 0xE2)
+    if (code[0] == 0x49 && code[1] == 0xBA && br >= 13) {
+        if (code[10] == 0x41 && code[11] == 0xFF && code[12] == 0xE2) {
+            destAddr = *reinterpret_cast<const uintptr_t*>(&code[2]);
+            hookType = "MOV R10, imm64 / JMP R10";
+            return true;
+        }
+    }
+
+    // 6. MOV RCX, imm64; JMP RCX (0x48, 0xB9 ... 0xFF, 0xE1)
+    if (code[0] == 0x48 && code[1] == 0xB9 && br >= 12) {
+        if (code[10] == 0xFF && code[11] == 0xE1) {
+            destAddr = *reinterpret_cast<const uintptr_t*>(&code[2]);
+            hookType = "MOV RCX, imm64 / JMP RCX";
+            return true;
+        }
+    }
+
+    // 7. PUSH imm32 (0x68); RET (0xC3)
+    if (code[0] == 0x68 && br >= 6 && code[5] == 0xC3) {
+        destAddr = static_cast<uintptr_t>(*reinterpret_cast<const uint32_t*>(&code[1]));
+        hookType = "PUSH imm32 / RET (0x68..0xC3)";
+        return true;
+    }
+
+    // 8. INT3 software breakpoint (0xCC)
     if (code[0] == 0xCC) {
         destAddr = funcAddr;
         hookType = "INT3 Breakpoint (0xCC)";
         return true;
     }
 
+    // 9. UD2 undefined instruction (0x0F 0x0B)
+    if (code[0] == 0x0F && code[1] == 0x0B) {
+        destAddr = funcAddr;
+        hookType = "UD2 Trap (0x0F 0x0B)";
+        return true;
+    }
+
     return false;
 }
-
-} // namespace
 
 void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
     if (!process) return;

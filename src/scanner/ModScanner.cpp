@@ -108,6 +108,9 @@ struct Analyzer {
         std::string embeddedModName;
         bool hasMapperClass = false;
         std::string mapperClassEvidence;
+        std::map<std::string, std::set<std::string>> packageValues;
+        std::set<std::string> triggeredAimAssistPkgs;
+        std::set<std::string> triggeredTriggerbotPkgs;
         auto lower=[](std::string value){for(auto& c:value)if(c>='A'&&c<='Z')c+=32;return value;};
         for(mz_uint i=0;i<total&&!cancel;++i) {
             mz_zip_archive_file_stat stat{};
@@ -278,6 +281,11 @@ struct Analyzer {
                 if(simple.size()<=2 && simple!="R") {++shortClasses;if(shortEvidence.size()<400)shortEvidence+=name+"; ";}
                 for(const auto& member:info.names){++memberCount;if(member.size()<=2)++shortMembers;}
 
+                std::string pkg;
+                auto lastSlash = name.find_last_of('/');
+                if (lastSlash != std::string::npos) pkg = name.substr(0, lastSlash);
+                for (const auto& s : info.strings) packageValues[pkg].insert(s);
+
                 // 1. Direct ghost client class check
                 if(name.find("com/arctic/yourmod/")!=std::string::npos||simple=="PandoraClientScreen"||
                    simple=="AimAssistHandler"||simple=="TriggerbotHandler"||simple=="HitboxExpanderConfig")
@@ -379,11 +387,23 @@ struct Analyzer {
                 bool network=false;std::set<std::string> classValues(info.strings.begin(),info.strings.end());
 
                 // 6. AimAssist AST capability heuristic (including mouse GCD and changeLookDirection)
-                bool modifiesLook = classValues.contains("method_5872") || classValues.contains("changeLookDirection") ||
-                                    classValues.contains("method_36456") || classValues.contains("method_36457") ||
-                                    classValues.contains("setPitch") || classValues.contains("setYaw") ||
-                                    classValues.contains("smoothAim") || classValues.contains("snapAim") ||
-                                    classValues.contains("SmoothLook");
+                bool hasDirectLook = classValues.contains("method_5872") || classValues.contains("changeLookDirection") ||
+                                     classValues.contains("method_36456") || classValues.contains("method_36457") ||
+                                     classValues.contains("setPitch") || classValues.contains("setYaw") ||
+                                     classValues.contains("smoothAim") || classValues.contains("snapAim") ||
+                                     classValues.contains("SmoothLook");
+                // Evasion fix #10: Account for reflection/MethodHandle/Unsafe rotation modification
+                bool hasReflectiveLook = (classValues.contains("java/lang/reflect/Method") ||
+                                          classValues.contains("java/lang/invoke/MethodHandle") ||
+                                          classValues.contains("sun/misc/Unsafe") ||
+                                          classValues.contains("jdk/internal/misc/Unsafe")) &&
+                                         (classValues.contains("class_746") || classValues.contains("ClientPlayerEntity") ||
+                                          classValues.contains("EntityPlayerSP") || classValues.contains("AbstractClientPlayerEntity") ||
+                                          classValues.contains("(FF)V") || classValues.contains("(F)V") ||
+                                          classValues.contains("yaw") || classValues.contains("pitch") ||
+                                          classValues.contains("field_70177_z") || classValues.contains("field_70125_A") ||
+                                          classValues.contains("changeLookDirection"));
+                bool modifiesLook = hasDirectLook || hasReflectiveLook;
                 bool hasAngleMath = classValues.contains("atan2") || classValues.contains("toDegrees") ||
                                     classValues.contains("class_3532") || classValues.contains("wrapDegrees") ||
                                     classValues.contains("method_15393") || classValues.contains("method_15338");
@@ -394,6 +414,7 @@ struct Analyzer {
                                         classValues.contains("aaDist") || classValues.contains("aaStickyTarget") ||
                                         classValues.contains("0.15000000596046448");
                 if(modifiesLook && hasAngleMath && hasCombatContext) {
+                    triggeredAimAssistPkgs.insert(pkg);
                     Finding(path,"Detected aim assist rotation logic","Class "+name+" combines player look direction modification with angle trigonometry, mouse GCD quantization, and entity targeting.",Severity::Detect,hash);
                 }
 
@@ -422,24 +443,34 @@ struct Analyzer {
                                                classValues.contains("setKeyPressed"));
                 bool hasReflectiveAttack = (classValues.contains("java/lang/reflect/Method") ||
                                             classValues.contains("java/lang/invoke/MethodHandle") ||
-                                            classValues.contains("sun/misc/Unsafe")) &&
+                                            classValues.contains("sun/misc/Unsafe") ||
+                                            classValues.contains("jdk/internal/misc/Unsafe")) &&
                                            (classValues.contains("interactionManager") || classValues.contains("field_1761") ||
                                             classValues.contains("gameMode") || classValues.contains("ClientPlayerInteractionManager") ||
                                             classValues.contains("class_636") || classValues.contains("attackMethod"));
                 bool hasAttackAction = hasDirectAttack || hasKeySimulationAttack || hasReflectiveAttack;
 
                 if(hasAttackCooldown && hasCrosshairOrHit && hasAttackAction) {
+                    triggeredTriggerbotPkgs.insert(pkg);
                     Finding(path,"Detected triggerbot combat logic","Class "+name+" combines attack cooldown evaluation, crosshair target inspection, and entity attack triggering.",Severity::Detect,hash);
                 } else if(hasCrosshairOrHit && (hasDirectAttack || hasKeySimulationAttack) && (classValues.contains("LivingEntity") || classValues.contains("class_1309"))) {
+                    triggeredTriggerbotPkgs.insert(pkg);
                     Finding(path,"Detected target-triggered auto-attack logic","Class "+name+" inspects crosshair entity target and dispatches automated attacks without player manual click.",Severity::Detect,hash);
                 }
 
                 // 8. Reach & Hitbox Expander AST capability heuristic
                 bool modifiesBoundingBox = classValues.contains("method_5829") || classValues.contains("getBoundingBox") || classValues.contains("method_1009");
+                bool hasReflectiveReach = (classValues.contains("java/lang/reflect/Method") ||
+                                           classValues.contains("java/lang/invoke/MethodHandle") ||
+                                           classValues.contains("sun/misc/Unsafe") ||
+                                           classValues.contains("jdk/internal/misc/Unsafe")) &&
+                                          (classValues.contains("reach") || classValues.contains("box") ||
+                                           classValues.contains("expand") || classValues.contains("interactionManager") ||
+                                           classValues.contains("ClientPlayerInteractionManager") || classValues.contains("class_636"));
                 bool modifiesReach = classValues.contains("getReachDistance") || classValues.contains("getExtendedReach") ||
                                      classValues.contains("reachDistance") || classValues.contains("reachAdjust") ||
                                      classValues.contains("ReachAdjust") || classValues.contains("setExpandHitboxEnabled") ||
-                                     classValues.contains("mihb");
+                                     classValues.contains("mihb") || hasReflectiveReach;
                 if((modifiesBoundingBox && modifiesReach) || classValues.contains("setExpandHitboxEnabled")) {
                     Finding(path,"Detected reach/hitbox expander logic","Class "+name+" contains entity bounding box expansion or reach distance modification.",Severity::Detect,hash);
                 }
@@ -532,6 +563,77 @@ struct Analyzer {
                 }
                 if(network)++networkClasses;
             } catch(const std::exception&) {++skipped;}
+        }
+
+        // 9. Cross-class capability evaluation (#9 remediation)
+        for (const auto& [pkg, pVals] : packageValues) {
+            if (pkg.empty()) continue;
+            // Whitelist standard Minecraft/Fabric/Mojang/library packages
+            if (pkg.starts_with("net/minecraft") || pkg.starts_with("net/fabricmc") ||
+                pkg.starts_with("org/spongepowered") || pkg.starts_with("com/mojang") ||
+                pkg.starts_with("cpw/mods/fml") || pkg.starts_with("net/neoforged") ||
+                pkg.starts_with("org/objectweb") || pkg.starts_with("java/") ||
+                pkg.starts_with("javax/") || pkg.starts_with("org/jetbrains") ||
+                pkg.starts_with("caffeinemc") || pkg.starts_with("me/jellysquid")) continue;
+
+            if (!triggeredAimAssistPkgs.contains(pkg)) {
+                bool pModifiesLook = pVals.contains("method_5872") || pVals.contains("changeLookDirection") ||
+                                     pVals.contains("method_36456") || pVals.contains("method_36457") ||
+                                     pVals.contains("setPitch") || pVals.contains("setYaw") ||
+                                     pVals.contains("smoothAim") || pVals.contains("snapAim") ||
+                                     pVals.contains("SmoothLook");
+                bool pAngleMath = pVals.contains("atan2") || pVals.contains("toDegrees") ||
+                                  pVals.contains("class_3532") || pVals.contains("wrapDegrees") ||
+                                  pVals.contains("method_15393") || pVals.contains("method_15338");
+                bool pCombatCtx = pVals.contains("method_18112") || pVals.contains("method_17742") ||
+                                  pVals.contains("class_1657") || pVals.contains("class_1297") ||
+                                  pVals.contains("gcdMin") || pVals.contains("getMouseGcd") ||
+                                  pVals.contains("aaFov") || pVals.contains("aaSmooth") ||
+                                  pVals.contains("aaDist") || pVals.contains("aaStickyTarget") ||
+                                  pVals.contains("0.15000000596046448");
+                if (pModifiesLook && pAngleMath && pCombatCtx) {
+                    Finding(path, "Detected cross-class aim assist logic (review)",
+                            "Package " + pkg + " combines player look direction modification with angle math and entity targeting split across multiple classes.",
+                            Severity::Suspicious, hash);
+                }
+            }
+
+            if (!triggeredTriggerbotPkgs.contains(pkg)) {
+                bool pAttackCooldown = pVals.contains("method_7261") || pVals.contains("getAttackCooldownProgress") ||
+                                       pVals.contains("getAttackStrengthScale") || pVals.contains("getCooledAttackStrength") ||
+                                       pVals.contains("func_184825_o");
+                bool pCrosshairOrHit = pVals.contains("class_3966") || pVals.contains("field_1765") ||
+                                       pVals.contains("crosshairTarget") || pVals.contains("targetedEntity") ||
+                                       pVals.contains("hitResult") || pVals.contains("crosshairPickEntity") ||
+                                       pVals.contains("pointedEntity") || pVals.contains("field_71476_x") ||
+                                       pVals.contains("objectMouseOver") || pVals.contains("field_147125_j") ||
+                                       pVals.contains("field_1753") || pVals.contains("EntityHitResult");
+                bool pDirectAttack = pVals.contains("method_2918") || pVals.contains("method_6104") ||
+                                     pVals.contains("method_23667") || pVals.contains("doAttack") ||
+                                     pVals.contains("attackEntity") || pVals.contains("attack") ||
+                                     pVals.contains("startAttack") || pVals.contains("field_1729") ||
+                                     pVals.contains("attackMethod") || pVals.contains("func_78764_a") ||
+                                     pVals.contains("func_147116_af") || pVals.contains("clickMouse") ||
+                                     pVals.contains("swingHand") || pVals.contains("swingArm") ||
+                                     pVals.contains("func_184609_a");
+                bool pKeyAttack = (pVals.contains("attackKey") || pVals.contains("keyAttack") ||
+                                   pVals.contains("field_1904") || pVals.contains("key.attack")) &&
+                                  (pVals.contains("setPressed") || pVals.contains("wasPressed") ||
+                                   pVals.contains("method_1428") || pVals.contains("method_1434") ||
+                                   pVals.contains("setKeyPressed"));
+                bool pReflAttack = (pVals.contains("java/lang/reflect/Method") ||
+                                    pVals.contains("java/lang/invoke/MethodHandle") ||
+                                    pVals.contains("sun/misc/Unsafe") ||
+                                    pVals.contains("jdk/internal/misc/Unsafe")) &&
+                                   (pVals.contains("interactionManager") || pVals.contains("field_1761") ||
+                                    pVals.contains("gameMode") || pVals.contains("ClientPlayerInteractionManager") ||
+                                    pVals.contains("class_636") || pVals.contains("attackMethod"));
+                if (pAttackCooldown && pCrosshairOrHit && (pDirectAttack || pKeyAttack || pReflAttack)) {
+                    Finding(path, "Detected cross-class triggerbot logic (review)",
+                            "Package " + pkg + " combines attack cooldown evaluation, crosshair target inspection, and entity attack actions split across multiple classes.",
+                            Severity::Suspicious, hash);
+                }
+            }
         }
         if (hasEmbeddedNative && (hasEmbeddedMod || hasMapperClass)) {
             Finding(path, "Embedded Bytecode Mapper / Native Mod Injector in Archive",
