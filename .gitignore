@@ -1,20 +1,26 @@
-# Build outputs
+# Build outputs and binaries
 build/
 bin/
 obj/
+release/
 *.obj
 *.pdb
 *.ilk
 *.exp
 *.lib
+*.exe
+*.aps
 
-# Scratch and test scratch
+# Temporary and preview files
+report-preview.html
 scratch/
 backups/
 outputs/
+prototype/
 
-# Python cache
+# Python scripts and cache
 __pycache__/
+*.py
 *.pyc
 
 # Blender auto-backups
