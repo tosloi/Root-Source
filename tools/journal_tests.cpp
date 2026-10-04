@@ -421,7 +421,88 @@ int main() {
 
         scanner::StopAttachWatcher();
 
-        std::cout << "PASS: All detection engines verified (Journal, ManualMap, Header-Stripped PE, Headerless .text Section, Sparse Delimited Strings, Stack-Strings, Region, VA, Shellcode, Render, JNativeHook, JVMTI, Jnic, Cheat T, Modifications, Keyauth, eAuth, Suspicious Unloaded Module, Disguised PNG DLL, Fileless PNG Payload, Direct Syscalls, Bytecode Mapper, Stager URLs, Attach Watcher, Bare Class 0xCAFEBABE, defineHiddenClass Correlation).\n";
+        // 7. Test Static Embedded Payload Scanner (.rsrc and PE overlay with nested PE and JAR)
+        wchar_t tempPath[MAX_PATH] = {0};
+        GetTempPathW(MAX_PATH, tempPath);
+        std::wstring mockExe = std::wstring(tempPath) + L"mock_injector.exe";
+        {
+            std::vector<BYTE> exeBytes(16384, 0);
+            auto* dHdr = reinterpret_cast<IMAGE_DOS_HEADER*>(exeBytes.data());
+            dHdr->e_magic = IMAGE_DOS_SIGNATURE; // 'MZ'
+            dHdr->e_lfanew = 128;
+            auto* ntHdr = reinterpret_cast<IMAGE_NT_HEADERS*>(exeBytes.data() + 128);
+            ntHdr->Signature = IMAGE_NT_SIGNATURE;
+            ntHdr->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+            ntHdr->FileHeader.NumberOfSections = 2;
+            ntHdr->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+            ntHdr->OptionalHeader.Magic = 0x20B; // PE32+
+            
+            // Section 1: .text
+            auto* secText = IMAGE_FIRST_SECTION(ntHdr);
+            memcpy(secText->Name, ".text\0\0\0", 8);
+            secText->VirtualAddress = 0x1000;
+            secText->Misc.VirtualSize = 0x1000;
+            secText->PointerToRawData = 512;
+            secText->SizeOfRawData = 512;
+            secText->Characteristics = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ;
+
+            // Section 2: .rsrc with embedded DLL
+            auto* secRsrc = secText + 1;
+            memcpy(secRsrc->Name, ".rsrc\0\0\0", 8);
+            secRsrc->VirtualAddress = 0x2000;
+            secRsrc->Misc.VirtualSize = 0x1000;
+            secRsrc->PointerToRawData = 1024;
+            secRsrc->SizeOfRawData = 2048;
+            secRsrc->Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA;
+
+            // Embed nested PE image in .rsrc at raw offset 1024 + 64
+            size_t nestedPeOff = 1024 + 64;
+            auto* subDos = reinterpret_cast<IMAGE_DOS_HEADER*>(exeBytes.data() + nestedPeOff);
+            subDos->e_magic = IMAGE_DOS_SIGNATURE;
+            subDos->e_lfanew = 128;
+            auto* subNt = reinterpret_cast<IMAGE_NT_HEADERS*>(exeBytes.data() + nestedPeOff + 128);
+            subNt->Signature = IMAGE_NT_SIGNATURE;
+            subNt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+            subNt->FileHeader.NumberOfSections = 1;
+            subNt->FileHeader.Characteristics = IMAGE_FILE_DLL;
+            subNt->OptionalHeader.Magic = 0x20B;
+
+            // Embed JAR archive in PE Overlay (past 1024 + 2048 = 3072, at offset 4096)
+            size_t jarOverlayOff = 4096;
+            exeBytes[jarOverlayOff] = 0x50;
+            exeBytes[jarOverlayOff + 1] = 0x4B;
+            exeBytes[jarOverlayOff + 2] = 0x03;
+            exeBytes[jarOverlayOff + 3] = 0x04;
+            const std::string entry = "net/cheat/Hook.class";
+            *reinterpret_cast<uint16_t*>(&exeBytes[jarOverlayOff + 26]) = static_cast<uint16_t>(entry.size());
+            memcpy(&exeBytes[jarOverlayOff + 30], entry.data(), entry.size());
+
+            HANDLE hMock = CreateFileW(mockExe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hMock != INVALID_HANDLE_VALUE) {
+                DWORD written = 0;
+                WriteFile(hMock, exeBytes.data(), static_cast<DWORD>(exeBytes.size()), &written, nullptr);
+                CloseHandle(hMock);
+            }
+        }
+
+        scanner::EmbeddedScanResult embedTest = scanner::ScanExecutableForEmbeddedPayloads(mockExe);
+        DeleteFileW(mockExe.c_str());
+
+        bool foundEmbeddedPe = false;
+        bool foundEmbeddedJar = false;
+        for (const auto& p : embedTest.payloads) {
+            if (p.type.find("Embedded DLL") != std::string::npos && p.location.find(".rsrc") != std::string::npos) {
+                foundEmbeddedPe = true;
+            }
+            if (p.type.find("Embedded JAR") != std::string::npos && p.location.find("Overlay") != std::string::npos) {
+                foundEmbeddedJar = true;
+            }
+        }
+        if (!embedTest.found || !foundEmbeddedPe || !foundEmbeddedJar) {
+            throw std::runtime_error("Failed to detect embedded PE / JAR payloads in executable .rsrc and overlay");
+        }
+
+        std::cout << "PASS: All detection engines verified (Journal, ManualMap, Header-Stripped PE, Headerless .text Section, Sparse Delimited Strings, Stack-Strings, Region, VA, Shellcode, Render, JNativeHook, JVMTI, Jnic, Cheat T, Modifications, Keyauth, eAuth, Suspicious Unloaded Module, Disguised PNG DLL, Fileless PNG Payload, Direct Syscalls, Bytecode Mapper, Stager URLs, Attach Watcher, Bare Class 0xCAFEBABE, defineHiddenClass Correlation, Embedded PE/JAR Payload Scanner).\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";

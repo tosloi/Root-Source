@@ -19,10 +19,30 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
 #pragma comment(lib, "wevtapi.lib")
 
 namespace scanner {
 namespace {
+
+static const char* const kWhitelistedLaunchers[] = {
+    "modrinth app.exe", "modrinth.exe", "prism launcher.exe", "prismlauncher.exe",
+    "multimc.exe", "curseforge.exe", "curseforge.overwolf.exe", "overwolf.exe",
+    "overwolfbrowser.exe", "minecraft.exe", "minecraftlauncher.exe",
+    "lunar client.exe", "lunarclient.exe", "badlion client.exe", "badlionclient.exe",
+    "feather.exe", "feather launcher.exe", "tlauncher.exe", "atlauncher.exe",
+    "gdlauncher.exe", "techniclauncher.exe", "steam.exe", "steamwebhelper.exe",
+    "epicgameslauncher.exe", "csrss.exe", "lsass.exe", "services.exe", "smss.exe",
+    "taskmgr.exe", "perfmon.exe", "explorer.exe", "devenv.exe", "code.exe",
+    "antigravity.exe", "root.exe", "pbs.exe"
+};
+
 
 std::string HexStr(uintptr_t val) {
     std::ostringstream oss;
@@ -53,8 +73,173 @@ const std::vector<std::string> kKnownVulnerableDrivers = {
     "speedfan.sys", "atillk64.sys", "cpuz141.sys", "directio64.sys", "gva.sys",
     "amifldrv64.sys", "pcileech.sys", "mapmem.sys", "winio64.sys", "inpoutx64.sys"
 };
-
 } // namespace
+
+EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath) {
+    EmbeddedScanResult res;
+    if (exePath.empty()) return res;
+
+    HANDLE hFile = CreateFileW(exePath.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return res;
+
+    LARGE_INTEGER liSize{};
+    if (!GetFileSizeEx(hFile, &liSize) || liSize.QuadPart < 4096 || liSize.QuadPart > 512 * 1024 * 1024) {
+        CloseHandle(hFile);
+        return res;
+    }
+    const size_t fileSize = static_cast<size_t>(liSize.QuadPart);
+
+    HANDLE hMapping = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hMapping) {
+        CloseHandle(hFile);
+        return res;
+    }
+
+    const BYTE* fileBase = static_cast<const BYTE*>(MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0));
+    if (!fileBase) {
+        CloseHandle(hMapping);
+        CloseHandle(hFile);
+        return res;
+    }
+
+    // Validate outer DOS & NT headers of the host executable
+    if (fileSize >= sizeof(IMAGE_DOS_HEADER)) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(fileBase);
+        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew >= sizeof(IMAGE_DOS_HEADER) &&
+            static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) <= fileSize) {
+
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(fileBase + dos->e_lfanew);
+            if (nt->Signature == IMAGE_NT_SIGNATURE) {
+                WORD numSections = nt->FileHeader.NumberOfSections;
+                if (numSections >= 1 && numSections <= 96) {
+                    const auto* sections = IMAGE_FIRST_SECTION(nt);
+                    size_t maxRawExtent = 0;
+
+                    auto ScanBufferForPayloads = [&](const BYTE* buf, size_t bufLen, size_t fileOffsetBase, const std::string& locationName) {
+                        for (size_t off = 0; off + 64 <= bufLen; ++off) {
+                            // 1. Embedded PE image (MZ/PE)
+                            if (buf[off] == 0x4D && buf[off + 1] == 0x5A) { // 'MZ'
+                                if (fileOffsetBase + off > 0 && off + sizeof(IMAGE_DOS_HEADER) <= bufLen) {
+                                    const auto* subDos = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf + off);
+                                    if (subDos->e_lfanew >= 64 && subDos->e_lfanew <= 4096 &&
+                                        off + subDos->e_lfanew + sizeof(IMAGE_NT_HEADERS) <= bufLen) {
+                                        const auto* subNt = reinterpret_cast<const IMAGE_NT_HEADERS*>(buf + off + subDos->e_lfanew);
+                                        if (subNt->Signature == IMAGE_NT_SIGNATURE) {
+                                            WORD subMachine = subNt->FileHeader.Machine;
+                                            WORD subSecs = subNt->FileHeader.NumberOfSections;
+                                            WORD subMagic = *reinterpret_cast<const WORD*>(&subNt->OptionalHeader);
+                                            if ((subMachine == IMAGE_FILE_MACHINE_AMD64 || subMachine == IMAGE_FILE_MACHINE_I386) &&
+                                                (subSecs >= 1 && subSecs <= 96) &&
+                                                (subMagic == 0x10B || subMagic == 0x20B)) {
+
+                                                bool isDll = (subNt->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
+                                                DWORD subSizeOfImage = *reinterpret_cast<const DWORD*>(
+                                                    reinterpret_cast<const BYTE*>(&subNt->OptionalHeader) + 56);
+                                                EmbeddedPayload p;
+                                                p.type = isDll ? "Embedded DLL (PE image)" : "Embedded Executable (PE image)";
+                                                p.location = locationName;
+                                                p.fileOffset = fileOffsetBase + off;
+                                                p.size = subSizeOfImage;
+                                                p.detail = std::string(subMachine == IMAGE_FILE_MACHINE_AMD64 ? "x64" : "x86") +
+                                                           " " + (isDll ? "DLL" : "EXE") + " with " + std::to_string(subSecs) + " sections";
+                                                res.found = true;
+                                                res.payloads.push_back(std::move(p));
+                                                off += subDos->e_lfanew + sizeof(IMAGE_NT_HEADERS);
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. Embedded JAR archive (PK\x03\x04)
+                            if (buf[off] == 0x50 && buf[off + 1] == 0x4B && buf[off + 2] == 0x03 && buf[off + 3] == 0x04) {
+                                if (off + 30 <= bufLen) {
+                                    uint16_t nameLen = *reinterpret_cast<const uint16_t*>(&buf[off + 26]);
+                                    if (nameLen > 0 && nameLen < 256 && off + 30 + nameLen <= bufLen) {
+                                        std::string entryName(reinterpret_cast<const char*>(&buf[off + 30]), nameLen);
+                                        std::string lowerEntry = ToLowerStr(entryName);
+                                        if (lowerEntry.ends_with(".class") || lowerEntry.starts_with("meta-inf/") ||
+                                            lowerEntry.find('/') != std::string::npos) {
+                                            EmbeddedPayload p;
+                                            p.type = "Embedded JAR archive";
+                                            p.location = locationName;
+                                            p.fileOffset = fileOffsetBase + off;
+                                            p.detail = "ZIP entry: " + entryName;
+                                            res.found = true;
+                                            res.payloads.push_back(std::move(p));
+                                            off += 30 + nameLen;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 3. Embedded Java Class file (0xCAFEBABE)
+                            if (buf[off] == 0xCA && buf[off + 1] == 0xFE && buf[off + 2] == 0xBA && buf[off + 3] == 0xBE) {
+                                if (off + 10 <= bufLen) {
+                                    uint16_t minorVer = (static_cast<uint16_t>(buf[off + 4]) << 8) | buf[off + 5];
+                                    uint16_t majorVer = (static_cast<uint16_t>(buf[off + 6]) << 8) | buf[off + 7];
+                                    uint16_t cpCount  = (static_cast<uint16_t>(buf[off + 8]) << 8) | buf[off + 9];
+                                    if ((minorVer == 0x0000 || minorVer == 0xFFFF) &&
+                                        (majorVer >= 52 && majorVer <= 72) &&
+                                        (cpCount >= 5 && cpCount < 16384)) {
+                                        EmbeddedPayload p;
+                                        p.type = "Embedded Java Class (.class)";
+                                        p.location = locationName;
+                                        p.fileOffset = fileOffsetBase + off;
+                                        p.detail = "Java v" + std::to_string(majorVer) + ", " + std::to_string(cpCount) + " CP entries";
+                                        res.found = true;
+                                        res.payloads.push_back(std::move(p));
+                                        off += 10;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    // Inspect sections: .rsrc, resources, .data, .rdata, custom payload sections
+                    for (WORD i = 0; i < numSections; ++i) {
+                        const auto& sec = sections[i];
+                        size_t secRawOff = sec.PointerToRawData;
+                        size_t secRawSz = sec.SizeOfRawData;
+
+                        if (secRawOff + secRawSz <= fileSize) {
+                            maxRawExtent = (std::max)(maxRawExtent, secRawOff + secRawSz);
+
+                            char secName[9] = {0};
+                            memcpy(secName, sec.Name, 8);
+                            std::string sName = secName;
+                            std::string lowerSec = ToLowerStr(sName);
+
+                            if (lowerSec.find("rsrc") != std::string::npos ||
+                                lowerSec.find("data") != std::string::npos ||
+                                lowerSec.find("payload") != std::string::npos ||
+                                lowerSec.find("pack") != std::string::npos) {
+                                ScanBufferForPayloads(fileBase + secRawOff, secRawSz, secRawOff, "PE Section [" + sName + "]");
+                            }
+                        }
+                    }
+
+                    // Inspect PE Overlay (raw bytes appended past the end of the last PE section)
+                    if (fileSize > maxRawExtent + 64) {
+                        size_t overlayOff = maxRawExtent;
+                        size_t overlayLen = fileSize - maxRawExtent;
+                        ScanBufferForPayloads(fileBase + overlayOff, overlayLen, overlayOff, "PE Overlay");
+                    }
+                }
+            }
+        }
+    }
+
+    UnmapViewOfFile(fileBase);
+    CloseHandle(hMapping);
+    CloseHandle(hFile);
+    return res;
+}
 
 void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
     std::unordered_set<std::string> reportedMessages;
@@ -618,17 +803,6 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                     }
                 }
 
-                static const char* const kWhitelistedLaunchers[] = {
-                    "modrinth app.exe", "modrinth.exe", "prism launcher.exe", "prismlauncher.exe",
-                    "multimc.exe", "curseforge.exe", "curseforge.overwolf.exe", "overwolf.exe",
-                    "overwolfbrowser.exe", "minecraft.exe", "minecraftlauncher.exe",
-                    "lunar client.exe", "lunarclient.exe", "badlion client.exe", "badlionclient.exe",
-                    "feather.exe", "feather launcher.exe", "tlauncher.exe", "atlauncher.exe",
-                    "gdlauncher.exe", "techniclauncher.exe", "steam.exe", "steamwebhelper.exe",
-                    "epicgameslauncher.exe", "csrss.exe", "lsass.exe", "services.exe", "smss.exe",
-                    "taskmgr.exe", "perfmon.exe", "explorer.exe", "devenv.exe", "code.exe",
-                    "antigravity.exe", "root.exe", "pbs.exe"
-                };
 
                 std::unordered_set<DWORD> reportedWriterPids;
 
@@ -674,12 +848,11 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                                 if (e.GrantedAccess & 0x0008) accessStr += "PROCESS_VM_OPERATION ";
                                 if (e.GrantedAccess & 0x0002) accessStr += "PROCESS_CREATE_THREAD ";
 
-                                Emit("Out-of-Process Memory Writer / External Process Handle", Severity::Detect,
-                                     "External process '" + holderName + "' (PID " + std::to_string(holderPid) +
-                                     ") holds an active handle to Minecraft javaw.exe with memory manipulation rights (" +
-                                     accessStr + "GrantedAccess: " + HexStr(e.GrantedAccess) +
-                                     "). External cheat tool performing out-of-process memory manipulation / WriteProcessMemory.",
-                                     holderName);
+                                RecordContextObservation(summary, "Process '" + holderName + "' holds a handle to the selected Java process with access " + accessStr + ". Access rights do not establish that memory was written.");
+
+                                // Static inspection of external process's executable for embedded payload (DLL/JAR/Class in .rsrc or overlay)
+                                // Packaged resources are not evidence of injection into Java.
+
                             }
                         }
                         CloseHandle(hTarget);
@@ -821,6 +994,9 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                                                            "), which was subsequently deleted from disk.";
                                     Emit("BAM Registry Forensics: Deleted Temporary Executable", Severity::Suspicious, evidence, pathUtf8);
                                 }
+                                // Rule 3: Executable executed recently from user/temp directory containing embedded payload in .rsrc/overlay
+                                // Recent execution plus bundled resources does not establish payload execution.
+
                             }
                             valNameLen = sizeof(valName) / sizeof(wchar_t);
                             valDataLen = sizeof(valData);
@@ -1273,12 +1449,9 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
 
                                             char accHex[32];
                                             snprintf(accHex, sizeof(accHex), "0x%lx", static_cast<unsigned long>(h.GrantedAccess));
-                                            Emit("External Process Holding In-Flight Memory Access (Dormant Controller / Injector)",
-                                                 Severity::Detect,
-                                                 "External process '" + pathStr + "' (PID " + std::to_string(extPid) +
-                                                 ") holds an open handle with PROCESS_VM_WRITE | PROCESS_VM_OPERATION access (" +
-                                                 accHex + ") to the game process. Used by dormant loaders and external cheat injectors to modify game memory.",
-                                                 pathStr);
+                                            RecordContextObservation(summary, "Process '" + pathStr + "' (PID " + std::to_string(extPid) + ") holds a handle to selected Java with access " + accHex + ". This is permission to access memory, not evidence of a write or injection.");
+                                            // Handle access and bundled archives do not establish an injected payload.
+
                                         }
                                     }
                                     CloseHandle(hExtProc);

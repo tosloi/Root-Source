@@ -4,15 +4,16 @@
 #include <fstream>
 #include <stdexcept>
 int main(int argc,char** argv) {
-    if(argc<2)return 2;
-    if(std::string(argv[1])=="--inspect" && argc==3) {
+    std::string fixtureDir = (argc >= 2) ? argv[1] : (std::filesystem::exists("build/mod-fixture") ? "build/mod-fixture" : "");
+    if(fixtureDir.empty())return 2;
+    if(fixtureDir=="--inspect" && argc==3) {
         scanner::ScanSummary actual;std::atomic<bool> cancel=false;
         scanner::ScanMods("javaw.exe --gameDir \""+std::string(argv[2])+"\"",actual,cancel);
         for(const auto& d:actual.detections)std::cout<<d.message<<" | "<<d.sourceFile<<"\n";
         for(const auto& note:actual.notes)std::cout<<note<<"\n";
         return 0;
     }
-    std::string command="javaw.exe --gameDir \""+std::string(argv[1])+"\"";
+    std::string command="javaw.exe --gameDir \""+fixtureDir+"\"";
     auto paths=scanner::DiscoverModPaths(command+" -cp \"C:\\launcher\\fabric-loader.jar;C:\\launcher\\minecraft.jar\"");
     if(paths.size()!=1)throw std::runtime_error("Path discovery failed");
     scanner::ScanSummary summary;std::atomic<bool> cancel=false;

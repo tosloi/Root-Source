@@ -1,8 +1,14 @@
 #include "scanner/ContextObservations.hpp"
+#include "scanner/ModuleIndicators.hpp"
 #include <stdexcept>
 #include <iostream>
 int main() {
     auto expect=[](bool ok){if(!ok)throw std::runtime_error("Context attribution regression");};
+    expect(scanner::SpecificModuleIndicator("Java_sun_net_spi_DefaultProxySelector_getSystemProxy eauth reauthenticate keyauth entropy").empty());
+    expect(scanner::SpecificModuleIndicator("notbloomclienthelper").empty());
+    expect(scanner::SpecificModuleIndicator("bloommodulebridge") == "bloommodulebridge");
+    expect(scanner::SpecificModuleIndicator("prefix/bloomclient/Class") == "bloomclient");
+    expect(scanner::SpecificModuleIndicator("ravenclient") == "ravenclient");
     using scanner::TcpObservation;
     TcpObservation java{2124,5,0x0100007f,100,0x0100007f,200};
     TcpObservation launcher{3333,5,0x0100007f,200,0x0100007f,100};

@@ -44,6 +44,22 @@ namespace scanner {
 // - Generic Screenshot Residue
 // - Manual Mapped Kernel Driver
 // - Boot Integrity TYPE V Suite (Hardware, Configuration, Sequence, Tampering, Address, Chain Discrepancies)
+struct EmbeddedPayload {
+    std::string type; // "Embedded DLL (PE image)", "Embedded JAR archive", "Embedded Java Class (.class)"
+    std::string location; // "PE Section [.rsrc]", "PE Overlay", etc.
+    size_t fileOffset{0};
+    size_t size{0};
+    std::string detail;
+};
+
+struct EmbeddedScanResult {
+    bool found{false};
+    std::vector<EmbeddedPayload> payloads;
+};
+
+// Scans an on-disk executable's .rsrc section, data sections, and overlay data for embedded PE images (MZ/PE) and JAR archives (PK\x03\x04)
+EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath);
+
 void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel);
 
 } // namespace scanner

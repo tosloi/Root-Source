@@ -212,6 +212,7 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
     std::unordered_set<uintptr_t> reportedUnbackedPes;
     std::unordered_set<std::string> detectedInjectedJars;
     std::unordered_set<uintptr_t> checkedAllocBases;
+    size_t ordinaryClasses = 0;
 
     // 1. Scan memory for unbacked executable PE images (Manual Mapping / Reflective DLL injection)
     while (addr < maxAddr && !cancel.load()) {
@@ -223,6 +224,12 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
         const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
         const uintptr_t allocBase = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
         const size_t regionSize = mbi.RegionSize;
+
+        // Advance before processing so every skip path makes forward progress.
+        // In particular, skipping a normal JVM code cache must not revisit it.
+        const uintptr_t next = base + regionSize;
+        if (next <= addr || next < base) break;
+        addr = next;
 
         bool isCommitted = (mbi.State == MEM_COMMIT);
         bool isExecutable = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
@@ -789,6 +796,9 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
 
                             bool isBenignClass = false;
                             std::string lowerClass = ToLowerStr(detectedClassName);
+                            // JVM object descriptors may wrap a class name as Lpackage/Class;.
+                            if (lowerClass.starts_with("l") && lowerClass.ends_with(";"))
+                                lowerClass = lowerClass.substr(1, lowerClass.size() - 2);
                             for (const auto* pfx : kBenignClassPrefixes) {
                                 if (lowerClass.starts_with(pfx)) { isBenignClass = true; break; }
                             }
@@ -814,7 +824,10 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                 }
                             }
 
-                            if (!isBenignClass && (hasCheatToken || (!isJvmHeap && cpStrings.size() >= 3))) {
+                            if (!hasCheatToken) ++ordinaryClasses;
+                            // Class bytes and runtime-generated lambdas are normal JVM data.
+                            // Their memory location cannot establish an absent backing JAR.
+                            if (!isBenignClass && hasCheatToken) {
                                 std::string key = detectedClassName + "@" + HexStr(base + i);
                                 if (detectedInjectedJars.insert(key).second) {
                                     Detection d;
@@ -847,10 +860,11 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
             }
         }
 
-        const uintptr_t next = base + regionSize;
-        if (next <= addr) break;
-        addr = next;
     }
+
+    if (ordinaryClasses)
+        summary.notes.push_back("Context only: observed " + std::to_string(ordinaryClasses) +
+            " Java class records without a specific cheat marker. Class bytes in private memory are normal JVM activity and are not counted as injected classes.");
 
     // 3. Scan loaded modules for Ghost DLLs (modules mapped into process whose on-disk file was removed)
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);

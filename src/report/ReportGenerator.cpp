@@ -117,7 +117,7 @@ std::string GenerateHtmlReport(const scanner::ScanSummary& summary,const std::st
         if (lowerFile.ends_with(".png") || lowerMsg.find(".png") != std::string::npos || lowerMsg.find("fileless") != std::string::npos) {
             fileLabel = "Injected Fileless Payload (.png)";
         } else if (isInject) {
-            fileLabel = "Injected DLL / Module";
+            fileLabel = "Module / Evidence source";
         } else if (lowerFile.ends_with(".jar") || lowerMsg.find("mod:") != std::string::npos || lowerMsg.find("mod ") != std::string::npos || lowerMsg.find("class signature") != std::string::npos) {
             fileLabel = "Mod file";
         } else if (IsSystemIntegrityDetection(d.message)) {

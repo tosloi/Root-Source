@@ -1,5 +1,6 @@
 // C++, src/scanner/DllForensics.cpp, MSVC x64 Native / Windows 10 & 11
 #include "scanner/DllForensics.hpp"
+#include "scanner/ModuleIndicators.hpp"
 #include "scanner/AdvancedDetections.hpp"
 
 #ifndef NOMINMAX
@@ -244,10 +245,13 @@ bool IsSideloadableSystemDllName(const std::string& lowerName) {
 
 bool ScanModuleMemoryForCheats(HANDLE process, uintptr_t base, std::string& matchedPattern) {
     if (!process || !base) return false;
-    std::vector<BYTE> buf(2 * 1024 * 1024, 0);
+    MODULEINFO info{};
+    if (!GetModuleInformation(process, reinterpret_cast<HMODULE>(base), &info, sizeof(info)) || !info.SizeOfImage)
+        return false;
+    std::vector<BYTE> buf(std::min<size_t>(info.SizeOfImage, 2 * 1024 * 1024), 0);
     SIZE_T br = 0;
     if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base), buf.data(), buf.size(), &br) || br < 512) {
-        buf.resize(64 * 1024);
+        buf.resize(std::min<size_t>(info.SizeOfImage, 64 * 1024));
         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base), buf.data(), buf.size(), &br) || br < 512) {
             return false;
         }
@@ -255,24 +259,9 @@ bool ScanModuleMemoryForCheats(HANDLE process, uintptr_t base, std::string& matc
     std::string memStr(reinterpret_cast<char*>(buf.data()), br);
     std::string lowerMem = ToLowerStr(memStr);
 
-    static const char* const kCheatPatterns[] = {
-        "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy", "kuraclient",
-        "ravenbplus", "ravenclient", "doomsday", "autoclicker", "aimassist", "crystalaura",
-        "silentaim", "killaura", "velocityspoof", "reachadjust", "customreach", "reachmodule",
-        "triggerbot", "aimbot", "fastplace", "scaffold", "bhop", "fakelag", "backtrack",
-        "selfdestruct", "self_destruct", "destructmodule", "uninject", "whoami", "arctic", "modzik", "pandora",
-        "hellion", "xenos", "injector", "keyauth", "eauth", "snapaim", "smoothaim",
-        "targettracker", "crystalaurahandler", "autocrystal", "bedesp", "playeresp",
-        "bloom", "bloomclient", "dragonite", "dragoniteclient", "dragoniteclient.fun", "mapper.dll", "javainjector", "desirable.cc", "ghosthandhelper",
-        "rendercore", "modernvisualsgui", "bloommodulebridge", "unloadbloom", "requestselfdestruct"
-    };
-    for (const auto* pat : kCheatPatterns) {
-        if (lowerMem.find(pat) != std::string::npos) {
-            matchedPattern = pat;
-            return true;
-        }
-    }
-    return false;
+    auto marker = SpecificModuleIndicator(lowerMem);
+    matchedPattern = std::string(marker);
+    return !marker.empty();
 }
 
 bool CheckModuleExports(HANDLE process, uintptr_t modBase, bool& hasAgentOnAttach, bool& hasAgentOnLoad, bool& hasJniGetCreatedVMs) {
@@ -833,12 +822,9 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                         Emit("Cheat Signatures in Loaded Module Memory",
                              Severity::Detect,
                              "Module '" + name + "' mapped at " + HexStr(base) +
-                             " contains confirmed cheat signature '" + matchedPattern + "' in virtual memory: " + path,
+                             " contains a client-specific marker '" + matchedPattern + "' in virtual memory: " + path,
                              base, path);
-                        Emit("Generic Cheat Injection",
-                             Severity::Detect,
-                             "Loaded module '" + name + "' verified as cheat payload via in-memory signatures: " + path,
-                             base, path);
+
                     }
                 }
             } while (Module32NextW(snap, &me));

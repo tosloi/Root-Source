@@ -73,7 +73,7 @@ private:
     std::atomic<float> m_progress{0.0f};
     std::atomic<size_t> m_examinedBytes{0};
     std::atomic<size_t> m_plannedBytes{0};
-    enum class Stage { Opening, Preparing, Reading, Combining, Jvm, Mods, Modules, Journal, Fileless, Services, Finished };
+    enum class Stage { Opening, Preparing, Reading, Combining, Jvm, Mods, Modules, Journal, MemoryInjections, Advanced, System, Dll, Fileless, Services, Finished };
     std::atomic<Stage> m_stage{Stage::Opening};
     std::thread m_worker;
     ScanSummary m_summary;

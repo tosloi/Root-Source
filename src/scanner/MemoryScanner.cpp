@@ -408,7 +408,11 @@ const char* MemoryScanner::Status() const {
         case Stage::Jvm: return "Checking Java launch settings...";
         case Stage::Mods: return "Mod Analyzer: analyzing active mods and decompiling bytecode for cheats...";
         case Stage::Modules: return "Checking DLL changes and related processes...";
-        case Stage::Journal: return "Checking USN journal and memory injections...";
+        case Stage::Journal: return "Checking USN journal...";
+        case Stage::MemoryInjections: return "Checking memory injections...";
+        case Stage::Advanced: return "Checking runtime indicators...";
+        case Stage::System: return "Checking system indicators...";
+        case Stage::Dll: return "Checking DLL evidence...";
         case Stage::Services: return "Checking Windows services...";
         case Stage::Finished: return "Preparing your report...";
     }
@@ -824,10 +828,22 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
             d.evidence = "The NTFS USN Change Journal is disabled, in deletion progress, or was recently wiped.";
             finalSummary.detections.push_back(std::move(d));
         }
-        CheckMemoryInjections(process, pid, journalRes.records, finalSummary, m_cancel);
-        RunAdvancedDetections(process, pid, finalSummary, m_cancel);
-        RunSystemForensics(process, pid, finalSummary, m_cancel);
-        RunDllForensics(process, pid, journalRes.records, finalSummary, m_cancel);
+        if (!m_cancel.load()) {
+            m_stage.store(Stage::MemoryInjections); m_progress.store(.944f);
+            CheckMemoryInjections(process, pid, journalRes.records, finalSummary, m_cancel);
+        }
+        if (!m_cancel.load()) {
+            m_stage.store(Stage::Advanced); m_progress.store(.948f);
+            RunAdvancedDetections(process, pid, finalSummary, m_cancel);
+        }
+        if (!m_cancel.load()) {
+            m_stage.store(Stage::System); m_progress.store(.952f);
+            RunSystemForensics(process, pid, finalSummary, m_cancel);
+        }
+        if (!m_cancel.load()) {
+            m_stage.store(Stage::Dll); m_progress.store(.956f);
+            RunDllForensics(process, pid, journalRes.records, finalSummary, m_cancel);
+        }
     }
     if(!m_cancel.load()) {
         m_stage.store(Stage::Fileless); m_progress.store(.96f);

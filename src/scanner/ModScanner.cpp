@@ -101,7 +101,7 @@ struct Analyzer {
         std::string shortEvidence;
         std::map<int,std::string> matches;
         std::map<std::string,std::string> markers;
-        size_t networkClasses=0,capabilityFindings=0;
+        size_t networkClasses=0,capabilityFindings=0,namingOnlyClasses=0;
         bool hasEmbeddedNative = false;
         std::string embeddedNativeName;
         bool hasEmbeddedMod = false;
@@ -483,7 +483,7 @@ struct Analyzer {
                 bool isHellion = (name.find("hellion") != std::string::npos && (simple == "HellionScreen" || simple == "ClickGuiScreen"));
                 bool isHitboxCheat = (simple == "HitBoxesModule" || simple == "HitboxExpanderConfig") && (modifiesReach || modifiesBoundingBox);
                 if (isXxCheat || isPandora || isHellion || isHitboxCheat) {
-                    Finding(path, "Detected cheat client module framework", "Class " + name + " implements cheat ClickGUI or combat module system", Severity::Detect, hash);
+                    ++namingOnlyClasses;
                 }
 
                 // 11. String decrypter routine (array XOR with reflection)
@@ -629,9 +629,8 @@ struct Analyzer {
                                     pVals.contains("gameMode") || pVals.contains("ClientPlayerInteractionManager") ||
                                     pVals.contains("class_636") || pVals.contains("attackMethod"));
                 if (pAttackCooldown && pCrosshairOrHit && (pDirectAttack || pKeyAttack || pReflAttack)) {
-                    Finding(path, "Detected cross-class triggerbot logic (review)",
-                            "Package " + pkg + " combines attack cooldown evaluation, crosshair target inspection, and entity attack actions split across multiple classes.",
-                            Severity::Suspicious, hash);
+                    summary.notes.push_back("Context only: package " + pkg + " in " + path +
+                        " references cooldown, targeting and attack APIs across separate classes. No connected control flow or automatic attack behavior was established.");
                 }
             }
         }
@@ -659,6 +658,8 @@ struct Analyzer {
         if((classCount>=20&&shortClasses*100/classCount>=70)||(memberCount>=60&&shortMembers*100/memberCount>=75))
             Finding(path,"Possible obfuscation: dense short-name pattern",std::to_string(shortClasses)+"/"+std::to_string(classCount)+" classes and "+std::to_string(shortMembers)+"/"+std::to_string(memberCount)+" members have 1-2 byte names. Examples: "+shortEvidence+"Heuristic only; libraries may legitimately match.",Severity::Suspicious,hash);
         for(const auto& [tool,evidence]:markers)Finding(path,"Possible obfuscator reference: "+tool,evidence+"; a reference is not proof that this tool protected the mod.",Severity::Suspicious,hash);
+        if(namingOnlyClasses) summary.notes.push_back("Context only: " + std::to_string(namingOnlyClasses) +
+            " classes in " + path + " match package/UI naming heuristics. Names alone do not establish cheat behavior; these are not findings.");
         if(networkClasses)summary.notes.push_back(path+": "+std::to_string(networkClasses)+" classes reference networking APIs (informational only).");
     }
 };
