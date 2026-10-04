@@ -55,17 +55,51 @@ bool IsJvmCodeCacheAllocation(HANDLE process, PVOID allocBase) {
         if (q.AllocationBase != allocBase) break;
         total += q.RegionSize;
         cur += q.RegionSize;
-        if (total >= 4 * 1024 * 1024) break;
+        if (total >= 64 * 1024 * 1024) break;
     }
-    if (total >= 4 * 1024 * 1024) {
-        BYTE hdr[64] = {0};
-        SIZE_T r = 0;
-        if (ReadProcessMemory(process, allocBase, hdr, sizeof(hdr), &r) && r >= 2) {
-            if (hdr[0] == 'M' && hdr[1] == 'Z') return false;
+    // HotSpot JVM CodeCache on x64 reserves >= 32MB (default 240MB, minimum 32MB).
+    // An arbitrary 4MB - 16MB allocation is not the JVM CodeCache.
+    if (total < 32 * 1024 * 1024) {
+        return false;
+    }
+
+    // Inspect the first 4KB of committed memory in the allocation
+    BYTE hdr[4096] = {0};
+    SIZE_T r = 0;
+    if (ReadProcessMemory(process, allocBase, hdr, sizeof(hdr), &r) && r >= 64) {
+        // 1. Direct MZ header rejection
+        if (hdr[0] == 'M' && hdr[1] == 'Z') return false;
+
+        // 2. Reject if PE section table headers exist
+        for (size_t off = 0; off + sizeof(IMAGE_SECTION_HEADER) <= r && off <= 2048; off += 4) {
+            auto* sec = reinterpret_cast<PIMAGE_SECTION_HEADER>(&hdr[off]);
+            if (sec->VirtualAddress >= 0x1000 && sec->VirtualAddress <= 0x10000000 &&
+                sec->Misc.VirtualSize > 0 && sec->Misc.VirtualSize <= 0x10000000 &&
+                (sec->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE))) {
+                const BYTE* n = sec->Name;
+                if ((n[0] == '.' || n[0] == 't' || n[0] == 'r' || n[0] == 'd') &&
+                    (n[1] == 't' || n[1] == 'e' || n[1] == 'd' || n[1] == 'p' || n[1] == 'a')) {
+                    return false;
+                }
+            }
         }
-        return true;
+
+        // 3. Reject if native Win32 DLL loader strings or CRT strings are present
+        std::string s(reinterpret_cast<const char*>(hdr), r);
+        std::string lower = ToLowerStr(s);
+        if (lower.find("kernel32") != std::string::npos ||
+            lower.find("ntdll") != std::string::npos ||
+            lower.find("virtualalloc") != std::string::npos ||
+            lower.find("virtualprotect") != std::string::npos ||
+            lower.find("loadlibrary") != std::string::npos ||
+            lower.find("getprocaddress") != std::string::npos ||
+            lower.find("bad allocation") != std::string::npos ||
+            lower.find(".rdata") != std::string::npos ||
+            lower.find(".text") != std::string::npos) {
+            return false;
+        }
     }
-    return false;
+    return true;
 }
 
 struct RTL_UNLOAD_EVENT_TRACE {

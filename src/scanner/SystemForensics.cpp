@@ -1199,6 +1199,97 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
             RegCloseKey(hUserAssist);
         }
     }
+
+    // =========================================================================
+    // 6. Cross-Process Handle Forensics (Dormant Injector & Controller Detection)
+    // =========================================================================
+    using NtQuerySystemInformation_t = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
+    static auto pfnNtQSI = reinterpret_cast<NtQuerySystemInformation_t>(
+        GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation"));
+
+    struct SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX {
+        PVOID Object;
+        ULONG_PTR UniqueProcessId;
+        ULONG_PTR HandleValue;
+        ULONG GrantedAccess;
+        USHORT CreatorBackTraceIndex;
+        USHORT ObjectTypeIndex;
+        ULONG HandleAttributes;
+        ULONG Reserved;
+    };
+
+    struct SYSTEM_HANDLE_INFORMATION_EX {
+        ULONG_PTR NumberOfHandles;
+        ULONG_PTR Reserved;
+        SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX Handles[1];
+    };
+
+    if (pfnNtQSI && process && pid != 0 && !cancel.load()) {
+        ULONG bufSize = 4 * 1024 * 1024;
+        std::vector<BYTE> hBuf(bufSize);
+        ULONG retLen = 0;
+        NTSTATUS status = pfnNtQSI(64 /* SystemExtendedHandleInformation */, hBuf.data(), bufSize, &retLen);
+        while (status == static_cast<NTSTATUS>(0xC0000004L) /* STATUS_INFO_LENGTH_MISMATCH */ && bufSize < 64 * 1024 * 1024) {
+            bufSize = (retLen > bufSize) ? (retLen + 65536) : (bufSize * 2);
+            hBuf.resize(bufSize);
+            status = pfnNtQSI(64, hBuf.data(), bufSize, &retLen);
+        }
+
+        if (status >= 0 && hBuf.size() >= sizeof(SYSTEM_HANDLE_INFORMATION_EX)) {
+            auto* pInfo = reinterpret_cast<SYSTEM_HANDLE_INFORMATION_EX*>(hBuf.data());
+            const DWORD curPid = GetCurrentProcessId();
+            PVOID pTargetProcessObject = nullptr;
+
+            for (ULONG_PTR i = 0; i < pInfo->NumberOfHandles; ++i) {
+                const auto& h = pInfo->Handles[i];
+                if (h.UniqueProcessId == curPid && h.HandleValue == reinterpret_cast<ULONG_PTR>(process)) {
+                    pTargetProcessObject = h.Object;
+                    break;
+                }
+            }
+
+            if (pTargetProcessObject != nullptr) {
+                std::unordered_set<DWORD> alertedPids;
+                for (ULONG_PTR i = 0; i < pInfo->NumberOfHandles && !cancel.load(); ++i) {
+                    const auto& h = pInfo->Handles[i];
+                    if (h.Object == pTargetProcessObject && h.UniqueProcessId != curPid && h.UniqueProcessId != pid) {
+                        DWORD extPid = static_cast<DWORD>(h.UniqueProcessId);
+                        if (alertedPids.insert(extPid).second) {
+                            if (h.GrantedAccess & (PROCESS_VM_WRITE | PROCESS_VM_OPERATION)) {
+                                HANDLE hExtProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, extPid);
+                                if (hExtProc) {
+                                    char exePath[MAX_PATH] = {0};
+                                    DWORD sz = sizeof(exePath);
+                                    if (QueryFullProcessImageNameA(hExtProc, 0, exePath, &sz)) {
+                                        std::string pathStr = exePath;
+                                        std::string lowerPath = ToLowerStr(pathStr);
+                                        if (lowerPath.find("csrss.exe") == std::string::npos &&
+                                            lowerPath.find("lsass.exe") == std::string::npos &&
+                                            lowerPath.find("dwm.exe") == std::string::npos &&
+                                            lowerPath.find("services.exe") == std::string::npos &&
+                                            lowerPath.find("svchost.exe") == std::string::npos &&
+                                            lowerPath.find("audiodg.exe") == std::string::npos &&
+                                            lowerPath.find("msmpeng.exe") == std::string::npos) {
+
+                                            char accHex[32];
+                                            snprintf(accHex, sizeof(accHex), "0x%lx", static_cast<unsigned long>(h.GrantedAccess));
+                                            Emit("External Process Holding In-Flight Memory Access (Dormant Controller / Injector)",
+                                                 Severity::Detect,
+                                                 "External process '" + pathStr + "' (PID " + std::to_string(extPid) +
+                                                 ") holds an open handle with PROCESS_VM_WRITE | PROCESS_VM_OPERATION access (" +
+                                                 accHex + ") to the game process. Used by dormant loaders and external cheat injectors to modify game memory.",
+                                                 pathStr);
+                                        }
+                                    }
+                                    CloseHandle(hExtProc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 } // namespace scanner

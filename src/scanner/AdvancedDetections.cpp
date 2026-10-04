@@ -65,17 +65,51 @@ bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase) {
         if (q.AllocationBase != allocBase) break;
         total += q.RegionSize;
         cur += q.RegionSize;
-        if (total >= 4 * 1024 * 1024) break;
+        if (total >= 64 * 1024 * 1024) break;
     }
-    if (total >= 4 * 1024 * 1024) {
-        BYTE hdr[64] = {0};
-        SIZE_T r = 0;
-        if (ReadProcessMemory(process, allocBase, hdr, sizeof(hdr), &r) && r >= 2) {
-            if (hdr[0] == 'M' && hdr[1] == 'Z') return false;
+    // HotSpot JVM CodeCache on x64 reserves >= 32MB (default 240MB, minimum 32MB).
+    // An arbitrary 4MB - 16MB allocation is not the JVM CodeCache.
+    if (total < 32 * 1024 * 1024) {
+        return false;
+    }
+
+    // Inspect the first 4KB of committed memory in the allocation
+    BYTE hdr[4096] = {0};
+    SIZE_T r = 0;
+    if (ReadProcessMemory(process, allocBase, hdr, sizeof(hdr), &r) && r >= 64) {
+        // 1. Direct MZ header rejection
+        if (hdr[0] == 'M' && hdr[1] == 'Z') return false;
+
+        // 2. Reject if PE section table headers exist
+        for (size_t off = 0; off + sizeof(IMAGE_SECTION_HEADER) <= r && off <= 2048; off += 4) {
+            auto* sec = reinterpret_cast<PIMAGE_SECTION_HEADER>(&hdr[off]);
+            if (sec->VirtualAddress >= 0x1000 && sec->VirtualAddress <= 0x10000000 &&
+                sec->Misc.VirtualSize > 0 && sec->Misc.VirtualSize <= 0x10000000 &&
+                (sec->Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE))) {
+                const BYTE* n = sec->Name;
+                if ((n[0] == '.' || n[0] == 't' || n[0] == 'r' || n[0] == 'd') &&
+                    (n[1] == 't' || n[1] == 'e' || n[1] == 'd' || n[1] == 'p' || n[1] == 'a')) {
+                    return false;
+                }
+            }
         }
-        return true;
+
+        // 3. Reject if native Win32 DLL loader strings or CRT strings are present
+        std::string s(reinterpret_cast<const char*>(hdr), r);
+        std::string lower = ToLowerStr(s);
+        if (lower.find("kernel32") != std::string::npos ||
+            lower.find("ntdll") != std::string::npos ||
+            lower.find("virtualalloc") != std::string::npos ||
+            lower.find("virtualprotect") != std::string::npos ||
+            lower.find("loadlibrary") != std::string::npos ||
+            lower.find("getprocaddress") != std::string::npos ||
+            lower.find("bad allocation") != std::string::npos ||
+            lower.find(".rdata") != std::string::npos ||
+            lower.find(".text") != std::string::npos) {
+            return false;
+        }
     }
-    return false;
+    return true;
 }
 
 struct HookTarget {
@@ -323,6 +357,27 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                     }
                 }
             }
+        } else {
+            // Dormancy & Restored Hook Detection via Working Set Copy-on-Write inspection:
+            // When an in-process hook is restored to normal bytes before the scan,
+            // Windows Copy-on-Write semantics prevent the private physical page from re-merging with the file cache.
+            PSAPI_WORKING_SET_EX_INFORMATION wsInfo{};
+            wsInfo.VirtualAddress = reinterpret_cast<PVOID>(funcAddr);
+            if (QueryWorkingSetEx(process, &wsInfo, sizeof(wsInfo)) && wsInfo.VirtualAttributes.Valid) {
+                if (!wsInfo.VirtualAttributes.Shared) {
+                    MEMORY_BASIC_INFORMATION pageMbi{};
+                    if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(funcAddr), &pageMbi, sizeof(pageMbi)) == sizeof(pageMbi)) {
+                        if (pageMbi.Type == MEM_PRIVATE || (pageMbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_READWRITE))) {
+                            std::string hookTarget = std::string(target.moduleName) + "!" + target.functionName;
+                            EmitDetection("Dormant / Tampered Function Page (Copy-on-Write Hook Residue)", Severity::Detect,
+                                          "Function '" + std::string(target.functionName) + "' in " + target.moduleName +
+                                          " at " + HexStr(funcAddr) + " has unshared Copy-on-Write page status (Shared=0, Protect=" +
+                                          HexStr(pageMbi.Protect) + "). Code page was modified in-process to install hooks and restored/concealed to evade point-in-time scanning.",
+                                          funcAddr, hookTarget);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -516,10 +571,17 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 break;
             }
 
+            char impDllBuf[256] = {0};
+            if (desc.Name != 0) {
+                ReadProcessMemory(process, reinterpret_cast<LPCVOID>(mod.base + desc.Name), impDllBuf, sizeof(impDllBuf) - 1, &br);
+            }
+            std::string impDllName = ToLowerStr(impDllBuf);
+
             uintptr_t thunkAddr = mod.base + desc.FirstThunk;
+            uintptr_t origThunkAddr = (desc.OriginalFirstThunk != 0) ? (mod.base + desc.OriginalFirstThunk) : 0;
             uintptr_t funcPtr = 0;
 
-            for (int t = 0; t < 128; ++t) {
+            for (int t = 0; t < 256; ++t) {
                 if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(thunkAddr + t * sizeof(uintptr_t)), &funcPtr, sizeof(funcPtr), &br) || funcPtr == 0) {
                     break;
                 }
@@ -527,9 +589,30 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 MEMORY_BASIC_INFORMATION thunkMbi{};
                 if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(funcPtr), &thunkMbi, sizeof(thunkMbi)) == sizeof(thunkMbi)) {
                     if (thunkMbi.Type == MEM_PRIVATE || thunkMbi.Type == MEM_MAPPED) {
+                        std::string fnName = "Ordinal/Import";
+                        if (origThunkAddr != 0) {
+                            uintptr_t origVal = 0;
+                            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(origThunkAddr + t * sizeof(uintptr_t)), &origVal, sizeof(origVal), &br)) {
+                                if ((origVal & IMAGE_ORDINAL_FLAG64) == 0 && origVal != 0) {
+                                    char nameBuf[128] = {0};
+                                    if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(mod.base + origVal + 2), nameBuf, sizeof(nameBuf) - 1, &br)) {
+                                        fnName = nameBuf;
+                                    }
+                                }
+                            }
+                        }
+                        std::string targetDesc = mod.name + " (" + (impDllName.empty() ? "IAT" : impDllName) + "!" + fnName + ") -> " + HexStr(funcPtr);
+                        EmitDetection("Game Hooking (IAT)", Severity::Detect,
+                                      "Import Address Table entry in module " + mod.name + " for " +
+                                      (impDllName.empty() ? "" : impDllName + "!") + fnName +
+                                      " redirected to unbacked memory at " + HexStr(funcPtr) + " (MEM_PRIVATE).",
+                                      thunkAddr + t * sizeof(uintptr_t), targetDesc);
                         EmitDetection("Game Hooking", Severity::Detect,
                                       "Import Address Table entry in module " + mod.name + " redirected to unbacked memory at " + HexStr(funcPtr),
-                                      thunkAddr + t * sizeof(uintptr_t));
+                                      thunkAddr + t * sizeof(uintptr_t), targetDesc);
+                        EmitDetection("Generic Detour Hooking", Severity::Detect,
+                                      "IAT redirection in " + mod.name + " pointing to unbacked memory at " + HexStr(funcPtr),
+                                      thunkAddr + t * sizeof(uintptr_t), targetDesc);
                         break;
                     }
                 }
