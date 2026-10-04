@@ -1,6 +1,7 @@
 #include "gui/App.hpp"
 #include "gui/Theme.hpp"
 #include "report/ReportGenerator.hpp"
+#include "scanner/AdvancedDetections.hpp"
 #include <Windows.h>
 #include <dwmapi.h>
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -53,6 +54,7 @@ bool TextButton(const char* text, ImVec2 size) {
 }
 
 bool JavaApp::Initialize() {
+    scanner::StartAttachWatcher();
     try { if(!DesignPreview())m_session=session::LoadEmbeddedConfig(); }
     catch (...) {
         MessageBoxW(nullptr,L"This session download is invalid or expired. Please download a new copy from the Root website.",L"Root session",MB_OK|MB_ICONERROR);
@@ -120,6 +122,7 @@ bool JavaApp::Initialize() {
     return true;
 }
 void JavaApp::Shutdown() {
+    scanner::StopAttachWatcher();
     m_scanner.Cancel();
     if(m_background)glDeleteTextures(1,&m_background);
     ImGui_ImplOpenGL3_Shutdown();

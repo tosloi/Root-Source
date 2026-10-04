@@ -40,6 +40,24 @@ int main() {
             r3.timestampStr = "2026-10-04 12:00:00";
             r3.reason = 0x80000000;
             mockRecords.push_back(r3);
+
+            scanner::UsnJournalRecord r4;
+            r4.fileName = ".attach_pid" + std::to_string(GetCurrentProcessId());
+            r4.extension = ".attach_pid";
+            r4.isDeleted = true;
+            r4.timestampStr = "2026-10-04 12:05:00";
+            r4.reason = 0x80000000;
+            mockRecords.push_back(r4);
+        }
+
+        // Test Dynamic Attach Background Watcher & Persistent Record Store
+        scanner::StartAttachWatcher();
+        scanner::RecordAttachEvent(GetCurrentProcessId(), "TEST_WATCHER", ".attach_pid" + std::to_string(GetCurrentProcessId()));
+        if (!scanner::DidAttachOccurForPid(GetCurrentProcessId())) {
+            throw std::runtime_error("DidAttachOccurForPid failed for recorded PID");
+        }
+        if (scanner::DidAttachOccurForPid(9999999)) {
+            throw std::runtime_error("DidAttachOccurForPid false positive on unattached PID");
         }
 
         // 2. Allocate an unbacked executable PE region in current process
@@ -157,15 +175,40 @@ int main() {
         };
         memcpy(sparseBytes + 256, stackOpcodes, sizeof(stackOpcodes));
 
-        // 5f. Allocate region with raw Java .class bytecode (0xCAFEBABE, Java 21, with cheat token "aimassist")
+        // 5f. Allocate region with raw Java .class bytecode (0xCAFEBABE, Java 21, with cheat token "aimassist" and "defineHiddenClass")
         void* fakeClassBytes = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!fakeClassBytes) throw std::runtime_error("VirtualAlloc fakeClassBytes failed");
         BYTE* cls = reinterpret_cast<BYTE*>(fakeClassBytes);
         cls[0] = 0xCA; cls[1] = 0xFE; cls[2] = 0xBA; cls[3] = 0xBE;
         cls[4] = 0x00; cls[5] = 0x00; // minor
         cls[6] = 0x00; cls[7] = 0x41; // major 65 (Java 21)
-        const std::string classPayload = "com/cheat/aimassist/AimAssistModule";
-        memcpy(cls + 32, classPayload.data(), classPayload.size());
+        cls[8] = 0x00; cls[9] = 0x06; // cpCount 6
+        size_t cOff = 10;
+        // Entry 1: Utf8 "com/cheat/aimassist/AimAssistModule"
+        cls[cOff++] = 1;
+        std::string c1 = "com/cheat/aimassist/AimAssistModule";
+        cls[cOff++] = 0; cls[cOff++] = static_cast<BYTE>(c1.size());
+        memcpy(&cls[cOff], c1.data(), c1.size()); cOff += c1.size();
+        // Entry 2: Utf8 "defineHiddenClass"
+        cls[cOff++] = 1;
+        std::string c2 = "defineHiddenClass";
+        cls[cOff++] = 0; cls[cOff++] = static_cast<BYTE>(c2.size());
+        memcpy(&cls[cOff], c2.data(), c2.size()); cOff += c2.size();
+        // Entry 3: Utf8 "aimassist"
+        cls[cOff++] = 1;
+        std::string c3 = "aimassist";
+        cls[cOff++] = 0; cls[cOff++] = static_cast<BYTE>(c3.size());
+        memcpy(&cls[cOff], c3.data(), c3.size()); cOff += c3.size();
+        // Entry 4: Utf8 "Code"
+        cls[cOff++] = 1;
+        std::string c4 = "Code";
+        cls[cOff++] = 0; cls[cOff++] = static_cast<BYTE>(c4.size());
+        memcpy(&cls[cOff], c4.data(), c4.size()); cOff += c4.size();
+        // Entry 5: Utf8 "()V"
+        cls[cOff++] = 1;
+        std::string c5 = "()V";
+        cls[cOff++] = 0; cls[cOff++] = static_cast<BYTE>(c5.size());
+        memcpy(&cls[cOff], c5.data(), c5.size()); cOff += c5.size();
 
         // 5g. Allocate executable region calling JNI_GetCreatedJavaVMs / AttachCurrentThread
         void* fakeJni = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -277,6 +320,9 @@ int main() {
         bool foundFilelessPngRw = false;
         bool foundDeletedPng = false;
         bool foundStagerUrl = false;
+        bool foundUsnAttach = false;
+        bool foundBareClass = false;
+        bool foundHiddenClass = false;
 
         for (const auto& d : summary.detections) {
             if (d.message.find("Unbacked executable PE image") != std::string::npos) foundUnbackedPe = true;
@@ -325,6 +371,15 @@ int main() {
                 d.message.find("Remote Payload Stager") != std::string::npos) {
                 foundStagerUrl = true;
             }
+            if (d.message.find("JVM Dynamic Attach Injection Artifact (USN Journal:") != std::string::npos) {
+                foundUsnAttach = true;
+            }
+            if (d.message.find("Injected Bare Class:") != std::string::npos) {
+                foundBareClass = true;
+            }
+            if (d.message.find("Injected Hidden Class Definition via HotSpot Attach API (defineHiddenClass)") != std::string::npos) {
+                foundHiddenClass = true;
+            }
         }
 
         if (!foundUnbackedPe) throw std::runtime_error("Failed to detect unbacked PE image");
@@ -360,8 +415,13 @@ int main() {
         if (!foundFilelessPngRw) throw std::runtime_error("Failed to detect Fileless PNG DLL Injection in PAGE_READWRITE memory");
         if (!foundDeletedPng) throw std::runtime_error("Failed to process deleted .png record from USN Journal");
         if (!foundStagerUrl) throw std::runtime_error("Failed to detect Stager / Payload URL in Memory");
+        if (!foundUsnAttach) throw std::runtime_error("Failed to detect JVM Dynamic Attach from USN Journal record");
+        if (!foundBareClass) throw std::runtime_error("Failed to detect Injected Bare Class (0xCAFEBABE)");
+        if (!foundHiddenClass) throw std::runtime_error("Failed to detect Injected Hidden Class Definition (defineHiddenClass correlated with attach)");
 
-        std::cout << "PASS: All detection engines verified (Journal, ManualMap, Header-Stripped PE, Headerless .text Section, Sparse Delimited Strings, Stack-Strings, Region, VA, Shellcode, Render, JNativeHook, JVMTI, Jnic, Cheat T, Modifications, Keyauth, eAuth, Suspicious Unloaded Module, Disguised PNG DLL, Fileless PNG Payload, Direct Syscalls, Bytecode Mapper, Stager URLs).\n";
+        scanner::StopAttachWatcher();
+
+        std::cout << "PASS: All detection engines verified (Journal, ManualMap, Header-Stripped PE, Headerless .text Section, Sparse Delimited Strings, Stack-Strings, Region, VA, Shellcode, Render, JNativeHook, JVMTI, Jnic, Cheat T, Modifications, Keyauth, eAuth, Suspicious Unloaded Module, Disguised PNG DLL, Fileless PNG Payload, Direct Syscalls, Bytecode Mapper, Stager URLs, Attach Watcher, Bare Class 0xCAFEBABE, defineHiddenClass Correlation).\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";

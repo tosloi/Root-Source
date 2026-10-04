@@ -34,6 +34,13 @@ bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase);
 // Decodes detour hooks and breakpoints in function prologues
 bool AnalyzeFunctionPrologue(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType);
 
+// HotSpot Dynamic Attach Background Watcher & Persistent Forensics
+void StartAttachWatcher();
+void StopAttachWatcher();
+bool DidAttachOccurForPid(uint32_t pid);
+void RecordAttachEvent(uint32_t pid, const std::string& source, const std::string& detail);
+std::vector<std::string> GetAttachHistoryForPid(uint32_t pid);
+
 void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel);
 
 } // namespace scanner

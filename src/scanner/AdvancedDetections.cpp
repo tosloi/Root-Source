@@ -18,10 +18,16 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cwctype>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
+#include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -57,6 +63,235 @@ std::string Utf8FromWChar(const wchar_t* wstr, size_t length) {
 }
 
 } // namespace
+
+namespace {
+
+struct AttachRecord {
+    uint32_t pid{0};
+    uint64_t timestamp{0};
+    std::string timestampStr;
+    std::string source;
+    std::string detail;
+};
+
+std::mutex g_attachMutex;
+std::unordered_map<uint32_t, std::vector<AttachRecord>> g_attachEvents;
+std::unordered_set<std::string> g_loggedSignatures;
+std::atomic<bool> g_watcherRunning{false};
+std::thread g_watcherThread;
+std::atomic<bool> g_historyLoaded{false};
+
+std::filesystem::path GetAttachLogPath() {
+    std::error_code ec;
+    auto p = std::filesystem::temp_directory_path(ec) / "RootScanner";
+    std::filesystem::create_directories(p, ec);
+    return p / "attach_history.log";
+}
+
+std::string FormatSystemTimeIso(uint64_t filetime = 0) {
+    if (filetime == 0) {
+        FILETIME ft;
+        GetSystemTimeAsFileTime(&ft);
+        filetime = (static_cast<uint64_t>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    }
+    FILETIME ft;
+    ft.dwLowDateTime = static_cast<DWORD>(filetime & 0xFFFFFFFF);
+    ft.dwHighDateTime = static_cast<DWORD>(filetime >> 32);
+    SYSTEMTIME st;
+    FileTimeToSystemTime(&ft, &st);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d UTC",
+             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return std::string(buf);
+}
+
+void LoadAttachHistoryFromDisk() {
+    if (g_historyLoaded.exchange(true)) return;
+    std::lock_guard<std::mutex> lock(g_attachMutex);
+    std::filesystem::path logPath = GetAttachLogPath();
+    std::error_code ec;
+    if (!std::filesystem::exists(logPath, ec)) return;
+
+    std::ifstream file(logPath);
+    if (!file.is_open()) return;
+
+    std::string line;
+    while (std::getline(file, line)) {
+        if (line.empty()) continue;
+        std::stringstream ss(line);
+        std::string ts, pidStr, src, det;
+        if (std::getline(ss, ts, '|') &&
+            std::getline(ss, pidStr, '|') &&
+            std::getline(ss, src, '|') &&
+            std::getline(ss, det)) {
+            try {
+                uint32_t pid = static_cast<uint32_t>(std::stoul(pidStr));
+                AttachRecord rec;
+                rec.pid = pid;
+                rec.timestampStr = ts;
+                rec.source = src;
+                rec.detail = det;
+                std::string sig = std::to_string(pid) + "|" + src + "|" + det;
+                if (g_loggedSignatures.insert(sig).second) {
+                    g_attachEvents[pid].push_back(std::move(rec));
+                }
+            } catch (...) {}
+        }
+    }
+}
+
+void AttachWatcherWorker() {
+    wchar_t tempDir[MAX_PATH] = {0};
+    if (!GetTempPathW(MAX_PATH, tempDir)) return;
+
+    HANDLE hChange = FindFirstChangeNotificationW(tempDir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
+
+    while (g_watcherRunning.load()) {
+        // 1. Scan %TEMP% for .attach_pid* files
+        std::wstring pattern = std::wstring(tempDir) + L".attach_pid*";
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                std::wstring fname = fd.cFileName;
+                if (fname.starts_with(L".attach_pid")) {
+                    try {
+                        std::wstring pidPart = fname.substr(11);
+                        if (!pidPart.empty() && iswdigit(pidPart[0])) {
+                            uint32_t pid = static_cast<uint32_t>(std::stoul(pidPart));
+                            RecordAttachEvent(pid, "WATCHER_FILE", Utf8FromWChar(fname.c_str(), fname.size()));
+                        }
+                    } catch (...) {}
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
+
+        // 2. Scan \\.\pipe\javatool* named pipes
+        WIN32_FIND_DATAW pipeFd{};
+        HANDLE hPipe = FindFirstFileW(L"\\\\.\\pipe\\javatool*", &pipeFd);
+        if (hPipe != INVALID_HANDLE_VALUE) {
+            do {
+                std::wstring pipeName = pipeFd.cFileName;
+                if (pipeName.starts_with(L"javatool")) {
+                    try {
+                        std::wstring pidPart = pipeName.substr(8);
+                        if (!pidPart.empty() && iswdigit(pidPart[0])) {
+                            uint32_t pid = static_cast<uint32_t>(std::stoul(pidPart));
+                            RecordAttachEvent(pid, "WATCHER_PIPE", Utf8FromWChar(pipeName.c_str(), pipeName.size()));
+                        }
+                    } catch (...) {}
+                }
+            } while (FindNextFileW(hPipe, &pipeFd));
+            FindClose(hPipe);
+        }
+
+        // 3. Wait for directory change notification or 75ms poll timeout
+        if (hChange != INVALID_HANDLE_VALUE) {
+            DWORD waitRes = WaitForSingleObject(hChange, 75);
+            if (waitRes == WAIT_OBJECT_0) {
+                FindNextChangeNotification(hChange);
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(75));
+        }
+    }
+
+    if (hChange != INVALID_HANDLE_VALUE) {
+        FindCloseChangeNotification(hChange);
+    }
+}
+
+} // namespace
+
+void RecordAttachEvent(uint32_t pid, const std::string& source, const std::string& detail) {
+    if (pid == 0) return;
+    LoadAttachHistoryFromDisk();
+
+    std::string sig = std::to_string(pid) + "|" + source + "|" + detail;
+    std::string timeStr = FormatSystemTimeIso(0);
+
+    {
+        std::lock_guard<std::mutex> lock(g_attachMutex);
+        if (!g_loggedSignatures.insert(sig).second) {
+            return; // already recorded
+        }
+        AttachRecord rec;
+        rec.pid = pid;
+        rec.timestampStr = timeStr;
+        rec.source = source;
+        rec.detail = detail;
+        g_attachEvents[pid].push_back(std::move(rec));
+    }
+
+    try {
+        std::filesystem::path logPath = GetAttachLogPath();
+        std::ofstream logFile(logPath, std::ios::app);
+        if (logFile.is_open()) {
+            logFile << timeStr << "|" << pid << "|" << source << "|" << detail << "\n";
+            logFile.flush();
+        }
+    } catch (...) {}
+}
+
+bool DidAttachOccurForPid(uint32_t pid) {
+    if (pid == 0) return false;
+    LoadAttachHistoryFromDisk();
+
+    // Check live artifacts in %TEMP%
+    wchar_t tempDir[MAX_PATH] = {0};
+    if (GetTempPathW(MAX_PATH, tempDir)) {
+        std::filesystem::path attachFile = std::filesystem::path(tempDir) / (L".attach_pid" + std::to_wstring(pid));
+        std::error_code ec;
+        if (std::filesystem::exists(attachFile, ec)) {
+            RecordAttachEvent(pid, "LIVE_FILE", ".attach_pid" + std::to_string(pid));
+            return true;
+        }
+    }
+
+    // Check live javatool named pipe
+    std::wstring pipeName = L"\\\\.\\pipe\\javatool" + std::to_wstring(pid);
+    if (WaitNamedPipeW(pipeName.c_str(), 0)) {
+        RecordAttachEvent(pid, "LIVE_PIPE", "\\\\.\\pipe\\javatool" + std::to_string(pid));
+        return true;
+    } else {
+        DWORD err = GetLastError();
+        if (err == ERROR_SEM_TIMEOUT || err == ERROR_PIPE_BUSY || err == ERROR_ACCESS_DENIED) {
+            RecordAttachEvent(pid, "LIVE_PIPE", "\\\\.\\pipe\\javatool" + std::to_string(pid));
+            return true;
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(g_attachMutex);
+    auto it = g_attachEvents.find(pid);
+    return (it != g_attachEvents.end() && !it->second.empty());
+}
+
+std::vector<std::string> GetAttachHistoryForPid(uint32_t pid) {
+    LoadAttachHistoryFromDisk();
+    std::lock_guard<std::mutex> lock(g_attachMutex);
+    std::vector<std::string> res;
+    auto it = g_attachEvents.find(pid);
+    if (it != g_attachEvents.end()) {
+        for (const auto& ev : it->second) {
+            res.push_back("[" + ev.timestampStr + "] (" + ev.source + ") " + ev.detail);
+        }
+    }
+    return res;
+}
+
+void StartAttachWatcher() {
+    if (g_watcherRunning.exchange(true)) return;
+    LoadAttachHistoryFromDisk();
+    g_watcherThread = std::thread(AttachWatcherWorker);
+}
+
+void StopAttachWatcher() {
+    if (!g_watcherRunning.exchange(false)) return;
+    if (g_watcherThread.joinable()) {
+        g_watcherThread.join();
+    }
+}
 
 bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase) {
     if (!allocBase) return false;
@@ -1399,8 +1634,22 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                                                 lowerClass.find("cpw/mods/fml") != std::string::npos ||
                                                 lowerClass.find("net/neoforged") != std::string::npos);
 
+                            bool attachHappened = DidAttachOccurForPid(pid);
+                            bool hasHiddenClass = (lowerClass.find("definehiddenclass") != std::string::npos);
+
+                            if (hasHiddenClass && attachHappened && !isBenignPkg) {
+                                EmitDetection("Injected Hidden Class Definition via HotSpot Attach API (defineHiddenClass)", Severity::Detect,
+                                              "Private memory region at " + HexStr(base + i) +
+                                              " defines dynamic hidden classes via defineHiddenClass following an external HotSpot dynamic attach on PID " +
+                                              std::to_string(pid) + ". Hidden classes evade normal classloader listings.",
+                                              base + i);
+                                EmitDetection("Generic Cheat Injection", Severity::Detect,
+                                              "In-memory dynamic hidden class definition detected via Attach API: " + HexStr(base + i),
+                                              base + i);
+                            }
+
                             bool isMapperRoutine = !isBenignPkg &&
-                                ((lowerClass.find("unsafe") != std::string::npos && (lowerClass.find("defineanonymousclass") != std::string::npos || lowerClass.find("definehiddenclass") != std::string::npos)) ||
+                                ((lowerClass.find("unsafe") != std::string::npos && (lowerClass.find("defineanonymousclass") != std::string::npos || (hasHiddenClass && attachHappened))) ||
                                  (lowerClass.find("jvm_defineclass") != std::string::npos) ||
                                  (lowerClass.find("virtualmachine") != std::string::npos && (lowerClass.find("loadagent") != std::string::npos || lowerClass.find("attach") != std::string::npos)));
 
@@ -1650,34 +1899,23 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
     // 5b. HotSpot Dynamic Attach IPC Artifacts (.attach_pid<PID> and Named Pipe javatool)
     if (!cancel.load()) {
-        wchar_t tempPath[MAX_PATH] = {0};
-        if (GetTempPathW(MAX_PATH, tempPath)) {
-            std::filesystem::path attachFile = std::filesystem::path(tempPath) / (L".attach_pid" + std::to_wstring(pid));
-            std::error_code ec;
-            if (std::filesystem::exists(attachFile, ec)) {
-                EmitDetection("JVM Dynamic Attach Injection Artifact (.attach_pid)", Severity::Detect,
-                              "HotSpot JVM dynamic attach IPC indicator file found: '" + Utf8FromWChar(attachFile.c_str(), wcslen(attachFile.c_str())) +
-                              "'. Confirms an external process dynamically attached an agent or native DLL to the running Minecraft instance via the HotSpot Attach API.",
-                              0);
-                EmitDetection("Generic JVM/JVMTI Injection", Severity::Detect,
-                              "JVM Dynamic Attach artifact present: .attach_pid" + std::to_string(pid), 0);
-                EmitDetection("Generic Cheat Injection", Severity::Detect,
-                              "External loader dynamically attached to running JVM instance via HotSpot Attach API.", 0);
+        bool attachDetected = DidAttachOccurForPid(pid);
+        auto history = GetAttachHistoryForPid(pid);
+        if (attachDetected || !history.empty()) {
+            std::string historyDetail;
+            for (const auto& h : history) {
+                if (!historyDetail.empty()) historyDetail += "; ";
+                historyDetail += h;
             }
-        }
-
-        std::wstring pipeName = L"\\\\.\\pipe\\javatool" + std::to_wstring(pid);
-        bool pipeFound = false;
-        if (WaitNamedPipeW(pipeName.c_str(), 0)) {
-            pipeFound = true;
-        } else {
-            DWORD err = GetLastError();
-            if (err == ERROR_SEM_TIMEOUT || err == ERROR_PIPE_BUSY || err == ERROR_ACCESS_DENIED) {
-                pipeFound = true;
-            }
-        }
-        if (pipeFound) {
-            summary.notes.push_back("HotSpot dynamic attach named pipe detected (\\\\.\\pipe\\javatool" + std::to_string(pid) + ")");
+            EmitDetection("JVM Dynamic Attach Injection Artifact (.attach_pid / javatool)", Severity::Detect,
+                          "HotSpot JVM dynamic attach IPC indicator recorded for target PID " + std::to_string(pid) +
+                          (historyDetail.empty() ? "" : (" [Evidence: " + historyDetail + "]")) +
+                          ". Confirms an external process dynamically attached an agent or native DLL to the running Minecraft instance via the HotSpot Attach API.",
+                          0);
+            EmitDetection("Generic JVM/JVMTI Injection", Severity::Detect,
+                          "JVM Dynamic Attach artifact present for PID: " + std::to_string(pid), 0);
+            EmitDetection("Generic Cheat Injection", Severity::Detect,
+                          "External loader dynamically attached to running JVM instance via HotSpot Attach API.", 0);
         }
     }
 }

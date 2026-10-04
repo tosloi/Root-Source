@@ -158,18 +158,21 @@ UsnJournalResult ScanUsnJournal(const std::string& processStartTime, const std::
                     bool isJar = lowerName.ends_with(".jar");
                     bool isPng = lowerName.ends_with(".png");
                     bool isExe = lowerName.ends_with(".exe");
+                    bool isAttachPid = lowerName.starts_with(".attach_pid");
 
-                    if (isDll || isJar || isPng || isExe) {
+                    if (isDll || isJar || isPng || isExe || isAttachPid) {
                         bool isDeleted = (record->Reason & USN_REASON_FILE_DELETE) != 0;
                         bool isRenamed = (record->Reason & (USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME)) != 0;
+                        bool isCreated = (record->Reason & USN_REASON_FILE_CREATE) != 0;
 
-                        if (isDeleted || isRenamed) {
+                        if (isDeleted || isRenamed || (isAttachPid && isCreated)) {
                             UsnJournalRecord rec;
                             rec.fileName = rawName;
                             if (isDll) rec.extension = ".dll";
                             else if (isJar) rec.extension = ".jar";
                             else if (isPng) rec.extension = ".png";
                             else if (isExe) rec.extension = ".exe";
+                            else if (isAttachPid) rec.extension = ".attach_pid";
                             rec.reason = record->Reason;
                             rec.timestamp = static_cast<uint64_t>(record->TimeStamp.QuadPart);
                             rec.timestampStr = FormatTimestamp(rec.timestamp);
@@ -728,11 +731,16 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                         uint16_t majorVer = (static_cast<uint16_t>(chunk[i + 6]) << 8) | chunk[i + 7];
                         uint16_t cpCount  = (static_cast<uint16_t>(chunk[i + 8]) << 8) | chunk[i + 9];
 
-                        if (majorVer >= 45 && majorVer <= 69 && cpCount >= 5 && cpCount < 10000) {
+                        // Plausible major/minor version (minor: 0 or preview 0xFFFF; major: Java 8 (52 / 0x34) through Java 28 (72 / 0x48))
+                        // Sane constant-pool-count value (5 to 16384)
+                        if ((minorVer == 0x0000 || minorVer == 0xFFFF) &&
+                            (majorVer >= 52 && majorVer <= 72) &&
+                            (cpCount >= 5 && cpCount < 16384)) {
                             size_t cpOff = i + 10;
                             std::string detectedClassName;
                             std::vector<std::string> cpStrings;
                             bool hasCheatToken = false;
+                            bool hasHiddenClassRef = false;
                             std::string matchedCheat;
 
                             for (uint16_t cpi = 1; cpi < cpCount && cpOff + 3 <= bytesRead; ++cpi) {
@@ -742,10 +750,13 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                     uint16_t strLen = (static_cast<uint16_t>(chunk[cpOff]) << 8) | chunk[cpOff + 1];
                                     cpOff += 2;
                                     if (cpOff + strLen > bytesRead) break;
-                                    if (strLen > 0 && strLen < 512) {
+                                    if (strLen > 0 && strLen < 1024) {
                                         std::string s(reinterpret_cast<const char*>(&chunk[cpOff]), strLen);
                                         std::string lowerS = ToLowerStr(s);
                                         cpStrings.push_back(s);
+                                        if (lowerS.find("definehiddenclass") != std::string::npos) {
+                                            hasHiddenClassRef = true;
+                                        }
                                         for (const auto* pat : kCheatJarPatterns) {
                                             if (lowerS.find(pat) != std::string::npos) {
                                                 hasCheatToken = true;
@@ -782,13 +793,41 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                 if (lowerClass.starts_with(pfx)) { isBenignClass = true; break; }
                             }
 
+                            bool attachOccurred = scanner::DidAttachOccurForPid(pid);
+
+                            // Flag defineHiddenClass usage ONLY when an external attach happened in the same session
+                            if (hasHiddenClassRef && attachOccurred) {
+                                std::string hiddenKey = "hidden@" + detectedClassName + "@" + HexStr(base + i);
+                                if (detectedInjectedJars.insert(hiddenKey).second) {
+                                    Detection d;
+                                    d.message = "Injected Hidden Class Definition via HotSpot Attach API (defineHiddenClass)";
+                                    d.severity = Severity::Detect;
+                                    d.address = base + i;
+                                    d.baseAddress = base;
+                                    d.sourceFile = "Hidden Class @ " + HexStr(base + i) + " (" + detectedClassName + ")";
+                                    d.hits = 1;
+                                    d.evidence = "External process performed HotSpot dynamic attach on PID " + std::to_string(pid) +
+                                                 " followed by dynamic hidden class definition (defineHiddenClass) in private memory at " +
+                                                 HexStr(base + i) + " [Class: " + detectedClassName +
+                                                 "]. Classes defined via defineHiddenClass bypass standard classloader enumeration.";
+                                    summary.detections.push_back(std::move(d));
+                                }
+                            }
+
                             if (!isBenignClass && (hasCheatToken || (!isJvmHeap && cpStrings.size() >= 3))) {
                                 std::string key = detectedClassName + "@" + HexStr(base + i);
                                 if (detectedInjectedJars.insert(key).second) {
                                     Detection d;
-                                    d.message = hasCheatToken ? ("Injected Bare Class: Runtime-defined cheat class (" + detectedClassName + ")")
-                                                              : ("Injected Bare Class: Unbacked runtime-defined class (" + detectedClassName + ")");
-                                    d.severity = hasCheatToken ? Severity::Detect : Severity::Suspicious;
+                                    if (hasCheatToken) {
+                                        d.message = "Injected Bare Class: Runtime-defined cheat class (" + detectedClassName + ")";
+                                        d.severity = Severity::Detect;
+                                    } else if (attachOccurred) {
+                                        d.message = "Injected Bare Class: Class injected via HotSpot Attach API (" + detectedClassName + ")";
+                                        d.severity = Severity::Detect;
+                                    } else {
+                                        d.message = "Injected Bare Class: Unbacked runtime-defined class (" + detectedClassName + ")";
+                                        d.severity = Severity::Suspicious;
+                                    }
                                     d.address = base + i;
                                     d.baseAddress = base;
                                     d.sourceFile = "In-Memory Class @ " + HexStr(base + i) + " (" + detectedClassName + ")";
@@ -796,7 +835,9 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                     d.evidence = "Runtime-defined bare class file (0xCAFEBABE, Java v" + std::to_string(majorVer) +
                                                  ", " + std::to_string(cpCount) + " CP entries) detected in private memory at " +
                                                  HexStr(base + i) + " [Class: " + detectedClassName + "]" +
-                                                 (hasCheatToken ? (" matching cheat signature: " + matchedCheat) : " without backing JAR/disk image.");
+                                                 (hasCheatToken ? (" matching cheat signature: " + matchedCheat) :
+                                                  attachOccurred ? (" correlated with external HotSpot Attach API activity on PID " + std::to_string(pid)) :
+                                                  " without backing JAR/disk image.");
                                     summary.detections.push_back(std::move(d));
                                 }
                             }
@@ -843,6 +884,31 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
 
     // 4. Report deleted and renamed records from the USN Journal
     for (const auto& rec : journalRecords) {
+        if (rec.extension == ".attach_pid" || rec.fileName.starts_with(".attach_pid")) {
+            uint32_t attachedPid = 0;
+            try {
+                std::string numPart = rec.fileName.substr(11);
+                if (!numPart.empty() && std::isdigit(static_cast<unsigned char>(numPart[0]))) {
+                    attachedPid = static_cast<uint32_t>(std::stoul(numPart));
+                }
+            } catch (...) {}
+
+            if (attachedPid != 0 && (pid == 0 || attachedPid == pid)) {
+                scanner::RecordAttachEvent(attachedPid, "USN_JOURNAL", rec.fileName);
+                Detection d;
+                d.message = "JVM Dynamic Attach Injection Artifact (USN Journal: " + rec.fileName + ")";
+                d.severity = Severity::Detect;
+                d.sourceFile = rec.fileName;
+                d.hits = 1;
+                d.evidence = "HotSpot JVM dynamic attach IPC indicator file '" + rec.fileName +
+                             "' creation/deletion was logged in NTFS USN Change Journal at " + rec.timestampStr +
+                             " (USN Reason: " + HexStr(rec.reason) + "). Confirms an external process attached an agent to target PID " +
+                             std::to_string(attachedPid) + " via Attach API prior to cleanup.";
+                summary.detections.push_back(std::move(d));
+            }
+            continue;
+        }
+
         if (rec.isDeleted) {
             Detection d;
             d.message = "USN Journal: Deleted " + rec.extension + " file record: " + rec.fileName;
