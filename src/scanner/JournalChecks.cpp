@@ -1,5 +1,6 @@
 #include "scanner/JournalChecks.hpp"
 #include "scanner/DllForensics.hpp"
+#include "scanner/AdvancedDetections.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -275,16 +276,22 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
         }
 
         if (isCommitted && isExecutable && isNotGuard && isUnbacked && regionSize >= 4096) {
-            std::vector<BYTE> headerBuf(4096, 0);
+            // Exclude genuine JVM HotSpot CodeCache allocations
+            if (scanner::IsJvmCodeCacheRegion(process, mbi.AllocationBase)) {
+                continue;
+            }
+
+            // Read up to 64KB across initial sections to cover relocated .text / .rdata / .pdata
+            std::vector<BYTE> regionBuf(std::min<size_t>(regionSize, 65536), 0);
             SIZE_T bytesRead = 0;
-            if (ReadProcessMemory(process, mbi.BaseAddress, headerBuf.data(), headerBuf.size(), &bytesRead) && bytesRead >= 512) {
+            if (ReadProcessMemory(process, mbi.BaseAddress, regionBuf.data(), regionBuf.size(), &bytesRead) && bytesRead >= 512) {
                 bool peDetected = false;
-                auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(headerBuf.data());
+                auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(regionBuf.data());
                 if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
                     dos->e_lfanew > 0 &&
                     static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) <= bytesRead) {
                     
-                    auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(headerBuf.data() + dos->e_lfanew);
+                    auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(regionBuf.data() + dos->e_lfanew);
                     if (nt->Signature == IMAGE_NT_SIGNATURE) {
                         peDetected = true;
                         if (reportedUnbackedPes.insert(base).second) {
@@ -305,78 +312,120 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                 }
 
                 // Evasion Defense: Header-Stripped Manual-Mapped DLL (MZ/PE wiped or not mapped, but PE section table intact)
+                // Scans page-aligned offsets and initial buffer up to 32KB to catch relocated section tables
                 if (!peDetected && bytesRead >= 1024) {
-                    for (size_t off = 0; off + sizeof(IMAGE_SECTION_HEADER) * 2 <= bytesRead && off <= 2048; off += 4) {
-                        auto* s1 = reinterpret_cast<PIMAGE_SECTION_HEADER>(&headerBuf[off]);
-                        auto* s2 = reinterpret_cast<PIMAGE_SECTION_HEADER>(&headerBuf[off + sizeof(IMAGE_SECTION_HEADER)]);
+                    auto isValidSec = [](const IMAGE_SECTION_HEADER& s) {
+                        const BYTE* n = s.Name;
+                        if (n[0] != '.' && n[0] != 't' && n[0] != 'r' && n[0] != 'd' && n[0] != 'p') return false;
+                        for (int k = 0; k < 8 && n[k] != 0; ++k) {
+                            if (!isalnum(n[k]) && n[k] != '.') return false;
+                        }
+                        if (s.VirtualAddress < 0x1000 || s.VirtualAddress > 0x10000000) return false;
+                        if (s.Misc.VirtualSize == 0 || s.Misc.VirtualSize > 0x10000000) return false;
+                        if ((s.Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA)) == 0) return false;
+                        return true;
+                    };
 
-                        auto isValidSec = [](const IMAGE_SECTION_HEADER& s) {
-                            const BYTE* n = s.Name;
-                            if (n[0] != '.' && n[0] != 't' && n[0] != 'r' && n[0] != 'd' && n[0] != 'p') return false;
-                            for (int k = 0; k < 8 && n[k] != 0; ++k) {
-                                if (!isalnum(n[k]) && n[k] != '.') return false;
+                    for (size_t pageOff = 0; !peDetected && pageOff + sizeof(IMAGE_SECTION_HEADER) * 2 <= bytesRead && pageOff <= 32768; pageOff += 0x1000) {
+                        for (size_t off = pageOff; !peDetected && off + sizeof(IMAGE_SECTION_HEADER) * 2 <= bytesRead && off <= pageOff + 1024; off += 4) {
+                            auto* s1 = reinterpret_cast<PIMAGE_SECTION_HEADER>(&regionBuf[off]);
+                            auto* s2 = reinterpret_cast<PIMAGE_SECTION_HEADER>(&regionBuf[off + sizeof(IMAGE_SECTION_HEADER)]);
+
+                            if (isValidSec(*s1) && isValidSec(*s2) && s2->VirtualAddress > s1->VirtualAddress) {
+                                std::string s1Name(reinterpret_cast<char*>(s1->Name), strnlen(reinterpret_cast<char*>(s1->Name), 8));
+                                std::string s2Name(reinterpret_cast<char*>(s2->Name), strnlen(reinterpret_cast<char*>(s2->Name), 8));
+
+                                if (reportedUnbackedPes.insert(base).second) {
+                                    Detection d;
+                                    d.message = "Injected DLL: Header-Stripped Manual-Mapped PE (Wiped PE Headers)";
+                                    d.severity = Severity::Detect;
+                                    d.address = base;
+                                    d.baseAddress = base;
+                                    d.sourceFile = "In-Memory Module @ " + HexStr(base) + " (Wiped Headers)";
+                                    d.hits = 1;
+                                    d.evidence = "Executable memory at " + HexStr(base) +
+                                                 " (Type: " + (mbi.Type == MEM_PRIVATE ? "MEM_PRIVATE" : "MEM_MAPPED") +
+                                                 ", Protect: " + HexStr(mbi.Protect) +
+                                                 ") has zeroed/wiped DOS/NT headers, but contains an intact PE section header table (" +
+                                                 s1Name + ", " + s2Name + ") at offset " + HexStr(off) +
+                                                 ". Injector converted DLL into raw bytes and wiped MZ/PE headers to evade signature checks.";
+                                    summary.detections.push_back(std::move(d));
+                                }
+                                peDetected = true;
+                                break;
                             }
-                            if (s.VirtualAddress < 0x1000 || s.VirtualAddress > 0x10000000) return false;
-                            if (s.Misc.VirtualSize == 0 || s.Misc.VirtualSize > 0x10000000) return false;
-                            if ((s.Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_CODE | IMAGE_SCN_CNT_INITIALIZED_DATA)) == 0) return false;
-                            return true;
-                        };
-
-                        if (isValidSec(*s1) && isValidSec(*s2) && s2->VirtualAddress > s1->VirtualAddress) {
-                            std::string s1Name(reinterpret_cast<char*>(s1->Name), strnlen(reinterpret_cast<char*>(s1->Name), 8));
-                            std::string s2Name(reinterpret_cast<char*>(s2->Name), strnlen(reinterpret_cast<char*>(s2->Name), 8));
-
-                            if (reportedUnbackedPes.insert(base).second) {
-                                Detection d;
-                                d.message = "Injected DLL: Header-Stripped Manual-Mapped PE (Wiped PE Headers)";
-                                d.severity = Severity::Detect;
-                                d.address = base;
-                                d.baseAddress = base;
-                                d.sourceFile = "In-Memory Module @ " + HexStr(base) + " (Wiped Headers)";
-                                d.hits = 1;
-                                d.evidence = "Executable memory at " + HexStr(base) +
-                                             " (Type: " + (mbi.Type == MEM_PRIVATE ? "MEM_PRIVATE" : "MEM_MAPPED") +
-                                             ", Protect: " + HexStr(mbi.Protect) +
-                                             ") has zeroed/wiped DOS/NT headers, but contains an intact PE section header table (" +
-                                             s1Name + ", " + s2Name + "). Injector converted DLL into raw bytes and wiped MZ/PE headers to evade signature checks.";
-                                summary.detections.push_back(std::move(d));
-                            }
-                            peDetected = true;
-                            break;
                         }
                     }
                 }
 
-                // Check for x64 exception unwind table (.pdata / RUNTIME_FUNCTION array) in unbacked memory
+                // Check for x64 exception unwind table (.pdata / RUNTIME_FUNCTION array) across first 32KB
                 if (!peDetected && bytesRead >= 120) {
-                    for (size_t off = 0; off + 12 * 5 <= bytesRead && off <= 3072; off += 4) {
-                        bool validTable = true;
-                        DWORD lastEnd = 0;
-                        for (int k = 0; k < 5; ++k) {
-                            DWORD begin = *reinterpret_cast<const DWORD*>(&headerBuf[off + k * 12]);
-                            DWORD end = *reinterpret_cast<const DWORD*>(&headerBuf[off + k * 12 + 4]);
-                            DWORD unwind = *reinterpret_cast<const DWORD*>(&headerBuf[off + k * 12 + 8]);
-                            if (begin < 0x1000 || begin >= end || end > regionSize || begin < lastEnd || unwind > regionSize) {
-                                validTable = false;
+                    for (size_t pageOff = 0; !peDetected && pageOff + 12 * 5 <= bytesRead && pageOff <= 32768; pageOff += 0x1000) {
+                        for (size_t off = pageOff; !peDetected && off + 12 * 5 <= bytesRead && off <= pageOff + 2048; off += 4) {
+                            bool validTable = true;
+                            DWORD lastEnd = 0;
+                            for (int k = 0; k < 5; ++k) {
+                                DWORD begin = *reinterpret_cast<const DWORD*>(&regionBuf[off + k * 12]);
+                                DWORD end = *reinterpret_cast<const DWORD*>(&regionBuf[off + k * 12 + 4]);
+                                DWORD unwind = *reinterpret_cast<const DWORD*>(&regionBuf[off + k * 12 + 8]);
+                                if (begin < 0x1000 || begin >= end || end > regionSize || begin < lastEnd || unwind > regionSize) {
+                                    validTable = false;
+                                    break;
+                                }
+                                lastEnd = end;
+                            }
+                            if (validTable) {
+                                if (reportedUnbackedPes.insert(base).second) {
+                                    Detection d;
+                                    d.message = "Injected DLL: Native PE Unwind Metadata in Unbacked Memory (.pdata table)";
+                                    d.severity = Severity::Detect;
+                                    d.address = base + off;
+                                    d.baseAddress = base;
+                                    d.sourceFile = "In-Memory Code @ " + HexStr(base);
+                                    d.hits = 1;
+                                    d.evidence = "Unbacked executable memory at " + HexStr(base) +
+                                                 " contains valid x64 exception unwind tables (.pdata / RUNTIME_FUNCTION array at offset " +
+                                                 HexStr(off) + "). Native compiled code loaded directly into process memory without backing DLL file.";
+                                    summary.detections.push_back(std::move(d));
+                                }
+                                peDetected = true;
                                 break;
                             }
-                            lastEnd = end;
                         }
-                        if (validTable) {
-                            if (reportedUnbackedPes.insert(base).second) {
-                                Detection d;
-                                d.message = "Injected DLL: Native PE Unwind Metadata in Unbacked Memory (.pdata table)";
-                                d.severity = Severity::Detect;
-                                d.address = base + off;
-                                d.baseAddress = base;
-                                d.sourceFile = "In-Memory Code @ " + HexStr(base);
-                                d.hits = 1;
-                                d.evidence = "Unbacked executable memory at " + HexStr(base) +
-                                             " contains valid x64 exception unwind tables (.pdata / RUNTIME_FUNCTION array at offset " +
-                                             HexStr(off) + "). Native compiled code loaded directly into process memory without backing DLL file.";
-                                summary.detections.push_back(std::move(d));
-                            }
-                            break;
+                    }
+                }
+
+                // Native compiled machine code heuristic: Detect headerless, table-stripped code (.text section)
+                if (!peDetected && bytesRead >= 128) {
+                    size_t prologueCount = 0;
+                    for (size_t p = 0; p + 4 <= bytesRead; ++p) {
+                        if (regionBuf[p] == 0x48 && regionBuf[p + 1] == 0x89 && regionBuf[p + 2] == 0x5C && regionBuf[p + 3] == 0x24) {
+                            prologueCount++; p += 3;
+                        } else if (regionBuf[p] == 0x48 && regionBuf[p + 1] == 0x83 && regionBuf[p + 2] == 0xEC) {
+                            prologueCount++; p += 2;
+                        } else if (regionBuf[p] == 0x48 && regionBuf[p + 1] == 0x81 && regionBuf[p + 2] == 0xEC) {
+                            prologueCount++; p += 2;
+                        } else if (regionBuf[p] == 0x55 && regionBuf[p + 1] == 0x48 && regionBuf[p + 2] == 0x89 && regionBuf[p + 3] == 0xE5) {
+                            prologueCount++; p += 3;
+                        } else if (p + 5 <= bytesRead && regionBuf[p] == 0x40 && regionBuf[p + 1] == 0x53 && regionBuf[p + 2] == 0x48 && regionBuf[p + 3] == 0x83 && regionBuf[p + 4] == 0xEC) {
+                            prologueCount++; p += 4;
+                        }
+                    }
+
+                    if (prologueCount >= 5) {
+                        if (reportedUnbackedPes.insert(base).second) {
+                            Detection d;
+                            d.message = "Injected DLL: Headerless Native Code Section in Unbacked Memory";
+                            d.severity = Severity::Detect;
+                            d.address = base;
+                            d.baseAddress = base;
+                            d.sourceFile = "In-Memory Code Section @ " + HexStr(base);
+                            d.hits = 1;
+                            d.evidence = "Unbacked executable memory at " + HexStr(base) + " (" +
+                                         std::to_string(regionSize / 1024) + " KB, Protect: " + HexStr(mbi.Protect) +
+                                         ") outside JVM CodeCache contains " + std::to_string(prologueCount) +
+                                         " native compiled x64 function prologues. Native compiled code executing without backing DLL file or PE metadata.";
+                            summary.detections.push_back(std::move(d));
                         }
                     }
                 }

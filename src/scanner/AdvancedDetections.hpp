@@ -28,6 +28,9 @@ namespace scanner {
 // - Generic Cheat T (RUIN invasive bytecode)
 // - Generic VP Cheat (Suspicious RWX permission changes)
 // - Anomalous Class Detected
+// Validates whether an unbacked executable allocation belongs to genuine JVM CodeCache (HotSpot JIT)
+bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase);
+
 void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel);
 
 } // namespace scanner

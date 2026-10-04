@@ -56,6 +56,8 @@ std::string Utf8FromWChar(const wchar_t* wstr, size_t length) {
     return out;
 }
 
+} // namespace
+
 bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase) {
     if (!allocBase) return false;
     SIZE_T total = 0;
@@ -111,6 +113,8 @@ bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase) {
     }
     return true;
 }
+
+namespace {
 
 struct HookTarget {
     const char* moduleName;
