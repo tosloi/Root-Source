@@ -58,7 +58,7 @@ add_library(imgui STATIC
 target_include_directories(imgui PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
 target_link_libraries(imgui PUBLIC glfw opengl32)
 add_executable(MinecraftScanner WIN32 src/main.cpp src/gui/App.cpp src/gui/Theme.cpp
-  src/scanner/ProcessEnumerator.cpp src/scanner/MemoryScanner.cpp src/scanner/ModScanner.cpp src/scanner/ModuleChecks.cpp src/scanner/JournalChecks.cpp src/scanner/AdvancedDetections.cpp src/scanner/SystemForensics.cpp src/scanner/DllForensics.cpp src/scanner/FilelessChecks.cpp src/report/ReportGenerator.cpp src/report/LocationHandler.cpp src/session/SessionClient.cpp src/pbs.rc)
+  src/scanner/ProcessEnumerator.cpp src/scanner/MemoryScanner.cpp src/scanner/ModScanner.cpp src/scanner/ModuleChecks.cpp src/scanner/JournalChecks.cpp src/scanner/AdvancedDetections.cpp src/scanner/SystemForensics.cpp src/scanner/DllForensics.cpp src/scanner/FilelessChecks.cpp src/scanner/RemoteThreadChecks.cpp src/report/ReportGenerator.cpp src/report/LocationHandler.cpp src/session/SessionClient.cpp src/pbs.rc)
 set_target_properties(MinecraftScanner PROPERTIES OUTPUT_NAME "Root")
 target_include_directories(MinecraftScanner PRIVATE src third_party)
 target_compile_definitions(MinecraftScanner PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
