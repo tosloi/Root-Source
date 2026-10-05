@@ -524,9 +524,9 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
 
                     // Check for cheat tokens inside the PNG buffer
                     static const char* const kPngCheatTokens[] = {
-                        "vape", "slinky", "driplite", "drip", "kura", "aimassist",
-                        "velocity", "reach", "autoclicker", "ReflectiveLoader",
-                        "VirtualAllocEx", "LoadLibraryA", "javaw.exe"
+                        "reflectiveloader", "virtualallocex", "createremotethread", "writeprocessmemory",
+                        "ntmapviewofsection", "javainjector", "pemapper", "vape_loader",
+                        "driplite.cc", "slinky.dll", "dreamclient/"
                     };
                     std::string pngBufStr(reinterpret_cast<char*>(polyBuf.data()), polyRead);
                     std::string pngBufLower = ToLowerStr(pngBufStr);
@@ -543,16 +543,15 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                     // A PNG is only a fileless/steganographic DLL injection if:
                     // 1) The buffer contains an embedded PE (MZ/PE headers in the image or post-IEND overlay)
                     // 2) The memory region has executable permissions (PAGE_EXECUTE_...)
-                    // 3) The buffer contains recognized cheat signatures
-                    // Non-executable memory with benign sequential assets (e.g. CEF .pak files, asset packs) must never be flagged.
-                    bool isFilelessInjection = hasEmbeddedPe || isExecutable || hasCheatTokens;
+                    // Non-executable memory with benign sequential assets (e.g. textures, asset packs) must never be flagged.
+                    bool isFilelessInjection = hasEmbeddedPe || isExecutable;
 
                     if (isFilelessInjection) {
                         std::string resolvedLoc = ResolveDllLocationFromMemory(process, base + pngOff);
                         std::string lowerLoc = ToLowerStr(resolvedLoc);
                         bool isBenignContainer = (lowerLoc.ends_with(".pak") || lowerLoc.ends_with(".assets") || lowerLoc.ends_with(".jar") || lowerLoc.ends_with(".zip"));
 
-                        if (!isBenignContainer || hasEmbeddedPe || isExecutable || hasCheatTokens) {
+                        if (!isBenignContainer || hasEmbeddedPe || isExecutable) {
                             if (reportedUnbackedPes.insert(base).second) {
                                 Detection d;
                                 if (hasEmbeddedPe) {
@@ -561,7 +560,7 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                         "Fileless DLL Injection: In-memory .png image buffer contains embedded executable PE (MZ/PE polyglot payload)";
                                 } else if (hasPostIendOverlay && isExecutable) {
                                     d.message = "Fileless DLL Injection: In-memory .png image contains hidden payload overlay appended after IEND chunk (Steganographic DLL)";
-                                } else if (hasCheatTokens) {
+                                } else if (isExecutable && hasCheatTokens) {
                                     d.message = "Fileless DLL Injection: In-memory .png image contains cheat payload tokens ('" + matchedToken + "')";
                                 } else {
                                     d.message = "Disguised DLL Injection: Executable memory allocation with PNG image magic (.png)";
@@ -579,7 +578,7 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                     ev += " and an embedded PE executable image (MZ/PE at offset +" + HexStr(peOffsetInBuf) + ").";
                                 } else if (hasPostIendOverlay && isExecutable) {
                                     ev += " with " + std::to_string(overlaySize) + " bytes of hidden payload data appended after terminal IEND chunk (steganographic overlay).";
-                                } else if (hasCheatTokens) {
+                                } else if (hasCheatTokens && isExecutable) {
                                     ev += " referencing cheat token: '" + matchedToken + "'.";
                                 } else {
                                     ev += ". Image assets are never executable; memory contains disguised executable payload.";
