@@ -294,14 +294,17 @@ void StopAttachWatcher() {
 }
 
 bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase) {
-    if (!allocBase) return false;
+    if (!process || !allocBase) return false;
     SIZE_T total = 0;
     uintptr_t cur = reinterpret_cast<uintptr_t>(allocBase);
     MEMORY_BASIC_INFORMATION q{};
     while (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(cur), &q, sizeof(q)) == sizeof(q)) {
         if (q.AllocationBase != allocBase) break;
+        if (q.Type != MEM_PRIVATE) return false;
+        const uintptr_t next = reinterpret_cast<uintptr_t>(q.BaseAddress) + q.RegionSize;
+        if (next <= cur || total + q.RegionSize < total) return false;
         total += q.RegionSize;
-        cur += q.RegionSize;
+        cur = next;
         if (total >= 64 * 1024 * 1024) break;
     }
     // HotSpot JVM CodeCache on x64 reserves >= 32MB (default 240MB, minimum 32MB).
@@ -313,7 +316,10 @@ bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase) {
     // Inspect the first 4KB of committed memory in the allocation
     BYTE hdr[4096] = {0};
     SIZE_T r = 0;
-    if (ReadProcessMemory(process, allocBase, hdr, sizeof(hdr), &r) && r >= 64) {
+    if (!ReadProcessMemory(process, allocBase, hdr, sizeof(hdr), &r) || r != sizeof(hdr)) {
+        return false; // Unavailable evidence cannot establish a cache exclusion.
+    }
+    {
         // 1. Direct MZ header rejection
         if (hdr[0] == 'M' && hdr[1] == 'Z') return false;
 
@@ -1381,6 +1387,37 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 // F2. Bloom Client & Self-Destruct Residual Artifacts
                 {
                     std::string memStr(reinterpret_cast<char*>(buf.data()), br);
+                    const std::string lowerMemStr = ToLowerStr(memStr);
+                    const bool elypvpGuiTemplate = lowerMemStr.find("elypvp") != std::string::npos &&
+                                                   lowerMemStr.find("modernvisualsgui") != std::string::npos &&
+                                                   (lowerMemStr.find("new gui template") != std::string::npos ||
+                                                    lowerMemStr.find("new_gui_template") != std::string::npos);
+                    if (elypvpGuiTemplate) {
+                        EmitDetection("ElypPvP GUI template signature", Severity::Detect,
+                                      "The same Java memory region contains an ElypPvP client path, the 'new gui template' marker, and ModernVisualsGui metadata. This is a client-specific GUI source/template attribution.",
+                                      base);
+                    }
+                    const bool elypvpClientRoot = lowerMemStr.find("elypvpclient") != std::string::npos ||
+                                                  lowerMemStr.find("elypvp\\client") != std::string::npos;
+                    const bool artifactServer = lowerMemStr.find("artifact_server") != std::string::npos &&
+                                                (lowerMemStr.find("127.0.0.1:27311") != std::string::npos ||
+                                                 lowerMemStr.find("localhost:27311") != std::string::npos ||
+                                                 lowerMemStr.find("/upload") != std::string::npos);
+                    const bool generatedNotifyPng = lowerMemStr.find("notifyicongeneratedaumid") != std::string::npos ||
+                                                    lowerMemStr.find("notifyicongenerated") != std::string::npos;
+                    const bool nativeInjectorSource = lowerMemStr.find("cs-injector") != std::string::npos ||
+                                                      lowerMemStr.find("nativeinjector.cs") != std::string::npos ||
+                                                      lowerMemStr.find("dll_source") != std::string::npos;
+                    const int elypvpChainMarkers = static_cast<int>(elypvpClientRoot) +
+                                                   static_cast<int>(artifactServer) +
+                                                   static_cast<int>(generatedNotifyPng) +
+                                                   static_cast<int>(nativeInjectorSource);
+                    if (elypvpChainMarkers >= 2) {
+                        EmitDetection("ElypPvP artifact server / injector chain", Severity::Detect,
+                                      "The same Java memory region contains " + std::to_string(elypvpChainMarkers) +
+                                      " correlated ElypPvP markers: client source path, localhost artifact_server, generated NotifyIcon PNG, or cs-injector/native injector source.",
+                                      base);
+                    }
                     if (memStr.find("com/whisper/rendercore/RenderCoreClient") != std::string::npos ||
                         memStr.find("com/whisper/rendercore/gui/ModernVisualsGui") != std::string::npos ||
                         memStr.find("com/whisper/bloom/gui/BloomModuleBridge") != std::string::npos ||
@@ -1441,7 +1478,10 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 if (memStr.find("can_retransform_classes") != std::string::npos ||
                     memStr.find("can_redefine_classes") != std::string::npos ||
                     memStr.find("Agent_OnAttach") != std::string::npos ||
-                    memStr.find("sun.tools.attach") != std::string::npos) {
+                    memStr.find("sun.tools.attach") != std::string::npos ||
+                    memStr.find("defineHiddenClass") != std::string::npos ||
+                    memStr.find("JVM_LookupDefineClass") != std::string::npos ||
+                    memStr.find("JVM_DefineClass") != std::string::npos) {
                     EmitDetection("Generic JVM/JVMTI Injection", Severity::Detect,
                                   "JVMTI agent capabilities / dynamic attach hooks detected at " + HexStr(base), base);
                 }
@@ -1697,6 +1737,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
                 // P. Localhost DLL Stager / Payload Download URLs in Memory
                 // P. Localhost DLL / PNG Stager / Payload Download URLs in Memory
+                std::string memStrLower = ToLowerStr(memStr);
                 static const char* const kLocalhostPrefixes[] = {
                     "http://127.0.0.1:", "http://localhost:",
                     "ws://127.0.0.1:", "ws://localhost:",
@@ -1730,6 +1771,31 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                             }
                         }
                     }
+                }
+
+                // ElypPvP-style fileless stager fingerprint.  A single localhost
+                // URL, PNG name, or executable name is not enough: require two
+                // independent markers from the same memory region before adding
+                // a review finding.
+                const bool hasWazovski = memStrLower.find("wazovski") != std::string::npos ||
+                                         memStrLower.find("bypass ez") != std::string::npos;
+                const bool hasElypvp = memStrLower.find("elypvp") != std::string::npos ||
+                                       memStrLower.find("elypvpinjector") != std::string::npos;
+                const bool hasFixedPort = memStrLower.find("127.0.0.1:27311") != std::string::npos ||
+                                          memStrLower.find("localhost:27311") != std::string::npos;
+                const bool hasGeneratedArtifact = memStrLower.find("notifyicongenerated") != std::string::npos ||
+                                                  memStrLower.find("gen_jar_h.exe") != std::string::npos ||
+                                                  memStrLower.find("make_dll_png.exe") != std::string::npos;
+                const bool hasProxyMarker = memStrLower.find("client.proxy") != std::string::npos ||
+                                             memStrLower.find("/upload") != std::string::npos;
+                const int elypvpMarkers = static_cast<int>(hasElypvp || hasWazovski) + static_cast<int>(hasFixedPort) +
+                                          static_cast<int>(hasGeneratedArtifact) + static_cast<int>(hasProxyMarker);
+                if (elypvpMarkers >= 2) {
+                    const std::string resolvedLoc = ResolveDllLocationFromMemory(process, base);
+                    EmitDetection(hasWazovski ? "Wazovski bypass ez stager indicators (review)" : "ElypPvP fileless stager indicators (review)", Severity::Suspicious,
+                                  "The same memory region contains multiple stager markers (Wazovski bypass ez/ElypPvP, localhost:27311, generated PNG/JAR tooling, or client proxy names). "
+                                  "This is an attribution indicator; it does not by itself prove that code was injected or that a cheat was active.",
+                                  base, resolvedLoc);
                 }
 
                 // P2. Remote Server Payload Stager / Download URLs in Memory
@@ -1874,6 +1940,10 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                                             lowerPeerPath.find("cheat") != std::string::npos ||
                                             lowerPeerPath.find("stager") != std::string::npos ||
                                             lowerPeerPath.find("bloom") != std::string::npos);
+                        const auto peerPort = ParsePort(target.remotePort);
+                        const bool isDotNetLocalhostChain =
+                            (lowerPeerPath.ends_with("\\msbuild.exe") || lowerPeerPath.ends_with("/msbuild.exe")) &&
+                            peerPort == 27311;
                         bool isTempPeer = (lowerPeerPath.find("\\temp\\") != std::string::npos ||
                                            lowerPeerPath.find("\\appdata\\local\\temp") != std::string::npos);
 
@@ -1884,6 +1954,11 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                                           0, peerPath);
                             EmitDetection("Generic Cheat Injection", Severity::Detect,
                                           "Active localhost IPC to cheat process: " + peerPath, 0, peerPath);
+                        } else if (isDotNetLocalhostChain) {
+                            EmitDetection(".NET localhost PNG stager chain (review)", Severity::Suspicious,
+                                          "Selected Java PID " + std::to_string(pid) + " has an active loopback connection on port 27311 to MSBuild.exe (PID " +
+                                          std::to_string(peer.pid) + ", '" + peerPath + "'). This combination is consistent with a .NET localhost builder/stager, but the connection alone does not prove that a DLL was injected.",
+                                          0, peerPath);
                         } else if (isTempPeer) {
                             EmitDetection("Active Localhost Connection to Temporary Executable", Severity::Suspicious,
                                           "Minecraft process (PID " + std::to_string(pid) + ") has an active loopback connection with executable running from Temp directory (PID " +

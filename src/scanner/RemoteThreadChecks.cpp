@@ -123,4 +123,71 @@ void CheckRemoteThreadEvents(HANDLE process,uint32_t pid,ScanSummary& summary,co
     summary.notes.push_back("Remote-thread correlation: inspected "+std::to_string(examined)+" target events; "+std::to_string(unverified)+
         " could not be verified. Requires existing Sysmon remote-thread logging and a matching live thread. Other injection mechanisms and ended threads are not covered by this check.");
 }
+
+void CheckProcessAccessEvents(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+    if(cancel.load())return;
+    FILETIME created{},exit{},kernel{},user{};
+    if(!GetProcessTimes(process,&created,&exit,&kernel,&user)) return;
+    
+    const auto query=L"*[System[Provider[@Name='Microsoft-Windows-Sysmon'] and EventID=10] and EventData[Data[@Name='TargetProcessId']='"+std::to_wstring(pid)+L"']]";
+    Event events{EvtQuery(nullptr,L"Microsoft-Windows-Sysmon/Operational",query.c_str(),EvtQueryChannelPath|EvtQueryReverseDirection)};
+    if(!events.h) return;
+    
+    const wchar_t* fields[]={L"Event/EventData/Data[@Name='TargetProcessId']",L"Event/EventData/Data[@Name='SourceProcessId']",
+        L"Event/EventData/Data[@Name='TargetImage']",L"Event/EventData/Data[@Name='SourceImage']",
+        L"Event/EventData/Data[@Name='GrantedAccess']",L"Event/EventData/Data[@Name='CallTrace']",
+        L"Event/System/TimeCreated/@SystemTime",L"Event/System/EventRecordID"};
+    Event context{EvtCreateRenderContext(8,fields,EvtRenderContextValues)};
+    if(!context.h) return;
+    
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+    size_t examined=0;std::set<uint64_t> seen;
+    while(examined<256&&!cancel.load()&&std::chrono::steady_clock::now()<deadline) {
+        EVT_HANDLE raw{};DWORD count=0;
+        if(!EvtNext(events.h,1,&raw,250,0,&count)) break;
+        Event event{raw};++examined;DWORD bytes=0,properties=0;
+        EvtRender(context.h,event.h,EvtRenderEventValues,0,nullptr,&bytes,&properties);
+        if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER||!bytes||bytes>65536) continue;
+        std::vector<uint64_t> storage((bytes+7)/8);
+        if(!EvtRender(context.h,event.h,EvtRenderEventValues,bytes,storage.data(),&bytes,&properties)||properties!=8) continue;
+        auto v=reinterpret_cast<EVT_VARIANT*>(storage.data());
+        if(v[6].Type!=EvtVarTypeFileTime) continue;
+        auto eventTime=v[6].FileTimeVal;
+        if(eventTime<Time(created)) continue;
+        
+        const auto record=Number(v[7]);if(!record||!seen.insert(record).second) continue;
+        const auto sourcePid=Number(v[1]);
+        const auto access=Number(v[4], 16);
+        std::string sourceImage=String(v[3]);
+        std::string lowerSource=sourceImage;
+        for(char& c:lowerSource)c=static_cast<char>(std::tolower(c));
+        
+        // Filter out benign processes like lsass, csrss, svchost, taskmgr, etc.
+        if (lowerSource.find("c:\\windows\\") != std::string::npos ||
+            lowerSource.find("c:\\program files") != std::string::npos ||
+            lowerSource.find("system32") != std::string::npos ||
+            lowerSource.find("mrt.exe") != std::string::npos) {
+            continue;
+        }
+        
+        // Check for PROCESS_VM_WRITE (0x20) and PROCESS_VM_OPERATION (0x08)
+        bool suspiciousAccess = ((access & 0x20) && (access & 0x08));
+        bool allAccess = ((access & 0x1F0FFF) == 0x1F0FFF);
+        
+        if (suspiciousAccess || allAccess) {
+            Detection d;
+            d.message="Suspicious Process Access (QueueUserAPC/Thread Hijacking Candidate)";
+            d.severity=Severity::Suspicious;d.hits=1;
+            d.sourceFile=sourceImage;
+            d.evidence="Sysmon event 10 / record "+std::to_string(record)+": Source PID "+std::to_string(sourcePid)+
+                " opened javaw.exe with GrantedAccess "+Hex(access)+
+                " (includes VM_WRITE+VM_OPERATION or ALL_ACCESS). Used for QueueUserAPC or thread context hijacking without triggering remote thread creation.";
+            SYSTEMTIME utc{};FILETIME eventFt{DWORD(eventTime),DWORD(eventTime>>32)};
+            if(FileTimeToSystemTime(&eventFt,&utc)) {
+                char timestamp[40]{};snprintf(timestamp,sizeof(timestamp),"%04u-%02u-%02u %02u:%02u:%02u UTC",utc.wYear,utc.wMonth,utc.wDay,utc.wHour,utc.wMinute,utc.wSecond);d.timestamp=timestamp;
+            }
+            summary.detections.push_back(std::move(d));
+        }
+    }
+}
 }

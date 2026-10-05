@@ -1,4 +1,5 @@
 #include "scanner/JournalChecks.hpp"
+#include "scanner/ContextObservations.hpp"
 #include "scanner/DllForensics.hpp"
 #include "scanner/AdvancedDetections.hpp"
 
@@ -139,17 +140,28 @@ UsnJournalResult ScanUsnJournal(const std::string& processStartTime, const std::
         BYTE* end = buffer.data() + bytesRead;
 
         while (ptr < end && !cancel.load() && targetRecordsFound < 500) {
+            if (static_cast<size_t>(end - ptr) < sizeof(USN_RECORD_COMMON_HEADER)) break;
             auto* commonHeader = reinterpret_cast<USN_RECORD_COMMON_HEADER*>(ptr);
-            if (commonHeader->RecordLength == 0) break;
+            const DWORD recordLength = commonHeader->RecordLength;
+            if (recordLength < sizeof(USN_RECORD_COMMON_HEADER) ||
+                recordLength > static_cast<DWORD>(end - ptr)) break;
 
             if (commonHeader->MajorVersion == 2) {
+                if (recordLength < sizeof(USN_RECORD_V2)) {
+                    ptr += recordLength;
+                    continue;
+                }
                 auto* record = reinterpret_cast<USN_RECORD_V2*>(ptr);
                 recordsExamined++;
 
-                if (record->FileNameLength > 0) {
+                const size_t nameOffset = record->FileNameOffset;
+                const size_t nameLength = record->FileNameLength;
+                if (nameLength > 0 && nameLength % sizeof(wchar_t) == 0 &&
+                    nameOffset >= sizeof(USN_RECORD_COMMON_HEADER) &&
+                    nameOffset <= recordLength && nameLength <= recordLength - nameOffset) {
                     const wchar_t* wName = reinterpret_cast<const wchar_t*>(
-                        reinterpret_cast<const BYTE*>(record) + record->FileNameOffset);
-                    size_t wLen = record->FileNameLength / sizeof(wchar_t);
+                        reinterpret_cast<const BYTE*>(record) + nameOffset);
+                    size_t wLen = nameLength / sizeof(wchar_t);
 
                     std::string rawName = Utf8FromWChar(wName, wLen);
                     std::string lowerName = ToLowerStr(rawName);
@@ -158,9 +170,17 @@ UsnJournalResult ScanUsnJournal(const std::string& processStartTime, const std::
                     bool isJar = lowerName.ends_with(".jar");
                     bool isPng = lowerName.ends_with(".png");
                     bool isExe = lowerName.ends_with(".exe");
+                    bool isXml = lowerName.ends_with(".xml");
                     bool isAttachPid = lowerName.starts_with(".attach_pid");
+                    bool isStagerNamed = lowerName.find("elypvp") != std::string::npos ||
+                                         lowerName.find("wazovski") != std::string::npos ||
+                                         lowerName.find("bypass") != std::string::npos ||
+                                         lowerName.find("gen_jar") != std::string::npos ||
+                                         lowerName.find("make_dll") != std::string::npos ||
+                                         lowerName.find("notifyicongenerated") != std::string::npos ||
+                                         lowerName.find("client.proxy") != std::string::npos;
 
-                    if (isDll || isJar || isPng || isExe || isAttachPid) {
+                    if (isDll || isJar || isPng || isExe || isAttachPid || (isXml && isStagerNamed)) {
                         bool isDeleted = (record->Reason & USN_REASON_FILE_DELETE) != 0;
                         bool isRenamed = (record->Reason & (USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME)) != 0;
                         bool isCreated = (record->Reason & USN_REASON_FILE_CREATE) != 0;
@@ -172,6 +192,7 @@ UsnJournalResult ScanUsnJournal(const std::string& processStartTime, const std::
                             else if (isJar) rec.extension = ".jar";
                             else if (isPng) rec.extension = ".png";
                             else if (isExe) rec.extension = ".exe";
+                            else if (isXml) rec.extension = ".xml";
                             else if (isAttachPid) rec.extension = ".attach_pid";
                             rec.reason = record->Reason;
                             rec.timestamp = static_cast<uint64_t>(record->TimeStamp.QuadPart);
@@ -195,7 +216,7 @@ UsnJournalResult ScanUsnJournal(const std::string& processStartTime, const std::
     CloseHandle(hVol);
     result.notes.push_back("USN Change Journal inspection: evaluated " + std::to_string(recordsExamined) +
                           " records; identified " + std::to_string(result.records.size()) +
-                          " deleted/renamed .jar, .dll, .png and .exe events in recent journal logs.");
+                          " deleted/renamed payload and stager events in recent journal logs.");
     return result;
 }
 
@@ -286,10 +307,10 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
         }
 
         if (isCommitted && isExecutable && isNotGuard && isUnbacked && regionSize >= 4096) {
-            // Exclude genuine JVM HotSpot CodeCache allocations
-            if (scanner::IsJvmCodeCacheRegion(process, mbi.AllocationBase)) {
-                continue;
-            }
+            // This is a heuristic, not verified JVM ownership. Suppress only
+            // weak JIT-like patterns; retain PE and container evidence checks
+            // for every committed region in the allocation.
+            const bool probableCodeCache = scanner::IsJvmCodeCacheRegion(process, mbi.AllocationBase);
 
             // Read up to 64KB across initial sections to cover relocated .text / .rdata / .pdata
             std::vector<BYTE> regionBuf(std::min<size_t>(regionSize, 65536), 0);
@@ -369,7 +390,7 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                 }
 
                 // Check for x64 exception unwind table (.pdata / RUNTIME_FUNCTION array) across first 32KB
-                if (!peDetected && bytesRead >= 120) {
+                if (!peDetected && !probableCodeCache && bytesRead >= 120) {
                     for (size_t pageOff = 0; !peDetected && pageOff + 12 * 5 <= bytesRead && pageOff <= 32768; pageOff += 0x1000) {
                         for (size_t off = pageOff; !peDetected && off + 12 * 5 <= bytesRead && off <= pageOff + 2048; off += 4) {
                             bool validTable = true;
@@ -406,7 +427,7 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                 }
 
                 // Native compiled machine code heuristic: Detect headerless, table-stripped code (.text section)
-                if (!peDetected && bytesRead >= 128) {
+                if (!peDetected && !probableCodeCache && bytesRead >= 128) {
                     size_t prologueCount = 0;
                     for (size_t p = 0; p + 4 <= bytesRead; ++p) {
                         if (regionBuf[p] == 0x48 && regionBuf[p + 1] == 0x89 && regionBuf[p + 2] == 0x5C && regionBuf[p + 3] == 0x24) {
@@ -423,20 +444,9 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                     }
 
                     if (prologueCount >= 5) {
-                        if (reportedUnbackedPes.insert(base).second) {
-                            Detection d;
-                            d.message = "Injected DLL: Headerless Native Code Section in Unbacked Memory";
-                            d.severity = Severity::Detect;
-                            d.address = base;
-                            d.baseAddress = base;
-                            d.sourceFile = "In-Memory Code Section @ " + HexStr(base);
-                            d.hits = 1;
-                            d.evidence = "Unbacked executable memory at " + HexStr(base) + " (" +
-                                         std::to_string(regionSize / 1024) + " KB, Protect: " + HexStr(mbi.Protect) +
-                                         ") outside JVM CodeCache contains " + std::to_string(prologueCount) +
-                                         " native compiled x64 function prologues. Native compiled code executing without backing DLL file or PE metadata.";
-                            summary.detections.push_back(std::move(d));
-                        }
+                        RecordContextObservation(summary, "Executable memory at " + HexStr(base) +
+                            " contains " + std::to_string(prologueCount) +
+                            " common x64 function-entry byte patterns. JIT compilers, native callbacks and runtime stubs can generate these patterns; no PE image or DLL origin was established");
                     }
                 }
             }

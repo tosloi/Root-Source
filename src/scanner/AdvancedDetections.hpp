@@ -28,7 +28,8 @@ namespace scanner {
 // - Generic Cheat T (RUIN invasive bytecode)
 // - Generic VP Cheat (Suspicious RWX permission changes)
 // - Anomalous Class Detected
-// Validates whether an unbacked executable allocation belongs to genuine JVM CodeCache (HotSpot JIT)
+// Heuristic for probable JVM CodeCache; does not establish JVM ownership and
+// must not suppress independent PE/container evidence.
 bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase);
 
 // Decodes detour hooks and breakpoints in function prologues

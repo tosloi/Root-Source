@@ -1,10 +1,12 @@
 #include "scanner/ContextObservations.hpp"
+#include "scanner/StagerIndicators.hpp"
 #include "scanner/SystemForensics.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#include <bcrypt.h>
 #include <winternl.h>
 #include <TlHelp32.h>
 #include <psapi.h>
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <unordered_set>
@@ -27,6 +30,7 @@
 #endif
 
 #pragma comment(lib, "wevtapi.lib")
+#pragma comment(lib, "bcrypt.lib")
 
 namespace scanner {
 namespace {
@@ -74,6 +78,8 @@ const std::vector<std::string> kKnownVulnerableDrivers = {
     "amifldrv64.sys", "pcileech.sys", "mapmem.sys", "winio64.sys", "inpoutx64.sys"
 };
 } // namespace
+
+std::string Sha256FileForEvidence(const std::filesystem::path& path);
 
 EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath) {
     EmbeddedScanResult res;
@@ -241,10 +247,11 @@ EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath
     return res;
 }
 
-void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
     std::unordered_set<std::string> reportedMessages;
 
-    auto Emit = [&](const std::string& title, Severity sev, const std::string& evidence, const std::string& file = "") {
+    auto Emit = [&](const std::string& title, Severity sev, const std::string& evidence,
+                    const std::string& file = "", const std::string& fileHash = "") {
         if (reportedMessages.insert(title + " | " + evidence).second) {
             Detection d;
             d.message = title;
@@ -252,6 +259,7 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
             d.hits = 1;
             d.evidence = evidence;
             d.sourceFile = file;
+            d.fileHash = fileHash;
             summary.detections.push_back(std::move(d));
         }
     };
@@ -331,8 +339,9 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
         LPVOID drivers[1024];
         DWORD cbNeeded = 0;
         if (EnumDeviceDrivers(drivers, sizeof(drivers), &cbNeeded) && cbNeeded > 0) {
-            int driverCount = cbNeeded / sizeof(drivers[0]);
-            for (int i = 0; i < driverCount && !cancel.load(); ++i) {
+            const DWORD maxDrivers = static_cast<DWORD>(sizeof(drivers) / sizeof(drivers[0]));
+            const DWORD driverCount = std::min<DWORD>(cbNeeded / sizeof(drivers[0]), maxDrivers);
+            for (DWORD i = 0; i < driverCount && !cancel.load(); ++i) {
                 char baseName[256] = {0};
                 char fileName[MAX_PATH] = {0};
                 if (GetDeviceDriverBaseNameA(drivers[i], baseName, sizeof(baseName))) {
@@ -397,7 +406,9 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
             DWORD type = 0;
 
             while (RegEnumValueA(hSerial, index++, valName, &valNameLen, nullptr, &type, valData, &valDataLen) == ERROR_SUCCESS) {
-                std::string portName = reinterpret_cast<char*>(valData);
+                const size_t portBytes = std::min<size_t>(valDataLen, sizeof(valData));
+                std::string portName(reinterpret_cast<const char*>(valData), portBytes);
+                while (!portName.empty() && portName.back() == '\0') portName.pop_back();
                 std::string subName = ToLowerStr(valName);
 
                 // Explicitly ignore standard motherboard / onboard serial ports (e.g. \Device\Serial0, Serial1)
@@ -717,6 +728,47 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
     // 7. Signed Binary Proxy Execution (Active LOLBin Processes)
     // =========================================================================
     if (!cancel.load()) {
+        // QueryFullProcessImageName gives only the executable path. For an
+        // active MSBuild stager, the command line is often the only place the
+        // XML project and output artifact are named. Read it through the
+        // native process parameters block when access is available; failures
+        // are intentionally silent because protected processes can deny reads.
+        auto queryProcessCommandLine = [](HANDLE process) -> std::string {
+            using NtQueryInformationProcess_t = LONG (WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+            struct ProcessBasicInformationLocal {
+                PVOID Reserved1;
+                PVOID PebBaseAddress;
+                PVOID Reserved2[2];
+                ULONG_PTR UniqueProcessId;
+                PVOID Reserved3;
+            };
+            struct UnicodeStringLocal { USHORT Length; USHORT MaximumLength; PWSTR Buffer; };
+            static auto NtQueryInformationProcess = reinterpret_cast<NtQueryInformationProcess_t>(
+                GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess"));
+            if (!NtQueryInformationProcess || !process) return {};
+            ProcessBasicInformationLocal basic{};
+            ULONG returned = 0;
+            if (NtQueryInformationProcess(process, 0, &basic, sizeof(basic), &returned) < 0 || !basic.PebBaseAddress) return {};
+            PVOID processParameters = nullptr;
+            SIZE_T read = 0;
+#ifdef _WIN64
+            constexpr SIZE_T parametersOffset = 0x20;
+            constexpr SIZE_T commandLineOffset = 0x70;
+#else
+            constexpr SIZE_T parametersOffset = 0x10;
+            constexpr SIZE_T commandLineOffset = 0x40;
+#endif
+            if (!ReadProcessMemory(process, reinterpret_cast<const BYTE*>(basic.PebBaseAddress) + parametersOffset,
+                                   &processParameters, sizeof(processParameters), &read) || !processParameters) return {};
+            UnicodeStringLocal commandLine{};
+            if (!ReadProcessMemory(process, reinterpret_cast<const BYTE*>(processParameters) + commandLineOffset,
+                                   &commandLine, sizeof(commandLine), &read) || !commandLine.Buffer || commandLine.Length == 0 || commandLine.Length > 32766) return {};
+            std::wstring wide(static_cast<size_t>(commandLine.Length / sizeof(wchar_t)), L'\0');
+            if (!ReadProcessMemory(process, commandLine.Buffer, wide.data(), commandLine.Length, &read) || read != commandLine.Length) return {};
+            return Utf8(wide.data(), wide.size());
+        };
+        std::vector<DWORD> msbuildPids;
+        std::vector<DWORD> candidateStagerPids;
         HANDLE pSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (pSnap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe{};
@@ -727,7 +779,6 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                     if (procName == "msbuild.exe" || procName == "installutil.exe" ||
                         procName == "regsvcs.exe" || procName == "regasm.exe" ||
                         procName == "mshta.exe") {
-                        
                         std::string fullPath;
                         HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
                         if (hProc) {
@@ -739,13 +790,476 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                             CloseHandle(hProc);
                         }
 
+                        const std::string lowerFullPath = ToLowerStr(fullPath);
+                        std::string commandLine;
+                        if (procName == "msbuild.exe") {
+                            HANDLE commandProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+                            if (commandProcess) {
+                                commandLine = queryProcessCommandLine(commandProcess);
+                                CloseHandle(commandProcess);
+                            }
+                        }
+                        const std::string lowerCommandLine = ToLowerStr(commandLine);
+                        const bool nodeReuseServer = procName == "msbuild.exe" &&
+                            (lowerCommandLine.find("/nodemode:1") != std::string::npos ||
+                             lowerCommandLine.find("/nodemode 1") != std::string::npos ||
+                             lowerCommandLine.find("/nodereuse:true") != std::string::npos ||
+                             lowerCommandLine.find("/nodereuse true") != std::string::npos);
+                        if (procName == "msbuild.exe" && !nodeReuseServer) {
+                            msbuildPids.push_back(pe.th32ProcessID);
+                            candidateStagerPids.push_back(pe.th32ProcessID);
+                        }
+                        const bool frameworkMsbuild = procName == "msbuild.exe" &&
+                            (lowerFullPath.find("\\microsoft.net\\framework\\") != std::string::npos ||
+                             lowerFullPath.find("\\microsoft.net\\framework64\\") != std::string::npos);
+                        if (frameworkMsbuild && !nodeReuseServer) {
+                            Emit("Active .NET MSBuild process during Minecraft scan (review)", Severity::Suspicious,
+                                 "A .NET Framework MSBuild.exe process is active while the selected Minecraft Java process is being scanned: " +
+                                 (fullPath.empty() ? procName : fullPath) +
+                                 (commandLine.empty() ? std::string{} : ". Command line: " + commandLine) +
+                                 ". MSBuild is a legitimate build tool; correlate this review item with localhost:27311, PNG payload markers, or memory evidence before drawing a conclusion.",
+                                 fullPath);
+                        }
+
                         RecordContextObservation(summary,"Process "+procName+" (PID "+std::to_string(pe.th32ProcessID)+
                             ") is running: "+(fullPath.empty()?procName:fullPath)+
+                            (nodeReuseServer ? " as an idle node-reuse server" : "")+
                             ". Process presence alone does not establish proxy execution or access to Java PID "+std::to_string(pid));
                     }
                 } while (Process32NextW(pSnap, &pe));
             }
             CloseHandle(pSnap);
+        }
+
+        // The artifact server/injector can remain a separate process and may
+        // never expose its path through the selected javaw connection. Scan
+        // process image paths directly for the exact ElypPvP chain markers.
+        if (!cancel.load()) {
+            HANDLE chainSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (chainSnap != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32W chain{}; chain.dwSize = sizeof(chain);
+                if (Process32FirstW(chainSnap, &chain)) {
+                    do {
+                        if (chain.th32ProcessID == GetCurrentProcessId() || chain.th32ProcessID == pid) continue;
+                        HANDLE chainProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, chain.th32ProcessID);
+                        if (!chainProcess) continue;
+                        wchar_t image[MAX_PATH]{}; DWORD imageLength = MAX_PATH;
+                        std::string imagePath;
+                        if (QueryFullProcessImageNameW(chainProcess, 0, image, &imageLength)) imagePath = Utf8(image, imageLength);
+                        const std::string commandLine = queryProcessCommandLine(chainProcess);
+                        CloseHandle(chainProcess);
+                        const std::string lowerChain = ToLowerStr(imagePath + " " + commandLine);
+                        const bool chainMarker = lowerChain.find("artifact_server") != std::string::npos ||
+                                                 lowerChain.find("elypvpclient") != std::string::npos ||
+                                                 lowerChain.find("nativeinjector") != std::string::npos ||
+                                                 lowerChain.find("notifyicongeneratedaumid") != std::string::npos ||
+                                                 lowerChain.find("cs-injector") != std::string::npos;
+                        if (chainMarker) {
+                            candidateStagerPids.push_back(chain.th32ProcessID);
+                            Emit("ElypPvP artifact server / injector process", Severity::Detect,
+                                 "Active process (PID " + std::to_string(chain.th32ProcessID) + ") matches the ElypPvP artifact-server/injector chain: " +
+                                 (imagePath.empty() ? "path unavailable" : imagePath) +
+                                 (commandLine.empty() ? std::string{} : ". Command line: " + commandLine) +
+                                 ". This process can build or stage the payload before it reaches javaw.", imagePath);
+                        }
+                    } while (Process32NextW(chainSnap, &chain) && !cancel.load());
+                }
+                CloseHandle(chainSnap);
+            }
+        }
+
+        // Inspect loopback listeners system-wide. A builder can expose an
+        // artifact endpoint without ever opening a socket from javaw, so a
+        // Java-only peer correlation would miss the server entirely.
+        if (!cancel.load()) {
+            struct TcpOwnerRow { DWORD state, localAddress, localPort, remoteAddress, remotePort, pid; };
+            struct TcpOwnerTable { DWORD count; TcpOwnerRow rows[1]; };
+            using GetExtendedTcpTableFn = DWORD (WINAPI*)(PVOID, PDWORD, BOOL, ULONG, ULONG, ULONG);
+            HMODULE ipHelper = LoadLibraryW(L"iphlpapi.dll");
+            auto getExtendedTcpTable = ipHelper ? reinterpret_cast<GetExtendedTcpTableFn>(GetProcAddress(ipHelper, "GetExtendedTcpTable")) : nullptr;
+            if (getExtendedTcpTable) {
+                DWORD tableSize = 0;
+                getExtendedTcpTable(nullptr, &tableSize, FALSE, 2 /* AF_INET */, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0);
+                if (tableSize >= sizeof(DWORD) && tableSize <= 16 * 1024 * 1024) {
+                    std::vector<BYTE> tableBytes(tableSize);
+                    if (getExtendedTcpTable(tableBytes.data(), &tableSize, FALSE, 2 /* AF_INET */, 5, 0) == NO_ERROR && tableSize >= sizeof(DWORD)) {
+                        const auto* table = reinterpret_cast<const TcpOwnerTable*>(tableBytes.data());
+                        const size_t available = (tableBytes.size() - sizeof(DWORD)) / sizeof(TcpOwnerRow);
+                        const size_t count = std::min<size_t>(table->count, available);
+                        auto swapPort = [](DWORD value) -> unsigned short {
+                            const auto raw = static_cast<unsigned short>(value & 0xFFFFu);
+                            return static_cast<unsigned short>((raw >> 8) | (raw << 8));
+                        };
+                        // Follow exact live loopback peers of known builders
+                        // on any port; socket presence alone remains context.
+                        for (size_t i = 0; i < count && !cancel.load(); ++i) {
+                            const auto& builder = table->rows[i];
+                            if (std::find(msbuildPids.begin(), msbuildPids.end(), builder.pid) == msbuildPids.end()) continue;
+                            const TcpObservation client{builder.pid, builder.state, builder.localAddress, builder.localPort, builder.remoteAddress, builder.remotePort};
+                            for (size_t j = 0; j < count; ++j) {
+                                const auto& server = table->rows[j];
+                                const TcpObservation peer{server.pid, server.state, server.localAddress, server.localPort, server.remoteAddress, server.remotePort};
+                                if (server.pid != GetCurrentProcessId() && IsExactLoopbackPeer(builder.pid, client, peer)) {
+                                    candidateStagerPids.push_back(server.pid);
+                                    RecordContextObservation(summary, "MSBuild PID " + std::to_string(builder.pid) +
+                                        " has an exact loopback peer PID " + std::to_string(server.pid) +
+                                        " on port " + std::to_string(swapPort(server.localPort)));
+                                }
+                            }
+                        }
+                        for (size_t i = 0; i < count && !cancel.load(); ++i) {
+                            const auto& row = table->rows[i];
+                            if (row.state != 2 /* LISTENING */) continue;
+                            const bool loopback = row.localAddress == 0x0100007Fu || row.localAddress == 0x7F000001u;
+                            if (!loopback) continue;
+                            HANDLE listener = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, row.pid);
+                            if (!listener) continue;
+                            wchar_t image[MAX_PATH]{}; DWORD imageLength = MAX_PATH;
+                            std::string listenerPath;
+                            if (QueryFullProcessImageNameW(listener, 0, image, &imageLength)) listenerPath = Utf8(image, imageLength);
+                            const std::string listenerCommand = queryProcessCommandLine(listener);
+                            CloseHandle(listener);
+                            const std::string lowerListener = ToLowerStr(listenerPath + " " + listenerCommand);
+                            const unsigned short port = swapPort(row.localPort);
+                            const bool markerListener = lowerListener.find("msbuild.exe") != std::string::npos ||
+                                                         lowerListener.find("artifact_server") != std::string::npos ||
+                                                         lowerListener.find("elypvpclient") != std::string::npos ||
+                                                         lowerListener.find("nativeinjector") != std::string::npos ||
+                                                         lowerListener.find("notifyicongenerated") != std::string::npos;
+                            if (port == 27311 || markerListener) {
+                                candidateStagerPids.push_back(row.pid);
+                                RecordContextObservation(summary,
+                                     "Loopback listener 127.0.0.1:" + std::to_string(port) + " is owned by PID " + std::to_string(row.pid) +
+                                     " (" + (listenerPath.empty() ? "path unavailable" : listenerPath) + ")" +
+                                     (listenerCommand.empty() ? std::string{} : ". Command line: " + listenerCommand) +
+                                     ". Listener selected for further memory review");
+                            }
+                        }
+                    }
+                }
+            }
+            if (ipHelper) FreeLibrary(ipHelper);
+        }
+
+        // Read a bounded slice of candidate builder memory. Some loaders keep
+        // the XML, PNG name, and localhost protocol only in the builder and
+        // never copy those strings into javaw.
+        if (!cancel.load() && !candidateStagerPids.empty()) {
+            std::sort(candidateStagerPids.begin(), candidateStagerPids.end());
+            candidateStagerPids.erase(std::unique(candidateStagerPids.begin(), candidateStagerPids.end()), candidateStagerPids.end());
+            for (const DWORD stagerPid : candidateStagerPids) {
+                if (cancel.load()) break;
+                HANDLE stager = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, stagerPid);
+                if (!stager) continue;
+                SYSTEM_INFO memoryInfo{}; GetSystemInfo(&memoryInfo);
+                uintptr_t cursor = reinterpret_cast<uintptr_t>(memoryInfo.lpMinimumApplicationAddress);
+                const uintptr_t limit = reinterpret_cast<uintptr_t>(memoryInfo.lpMaximumApplicationAddress);
+                size_t scanned = 0;
+                std::string evidencePath = "path unavailable";
+                wchar_t image[MAX_PATH]{}; DWORD imageLength = MAX_PATH;
+                if (QueryFullProcessImageNameW(stager, 0, image, &imageLength)) evidencePath = Utf8(image, imageLength);
+                while (cursor < limit && scanned < 32ull * 1024ull * 1024ull && !cancel.load()) {
+                    MEMORY_BASIC_INFORMATION region{};
+                    if (VirtualQueryEx(stager, reinterpret_cast<LPCVOID>(cursor), &region, sizeof(region)) != sizeof(region)) break;
+                    const uintptr_t next = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
+                    if (next <= cursor) break;
+                    const bool readable = region.State == MEM_COMMIT && (region.Protect & PAGE_GUARD) == 0 &&
+                                          (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+                    if (readable) {
+                        const size_t amount = std::min<size_t>(region.RegionSize, 64 * 1024);
+                        std::vector<char> memory(amount);
+                        SIZE_T got = 0;
+                        const BOOL readOk = ReadProcessMemory(stager, region.BaseAddress, memory.data(), amount, &got);
+                        scanned += amount;
+                        if ((readOk || got > 0) && got >= 32) {
+                            if (HasLocalhostStagerIndicators(std::string_view(memory.data(), got))) {
+                                Emit("Localhost download and Java memory-write indicators (review)", Severity::Suspicious,
+                                     "Candidate process PID " + std::to_string(stagerPid) + " (" + evidencePath +
+                                     ") contains co-located loopback URL, download API, remote-memory-write API and Java target strings. "
+                                     "These strings support review but do not prove execution or injection into the selected Minecraft process.", evidencePath);
+                                break;
+                            }
+                            const std::string lower = ToLowerStr(std::string(memory.data(), got));
+                            int groups = 0;
+                            if (lower.find("elypvp") != std::string::npos || lower.find("artifact_server") != std::string::npos) ++groups;
+                            if (lower.find("127.0.0.1:27311") != std::string::npos || lower.find("localhost:27311") != std::string::npos) ++groups;
+                            if (lower.find("notifyicongenerated") != std::string::npos || lower.find("make_dll") != std::string::npos || lower.find("gen_jar") != std::string::npos) ++groups;
+                            if (lower.find("writeprocessmemory") != std::string::npos || lower.find("createremotethread") != std::string::npos || lower.find("loadlibrary") != std::string::npos) ++groups;
+                            if (groups >= 2) {
+                                Emit("External localhost stager memory markers", Severity::Detect,
+                                     "Process PID " + std::to_string(stagerPid) + " (" + evidencePath + ") contains " + std::to_string(groups) +
+                                     " corroborating ElypPvP/localhost/generated-payload/injection markers in memory. The builder process is the likely source of the Java payload.", evidencePath);
+                                break;
+                            }
+                        }
+                    }
+                    cursor = next;
+                }
+                if (scanned >= 32ull * 1024ull * 1024ull)
+                    summary.notes.push_back("Candidate process " + std::to_string(stagerPid) +
+                        " memory review reached its 32 MB read-attempt budget; coverage is incomplete.");
+                CloseHandle(stager);
+            }
+        }
+
+        // Correlate MSBuild with the process it created. This survives the
+        // Win+R command being gone from the shell history and gives the report
+        // a concrete child artifact to review.
+        if (!msbuildPids.empty() && !cancel.load()) {
+            HANDLE childSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if (childSnap != INVALID_HANDLE_VALUE) {
+                PROCESSENTRY32W child{}; child.dwSize = sizeof(child);
+                if (Process32FirstW(childSnap, &child)) {
+                    do {
+                        if (std::find(msbuildPids.begin(), msbuildPids.end(), child.th32ParentProcessID) == msbuildPids.end()) continue;
+                        std::string childName = ToLowerStr(Utf8(child.szExeFile, wcslen(child.szExeFile)));
+                        HANDLE childProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, child.th32ProcessID);
+                        std::string childPath;
+                        if (childProcess) {
+                            wchar_t childImage[MAX_PATH]{}; DWORD childLength = MAX_PATH;
+                            if (QueryFullProcessImageNameW(childProcess, 0, childImage, &childLength))
+                                childPath = Utf8(childImage, childLength);
+                            CloseHandle(childProcess);
+                        }
+                        const std::string childLower = ToLowerStr(childPath.empty() ? childName : childPath);
+                        const bool generatedArtifact = childLower.find("elypvp") != std::string::npos ||
+                            childLower.find("gen_jar") != std::string::npos || childLower.find("make_dll") != std::string::npos ||
+                            childLower.find("notifyicongenerated") != std::string::npos || childLower.ends_with(".dll") ||
+                            childLower.ends_with(".png");
+                        if (generatedArtifact) {
+                            HANDLE commandProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, child.th32ProcessID);
+                            const std::string commandLine = commandProcess ? queryProcessCommandLine(commandProcess) : std::string{};
+                            if (commandProcess) CloseHandle(commandProcess);
+                            Emit("MSBuild-created injector artifact (review)", Severity::Suspicious,
+                                 "Process '" + (childPath.empty() ? childName : childPath) + "' (PID " + std::to_string(child.th32ProcessID) +
+                                 ") was created by MSBuild (parent PID " + std::to_string(child.th32ParentProcessID) +
+                                 (commandLine.empty() ? std::string{} : "). Command line: " + commandLine) +
+                                 ") while Minecraft PID " + std::to_string(pid) + " was selected. Correlate it with localhost and memory evidence.",
+                                 childPath.empty() ? childName : childPath);
+                        }
+                    } while (Process32NextW(childSnap, &child));
+                }
+                CloseHandle(childSnap);
+            }
+        }
+
+        // Look for files left by a short-lived localhost/MSBuild stager. The
+        // scan is bounded and marker-based so ordinary AppData assets are not
+        // promoted to findings merely because they are recent.
+        if (!cancel.load()) {
+            std::vector<std::filesystem::path> roots;
+            wchar_t envBuf[32768]{};
+            DWORD envLen = GetEnvironmentVariableW(L"TEMP", envBuf, 32768);
+            if (envLen && envLen < 32768) roots.emplace_back(envBuf, envBuf + envLen);
+            envLen = GetEnvironmentVariableW(L"USERPROFILE", envBuf, 32768);
+            if (envLen && envLen < 32768) roots.emplace_back(std::filesystem::path(envBuf, envBuf + envLen) / L"Downloads");
+            envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, 32768);
+            if (envLen && envLen < 32768) roots.emplace_back(envBuf, envBuf + envLen);
+            envLen = GetEnvironmentVariableW(L"APPDATA", envBuf, 32768);
+            if (envLen && envLen < 32768) {
+                const std::filesystem::path roaming(envBuf, envBuf + envLen);
+                roots.emplace_back(roaming / L".minecraft");
+                roots.emplace_back(roaming / L"ModrinthApp");
+                roots.emplace_back(roaming / L"Modrinth App");
+            }
+            // The builder/source tree may live on a secondary fixed volume
+            // (for example F:\ElypPvPClient), outside the user profile.
+            const DWORD logicalDrives = GetLogicalDrives();
+            for (DWORD drive = 0; drive < 26; ++drive) {
+                if ((logicalDrives & (1u << drive)) == 0) continue;
+                wchar_t volumeRoot[] = { static_cast<wchar_t>(L'A' + drive), L':', L'\\', L'\0' };
+                if (GetDriveTypeW(volumeRoot) == DRIVE_FIXED) roots.insert(roots.begin(), std::filesystem::path(volumeRoot));
+            }
+            const auto now = std::filesystem::file_time_type::clock::now();
+            // Only attribute files created immediately around this scan. A
+            // broad historical window caused unrelated old PNGs to appear as
+            // current stager output.
+            const auto artifactLookback = std::chrono::minutes(30);
+            // Executables are especially prone to being copied into Downloads
+            // long before a scan.  A stale downloader must not become a
+            // finding just because its filename contains an old marker.
+            const auto executableLookback = std::chrono::minutes(5);
+            size_t visited = 0, reported = 0;
+            size_t containerChecks = 0;
+            auto readRecentContainer = [](const std::filesystem::path& file, std::vector<BYTE>& bytes) {
+                std::error_code sizeEc;
+                const auto fileSize = std::filesystem::file_size(file, sizeEc);
+                if (sizeEc || fileSize == 0 || fileSize > 8ull * 1024ull * 1024ull) return false;
+                std::ifstream input(file, std::ios::binary);
+                if (!input) return false;
+                bytes.resize(static_cast<size_t>(fileSize));
+                input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                return input.good() || input.eof();
+            };
+            auto hasEmbeddedPayload = [](const std::vector<BYTE>& bytes, bool pngLike) {
+                if (bytes.size() < 16) return std::pair<bool, std::string>{false, {}};
+                const bool validPng = bytes.size() >= 8 &&
+                    bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' &&
+                    bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
+                const size_t start = pngLike && validPng ? 8 : 2;
+                bool embeddedPe = false;
+                bool embeddedZip = false;
+                for (size_t i = start; i + 4 <= bytes.size(); ++i) {
+                    if (bytes[i] == 'M' && bytes[i + 1] == 'Z' && i + 0x40 < bytes.size()) {
+                        const size_t peLimit = std::min(bytes.size(), i + 0x400);
+                        for (size_t p = i + 2; p + 4 <= peLimit; ++p) {
+                            if (bytes[p] == 'P' && bytes[p + 1] == 'E' && bytes[p + 2] == 0 && bytes[p + 3] == 0) {
+                                embeddedPe = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (bytes[i] == 'P' && bytes[i + 1] == 'K' && bytes[i + 2] == 3 && bytes[i + 3] == 4) {
+                        embeddedZip = true;
+                    }
+                    if (embeddedPe && embeddedZip) break;
+                }
+                if (embeddedPe) return std::pair<bool, std::string>{true, "embedded PE payload"};
+                if (embeddedZip) return std::pair<bool, std::string>{true, "embedded ZIP/JAR payload"};
+                return std::pair<bool, std::string>{false, {}};
+            };
+            for (const auto& root : roots) {
+                if (cancel.load() || reported >= 32) break;
+                std::error_code ec;
+                if (!std::filesystem::exists(root, ec)) continue;
+                std::filesystem::recursive_directory_iterator it(root,
+                    std::filesystem::directory_options::skip_permission_denied, ec), end;
+                for (; it != end && !cancel.load() && visited < 250000 && reported < 32; it.increment(ec), ++visited) {
+                    if (ec || !it->is_regular_file(ec)) continue;
+                    const auto path = it->path();
+                    const auto lowerName = ToLowerStr(path.filename().string());
+                    const bool isScannerCopy = lowerName == "root.exe" || lowerName.starts_with("root (") ||
+                                               lowerName == "pbs.exe" || lowerName.starts_with("pbs (");
+                    if (isScannerCopy) continue;
+                    const bool markerName = lowerName.find("elypvp") != std::string::npos ||
+                        lowerName.find("wazovski") != std::string::npos || lowerName.find("bypass_ez") != std::string::npos ||
+                        lowerName.find("gen_jar") != std::string::npos || lowerName.find("make_dll") != std::string::npos ||
+                        lowerName.find("notifyicongenerated") != std::string::npos || lowerName.find("client.proxy") != std::string::npos;
+                    const bool injectorPathName = lowerName.find("artifact_server") != std::string::npos ||
+                                                  lowerName.find("nativeinjector") != std::string::npos ||
+                                                  lowerName.find("dll_source") != std::string::npos;
+                    const bool effectiveMarkerName = markerName || injectorPathName;
+                    const auto lowerPath = ToLowerStr(path.string());
+                    const bool sourceTreeMarker = lowerPath.find("elypvpclient") != std::string::npos &&
+                        (lowerPath.find("artifact_server") != std::string::npos ||
+                         lowerPath.find("nativeinjector.cs") != std::string::npos ||
+                         lowerPath.find("cs-injector") != std::string::npos ||
+                         lowerPath.find("dll_source\\bypass.cs") != std::string::npos ||
+                         lowerPath.find("dll_source/bypass.cs") != std::string::npos ||
+                         lowerPath.find("modernvisualsgui.java") != std::string::npos ||
+                         lowerPath.find("notifyicongeneratedaumid") != std::string::npos);
+                    const auto ext = ToLowerStr(path.extension().string());
+                    if (ext != ".png" && ext != ".dll" && ext != ".jar" && ext != ".xml" && ext != ".exe" && ext != ".txt" && ext != ".log" && ext != ".dat" && ext != ".bin" && ext != ".tmp" && ext != ".java" && ext != ".cs" && ext != ".cpp") continue;
+                    const auto modified = it->last_write_time(ec);
+                    const auto lookback = ext == ".exe" ? executableLookback : artifactLookback;
+                    if (!sourceTreeMarker && (ec || modified < now - lookback)) continue;
+                    if (sourceTreeMarker) {
+                        Emit("ElypPvP source/injector tree marker", Severity::Detect,
+                             "Path under an ElypPvPClient tree matches a known injector/server artifact: " + path.string() +
+                             ". This identifies the builder source or generated payload chain even when the file predates the scan.",
+                             path.string(), Sha256FileForEvidence(path));
+                        ++reported;
+                    }
+                    // A marker-named EXE by itself is not enough: old artifact
+                    // downloaders commonly retain names such as injector or
+                    // bypass.  The executable is reported below only when its
+                    // contents prove an embedded payload or it belongs to the
+                    // identified source tree.
+                    if (effectiveMarkerName && ext != ".exe" && !sourceTreeMarker) {
+                        Emit("Recent localhost/MSBuild stager artifact (review)", Severity::Suspicious,
+                             "Recent marker-named artifact found after the scan window: " + path.string() +
+                             ". Correlate its timestamp with MSBuild execution and localhost activity; a file name alone does not prove injection.", path.string());
+                        ++reported;
+                    }
+
+                    // The project may have an innocuous filename and never
+                    // reach RunMRU. Inspect only small, recently modified XML
+                    // files and require corroboration across independent
+                    // marker classes before reporting the configuration.
+                    if (ext == ".xml") {
+                        std::error_code xmlSizeEc;
+                        const auto xmlSize = std::filesystem::file_size(path, xmlSizeEc);
+                        if (!xmlSizeEc && xmlSize <= 4ull * 1024ull * 1024ull) {
+                            std::ifstream xmlInput(path, std::ios::binary);
+                            if (xmlInput) {
+                                std::string xml((std::istreambuf_iterator<char>(xmlInput)), std::istreambuf_iterator<char>());
+                                const std::string lowerXml = ToLowerStr(xml);
+                                const bool inlineTask = lowerXml.find("codetaskfactory") != std::string::npos ||
+                                                         lowerXml.find("taskfactory") != std::string::npos ||
+                                                         lowerXml.find("<usingtask") != std::string::npos;
+                                const bool memoryApi = lowerXml.find("virtualalloc") != std::string::npos ||
+                                                       lowerXml.find("writeprocessmemory") != std::string::npos ||
+                                                       lowerXml.find("createremotethread") != std::string::npos ||
+                                                       lowerXml.find("loadlibrary") != std::string::npos;
+                                const bool stagerMarker = lowerXml.find("elypvp") != std::string::npos ||
+                                                          lowerXml.find("wazovski") != std::string::npos ||
+                                                          lowerXml.find("bypass ez") != std::string::npos ||
+                                                          lowerXml.find("127.0.0.1:27311") != std::string::npos ||
+                                                          lowerXml.find("notifyicongenerated") != std::string::npos ||
+                                                          lowerXml.find("make_dll_png") != std::string::npos ||
+                                                          lowerXml.find("client.proxy") != std::string::npos;
+                                if ((inlineTask && memoryApi) || (inlineTask && stagerMarker) || (memoryApi && stagerMarker)) {
+                                    Emit(lowerXml.find("wazovski") != std::string::npos || lowerXml.find("bypass ez") != std::string::npos
+                                             ? "Wazovski bypass ez MSBuild XML injector indicators (review)"
+                                             : "MSBuild XML injector indicators (review)", Severity::Detect,
+                                         "Recent XML project '" + path.string() + "' contains corroborating inline-task, memory-injection, or localhost/PNG stager markers. This identifies the configuration MSBuild may have used to create the payload.",
+                                         path.string(), Sha256FileForEvidence(path));
+                                }
+                            }
+                        }
+                    }
+
+                    // .NET stagers commonly leave a short text trace in TEMP.
+                    // Require at least two independent markers so ordinary
+                    // application logs do not become findings.
+                    if (ext == ".txt" || ext == ".log") {
+                        std::error_code logSizeEc;
+                        const auto logSize = std::filesystem::file_size(path, logSizeEc);
+                        if (!logSizeEc && logSize <= 2ull * 1024ull * 1024ull) {
+                            std::ifstream logInput(path, std::ios::binary);
+                            if (logInput) {
+                                std::string log((std::istreambuf_iterator<char>(logInput)), std::istreambuf_iterator<char>());
+                                const std::string lowerLog = ToLowerStr(log);
+                                int logMarkerGroups = 0;
+                                if (lowerLog.find("msbuild") != std::string::npos || lowerLog.find("microsoft.net\\framework") != std::string::npos) ++logMarkerGroups;
+                                if (lowerLog.find("127.0.0.1") != std::string::npos || lowerLog.find("localhost") != std::string::npos) ++logMarkerGroups;
+                                if (lowerLog.find("elypvp") != std::string::npos || lowerLog.find("wazovski") != std::string::npos || lowerLog.find("bypass ez") != std::string::npos) ++logMarkerGroups;
+                                if (lowerLog.find("notifyicongenerated") != std::string::npos || lowerLog.find("make_dll") != std::string::npos || lowerLog.find("gen_jar") != std::string::npos || lowerLog.find("loading module") != std::string::npos) ++logMarkerGroups;
+                                if (logMarkerGroups >= 2) {
+                                    Emit(lowerLog.find("wazovski") != std::string::npos || lowerLog.find("bypass ez") != std::string::npos
+                                             ? "Wazovski bypass ez .NET stager log (review)"
+                                             : ".NET localhost/MSBuild stager log (review)", Severity::Suspicious,
+                                         "Recent temporary log '" + path.string() + "' contains " + std::to_string(logMarkerGroups) +
+                                         " independent MSBuild/localhost/payload marker groups. It may identify the artifact created during the current scan window.",
+                                         path.string(), Sha256FileForEvidence(path));
+                                }
+                            }
+                        }
+                    }
+
+                    // A generated payload may use a harmless filename. Check a
+                    // small number of recent PNG/EXE containers for a genuine
+                    // appended PE or ZIP/JAR signature, rather than relying on
+                    // the name alone.
+                    if (containerChecks < 256 && (ext == ".png" || ext == ".exe" || ext == ".dat" || ext == ".bin" || ext == ".tmp")) {
+                        ++containerChecks;
+                        std::vector<BYTE> payloadBytes;
+                        if (readRecentContainer(path, payloadBytes)) {
+                            const auto payload = hasEmbeddedPayload(payloadBytes, ext == ".png");
+                            if (payload.first) {
+                                const bool attributedStager = effectiveMarkerName;
+                                Emit(attributedStager ? "Wazovski bypass ez embedded payload (review)" : "Embedded payload container (review)",
+                                     attributedStager ? Severity::Detect : Severity::Suspicious,
+                                     "Recent file '" + path.string() + "' contains an " + payload.second +
+                                     " beyond its normal container header. Its timestamp overlaps the MSBuild/localhost review window; inspect the file and correlate it with the selected Java process.",
+                                     path.string(), Sha256FileForEvidence(path));
+                            }
+                        }
+                    }
+                }
+            }
+            summary.notes.push_back("Recent stager artifact review: visited " + std::to_string(visited) +
+                " bounded filesystem entries and reported " + std::to_string(reported) + " marker-named files.");
         }
     }
 
@@ -768,7 +1282,7 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                 status = NtQSI(16, handleBuffer.data(), handleInfoSize, &retLen);
             }
 
-            if (status >= 0 && handleBuffer.size() >= sizeof(ULONG)) {
+            if (status >= 0 && retLen >= sizeof(ULONG_PTR) && handleBuffer.size() >= sizeof(ULONG_PTR)) {
                 struct SYSTEM_HANDLE_ENTRY {
                     USHORT UniqueProcessId;
                     USHORT CreatorBackTraceIndex;
@@ -780,7 +1294,13 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                 };
 
                 ULONG numHandles = *reinterpret_cast<ULONG*>(handleBuffer.data());
-                auto* entries = reinterpret_cast<SYSTEM_HANDLE_ENTRY*>(handleBuffer.data() + sizeof(ULONG_PTR));
+                const size_t entryOffset = sizeof(ULONG_PTR);
+                const size_t availableEntries = (std::min<size_t>(handleBuffer.size(), retLen) - entryOffset) / sizeof(SYSTEM_HANDLE_ENTRY);
+                const size_t boundedHandleCount = std::min<size_t>(numHandles, availableEntries);
+                if (boundedHandleCount == 0) {
+                    summary.notes.push_back("System handle snapshot returned no complete entries; skipped external-writer analysis.");
+                }
+                auto* entries = reinterpret_cast<SYSTEM_HANDLE_ENTRY*>(handleBuffer.data() + entryOffset);
                 const DWORD curPid = GetCurrentProcessId();
 
                 // Resolve parent process ID of javaw.exe (the creator launcher holds PROCESS_ALL_ACCESS by design)
@@ -806,7 +1326,7 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
 
                 std::unordered_set<DWORD> reportedWriterPids;
 
-                for (ULONG h = 0; h < numHandles && !cancel.load(); ++h) {
+                for (size_t h = 0; h < boundedHandleCount && !cancel.load(); ++h) {
                     const auto& e = entries[h];
                     DWORD holderPid = e.UniqueProcessId;
                     if (holderPid == 0 || holderPid == 4 || holderPid == curPid || holderPid == pid) continue;
@@ -955,6 +1475,17 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                                     continue;
                                 }
 
+                                const bool isFrameworkMsbuildHistory =
+                                    lowerPath.ends_with("\\msbuild.exe") &&
+                                    (lowerPath.find("\\microsoft.net\\framework\\") != std::string::npos ||
+                                     lowerPath.find("\\microsoft.net\\framework64\\") != std::string::npos);
+                                if (isFrameworkMsbuildHistory && ageSeconds <= 7 * 86400) {
+                                    Emit("BAM .NET MSBuild execution (review)", Severity::Suspicious,
+                                         std::string("Windows BAM records a recent .NET Framework MSBuild.exe execution at ") + timeBuf +
+                                         ": " + pathUtf8 + ". MSBuild is legitimate developer tooling; correlate this with the XML file, localhost:27311, PNG markers, and Java memory evidence.",
+                                         pathUtf8);
+                                }
+
                                 // Match known cheat / injector naming patterns
                                 static const char* const kCheatLoaderKeywords[] = {
                                     "vape", "driplite", "drip_", "slinky", "entropy", "kuraclient",
@@ -976,8 +1507,13 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                                                   lowerPath.find("\\appdata\\local\\temp") != std::string::npos ||
                                                   lowerPath.find("\\downloads\\") != std::string::npos);
 
+                                // BAM retains history for days.  A filename-only
+                                // match from an old artifact downloader is not
+                                // current evidence, so require execution during
+                                // the active scan session before promoting it.
+                                const bool recentBamExecution = ageSeconds <= 30 * 60;
                                 // Rule 1: Cheat binary recorded in BAM (executed recently, deleted or lingering)
-                                if (hasCheatName && ageSeconds <= 7 * 86400) {
+                                if (hasCheatName && recentBamExecution) {
                                     std::string evidence = "Windows BAM registry record confirms execution of binary '" + pathUtf8 +
                                                            "' at " + timeBuf + " (User SID: " + Utf8(sidName, wcslen(sidName)) + ").";
                                     if (isDeleted) {
@@ -1143,7 +1679,8 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
             while (RegEnumValueA(hRunMru, index++, valName, &valNameLen, nullptr, &type, reinterpret_cast<LPBYTE>(valData), &valDataLen) == ERROR_SUCCESS && !cancel.load()) {
                 std::string nameStr(valName);
                 if (nameStr != "MRUList" && type == REG_SZ && valDataLen > 1) {
-                    std::string cmd(valData);
+                    const size_t commandBytes = std::min<size_t>(valDataLen, sizeof(valData) - 1);
+                    std::string cmd(valData, commandBytes);
                     // Strip trailing '\1' appended by Windows Explorer
                     while (!cmd.empty() && (cmd.back() == '\1' || cmd.back() == '\0' || cmd.back() == ' ' || cmd.back() == '\r' || cmd.back() == '\n')) {
                         cmd.pop_back();
@@ -1242,6 +1779,54 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                                     std::string sub = lowerCmd.substr(0, c2);
                                     if (sub.find("http") == std::string::npos && sub.find("ftp") == std::string::npos) {
                                         hasAdsExecution = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        // A Win+R MSBuild command is a review signal when it
+                        // launches a configuration project. MSBuild is also a
+                        // legitimate developer tool, so keep this below a
+                        // confirmed injection and describe it as context.
+                        const bool isMsbuildConfigLaunch =
+                            lowerCmd.find("msbuild.exe") != std::string::npos &&
+                            lowerCmd.find(".xml") != std::string::npos;
+                        if (isMsbuildConfigLaunch) {
+                            Emit("Win+R MSBuild configuration launch (review)", Severity::Suspicious,
+                                 "Windows Run dialog history records a .NET Framework MSBuild.exe invocation with a configuration file: '" + cmd +
+                                 "'. MSBuild can be legitimate; correlate this with a matching localhost connection, PNG payload marker, or memory evidence before treating it as a stager.", cmd);
+
+                            const auto xmlEnd = lowerCmd.find(".xml");
+                            if (xmlEnd != std::string::npos) {
+                                size_t xmlStart = cmd.rfind(' ', xmlEnd);
+                                xmlStart = xmlStart == std::string::npos ? 0 : xmlStart + 1;
+                                std::string xmlPath = cmd.substr(xmlStart, xmlEnd + 4 - xmlStart);
+                                while (!xmlPath.empty() && (xmlPath.front() == '"' || xmlPath.front() == '\'')) xmlPath.erase(xmlPath.begin());
+                                while (!xmlPath.empty() && (xmlPath.back() == '"' || xmlPath.back() == '\'')) xmlPath.pop_back();
+                                std::ifstream xmlFile(xmlPath, std::ios::binary);
+                                if (xmlFile) {
+                                    std::string xml((std::istreambuf_iterator<char>(xmlFile)), std::istreambuf_iterator<char>());
+                                    if (xml.size() > 4 * 1024 * 1024) xml.resize(4 * 1024 * 1024);
+                                    const std::string lowerXml = ToLowerStr(xml);
+                                    const bool inlineTask = lowerXml.find("codetaskfactory") != std::string::npos ||
+                                                             lowerXml.find("taskfactory") != std::string::npos ||
+                                                             lowerXml.find("<usingtask") != std::string::npos;
+                                    const bool memoryApi = lowerXml.find("virtualalloc") != std::string::npos ||
+                                                           lowerXml.find("writeprocessmemory") != std::string::npos ||
+                                                           lowerXml.find("createremotethread") != std::string::npos ||
+                                                           lowerXml.find("loadlibrary") != std::string::npos;
+                                    const bool stagerMarker = lowerXml.find("elypvp") != std::string::npos ||
+                                                              lowerXml.find("wazovski") != std::string::npos ||
+                                                              lowerXml.find("bypass ez") != std::string::npos ||
+                                                              lowerXml.find("127.0.0.1:27311") != std::string::npos ||
+                                                              lowerXml.find("notifyicongenerated") != std::string::npos ||
+                                                              lowerXml.find("make_dll_png") != std::string::npos ||
+                                                              lowerXml.find("client.proxy") != std::string::npos;
+                                    if ((inlineTask && memoryApi) || (inlineTask && stagerMarker) || (memoryApi && stagerMarker)) {
+                                        Emit(lowerXml.find("wazovski") != std::string::npos || lowerXml.find("bypass ez") != std::string::npos
+                                                 ? "Wazovski bypass ez MSBuild XML injector indicators (review)"
+                                                 : "MSBuild XML injector indicators (review)", Severity::Detect,
+                                             "The MSBuild XML file '" + xmlPath + "' contains corroborating inline-task, memory-injection, or ElypPvP localhost/PNG stager markers. Review the file and correlate it with the selected Java process.", xmlPath);
                                     }
                                 }
                             }
@@ -1411,12 +1996,17 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
             status = pfnNtQSI(64, hBuf.data(), bufSize, &retLen);
         }
 
-        if (status >= 0 && hBuf.size() >= sizeof(SYSTEM_HANDLE_INFORMATION_EX)) {
+        if (status >= 0 && retLen >= offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles) &&
+            hBuf.size() >= offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles)) {
             auto* pInfo = reinterpret_cast<SYSTEM_HANDLE_INFORMATION_EX*>(hBuf.data());
+            const size_t handleOffset = offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles);
+            const size_t completeHandles = (std::min<size_t>(hBuf.size(), retLen) - handleOffset) /
+                                           sizeof(SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX);
+            const ULONG_PTR boundedHandleCount = std::min<ULONG_PTR>(pInfo->NumberOfHandles, completeHandles);
             const DWORD curPid = GetCurrentProcessId();
             PVOID pTargetProcessObject = nullptr;
 
-            for (ULONG_PTR i = 0; i < pInfo->NumberOfHandles; ++i) {
+            for (ULONG_PTR i = 0; i < boundedHandleCount; ++i) {
                 const auto& h = pInfo->Handles[i];
                 if (h.UniqueProcessId == curPid && h.HandleValue == reinterpret_cast<ULONG_PTR>(process)) {
                     pTargetProcessObject = h.Object;
@@ -1426,7 +2016,7 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
 
             if (pTargetProcessObject != nullptr) {
                 std::unordered_set<DWORD> alertedPids;
-                for (ULONG_PTR i = 0; i < pInfo->NumberOfHandles && !cancel.load(); ++i) {
+                for (ULONG_PTR i = 0; i < boundedHandleCount && !cancel.load(); ++i) {
                     const auto& h = pInfo->Handles[i];
                     if (h.Object == pTargetProcessObject && h.UniqueProcessId != curPid && h.UniqueProcessId != pid) {
                         DWORD extPid = static_cast<DWORD>(h.UniqueProcessId);
@@ -1462,6 +2052,45 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
                 }
             }
         }
+    }
+}
+
+std::string Sha256FileForEvidence(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return {};
+    std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    if (data.empty() || data.size() > 64ull * 1024ull * 1024ull) return {};
+    BCRYPT_ALG_HANDLE algorithm{};
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return {};
+    unsigned char digest[32]{};
+    const auto status = BCryptHash(algorithm, nullptr, 0,
+                                   reinterpret_cast<PUCHAR>(data.data()), static_cast<ULONG>(data.size()),
+                                   digest, sizeof(digest));
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (status < 0) return {};
+    const char* digits = "0123456789abcdef";
+    std::string hash;
+    hash.reserve(64);
+    for (const auto byte : digest) { hash.push_back(digits[byte >> 4]); hash.push_back(digits[byte & 0x0F]); }
+    return hash;
+}
+
+static void RecordSystemForensicsException(ScanSummary* summary, DWORD code) {
+    if (!summary) return;
+    std::ostringstream out;
+    out << std::hex << code;
+    summary->notes.push_back("System indicator stage stopped after a guarded Windows exception (0x" +
+                             out.str() + "). Earlier findings remain valid; system indicators are incomplete.");
+}
+
+void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+    // Native Windows inspection APIs can raise an SEH exception when a driver
+    // returns malformed data or a process exits during a query. Keep that
+    // failure local to the optional system stage so the scan/report survives.
+    __try {
+        RunSystemForensicsCore(process, pid, summary, cancel);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        RecordSystemForensicsException(&summary, GetExceptionCode());
     }
 }
 

@@ -1,9 +1,20 @@
 #include "scanner/ContextObservations.hpp"
 #include "scanner/ModuleIndicators.hpp"
+#include "scanner/StagerIndicators.hpp"
 #include <stdexcept>
 #include <iostream>
 int main() {
     auto expect=[](bool ok){if(!ok)throw std::runtime_error("Context attribution regression");};
+    const std::string stager = "http://localhost:49152/a.png DownloadData WriteProcessMemory javaw";
+    expect(scanner::HasLocalhostStagerIndicators(stager));
+    expect(scanner::HasLocalhostStagerIndicators("http://[::1]:51234/a GetByteArrayAsync NtWriteVirtualMemory Minecraft"));
+    std::string wide;
+    for (char c : stager) { wide += c; wide += '\0'; }
+    expect(scanner::HasLocalhostStagerIndicators(wide));
+    expect(scanner::HasLocalhostStagerIndicators("x" + wide));
+    expect(!scanner::HasLocalhostStagerIndicators("http://localhost:27311/a.png DownloadData javaw"));
+    expect(!scanner::HasLocalhostStagerIndicators("http://example.com/a.png DownloadData WriteProcessMemory javaw"));
+    expect(!scanner::HasLocalhostStagerIndicators("http://localhost:27311/a.png DownloadData WriteProcessMemory"));
     expect(scanner::SpecificModuleIndicator("Java_sun_net_spi_DefaultProxySelector_getSystemProxy eauth reauthenticate keyauth entropy").empty());
     expect(scanner::SpecificModuleIndicator("notbloomclienthelper").empty());
     expect(scanner::SpecificModuleIndicator("bloommodulebridge") == "bloommodulebridge");

@@ -1,5 +1,6 @@
 // C++, src/scanner/DllForensics.cpp, MSVC x64 Native / Windows 10 & 11
 #include "scanner/DllForensics.hpp"
+#include "scanner/ContextObservations.hpp"
 #include "scanner/ModuleIndicators.hpp"
 #include "scanner/AdvancedDetections.hpp"
 
@@ -641,6 +642,17 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                          Severity::Detect,
                          "Disguised DLL Injection: PE module loaded with suspicious file extension: " + path,
                          base, path);
+                }
+
+                // Authenticode Signature Validation for DLL Sideloading / Proxy DLLs
+                if (!IsKnownBenignExtractedNative(lowerName, lowerPath) && !IsJdkOrJreModule(lowerName, lowerPath)) {
+                    if (attr != INVALID_FILE_ATTRIBUTES && !VerifyAuthenticodeSignature(me.szExePath)) {
+                        Emit("Unsigned / Untrusted DLL Loaded",
+                             Severity::Suspicious,
+                             "Module '" + name + "' mapped at " + HexStr(base) + 
+                             " is not a recognized Java/Minecraft native library and lacks a valid Authenticode digital signature. Potential proxy DLL, sideload, or injected payload: " + path,
+                             base, path);
+                    }
                 }
 
                 // In-Process .NET CLR Injection (Assembly.Load / Native AOT in Java process)
@@ -1443,20 +1455,8 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                         }
 
                         if (hasCheatTokens || (prologueCount >= 1 && hasDllTokens)) {
-                            std::string loc = "In-Memory Code Section (.text) @ " + HexStr(base) + (hasCheatTokens ? " (" + matchedCheat + ")" : "");
-                            Emit("Generic ManualMap Injection",
-                                 Severity::Detect,
-                                 "Unbacked executable code section (.text) mapped at " + HexStr(base) +
-                                 " outside JVM CodeCache (" + std::to_string(size / 1024) + " KB, " +
-                                 (mbi.Type == MEM_PRIVATE ? "MEM_PRIVATE" : "MEM_MAPPED") +
-                                 ") containing compiled native function prologues (" + std::to_string(prologueCount) +
-                                 " prologues)" + (hasCheatTokens ? " and cheat token '" + matchedCheat + "'" : " and DLL runtime imports") +
-                                 ". Manual-mapped DLL with wiped headers.",
-                                 base, loc);
-                            Emit("Generic Cheat Injection",
-                                 Severity::Detect,
-                                 "Headerless manual-mapped DLL code section executing at " + HexStr(base) + ". Location: " + loc,
-                                 base, loc);
+                            RecordContextObservation(summary, "Executable memory at " + HexStr(base) +
+                                " contains function-entry patterns or generic runtime strings. These do not establish a manual-mapped DLL, wiped headers, or executed cheat code");
                         }
 
                         // Check for dense stack-string assembly opcodes (mov byte/dword ptr [rsp/rbp+...], imm)

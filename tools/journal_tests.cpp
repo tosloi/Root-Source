@@ -411,7 +411,7 @@ int main() {
         if (!foundBytecodeMapper) throw std::runtime_error("Failed to detect In-Memory Java Bytecode Mapper");
         if (!foundJniInjection) throw std::runtime_error("Failed to detect In-Memory JNI Injection");
         if (!foundReadOnlyHeaderPe) throw std::runtime_error("Failed to detect manual-mapped PE with PAGE_READONLY headers");
-        if (!foundHeaderlessText) throw std::runtime_error("Failed to detect Headerless Manual-Mapped Code Section (.text)");
+        if (foundHeaderlessText) throw std::runtime_error("Native prologues were incorrectly promoted to manual-map evidence");
         if (!foundFilelessPngRw) throw std::runtime_error("Failed to detect Fileless PNG DLL Injection in PAGE_READWRITE memory");
         if (!foundDeletedPng) throw std::runtime_error("Failed to process deleted .png record from USN Journal");
         if (!foundStagerUrl) throw std::runtime_error("Failed to detect Stager / Payload URL in Memory");

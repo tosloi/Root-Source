@@ -8,6 +8,7 @@
 #include "scanner/AdvancedDetections.hpp"
 #include "scanner/SystemForensics.hpp"
 #include "scanner/DllForensics.hpp"
+#include "scanner/RemoteThreadChecks.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -267,6 +268,20 @@ const std::vector<ClientSignatureGroup> kClientSignatureGroups = {
         "com/desirable/cc/features/_5", "com/bloom/lol/features/_5",
         "com/bloom/lol/gui/BloomModuleBridge", "desirable-cc.mixins.json", "rendercore.mixins.json"
     }},
+    { "ElypPvP GUI template signature", {
+        "elypvp/client/new gui template", "elypvp/client/new_gui_template",
+        "elypvpclient/new gui template", "elypvpclient/new_gui_template"
+        , "elypvp\\client\\new gui template", "elypvpclient\\new gui template",
+        "modernvisualsgui.java"
+    }},
+    { "ElypPvP artifact injector signature", {
+        "elypvpclient/dll_source/out/notifyicongeneratedaumid",
+        "elypvpclient/artifact_server", "elypvpclient/cs-injector",
+        "elypvpclient/cs_injector", "nativeinjector.cs", "dll_source/bypass.cs"
+        , "elypvpclient\\dll_source\\out\\notifyicongeneratedaumid",
+        "elypvpclient\\artifact_server", "elypvpclient\\cs-injector",
+        "elypvpclient\\cs_injector", "dll_source\\bypass.cs"
+    }},
     { "Bloom client self-destruct signature", {
         "unloadBloom", "requestSelfDestruct", "Unload Bloom",
         "com/desirable/cc/features/_5", "com/bloom/lol/features/_5",
@@ -506,9 +521,27 @@ static std::string ReadJvmCommandLine(HANDLE process) {
 void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string processStartTime) {
     (void)processStartTime;
 
-    HANDLE process = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, pid);
+    HANDLE process = nullptr;
+    DWORD openError = ERROR_SUCCESS;
+    // Launchers can briefly replace javaw during startup or a world reload.
+    // Retry the same PID for a short bounded interval before treating it as
+    // gone; this also smooths transient access-denied responses while the
+    // process token is being initialized.
+    for (int attempt = 0; attempt < 3 && !m_cancel.load(); ++attempt) {
+        SetLastError(ERROR_SUCCESS);
+        process = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION | SYNCHRONIZE, FALSE, pid);
+        if (process) break;
+        openError = GetLastError();
+        if (attempt < 2) Sleep(120);
+    }
     if (!process) {
-        m_lastError = "Access denied or process not found.";
+        if (openError == ERROR_ACCESS_DENIED) {
+            m_lastError = "Access denied opening the Java process. Restart Root as administrator and refresh the process list.";
+        } else if (openError == ERROR_INVALID_PARAMETER || openError == ERROR_NOT_FOUND) {
+            m_lastError = "The selected Java process ended before scanning started. Refresh the process list and try again.";
+        } else {
+            m_lastError = "Could not open the selected Java process (Windows error " + std::to_string(openError) + "). Refresh the process list and try again.";
+        }
         m_running.store(false);
         return;
     }
@@ -843,6 +876,8 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
         if (!m_cancel.load()) {
             m_stage.store(Stage::Dll); m_progress.store(.956f);
             RunDllForensics(process, pid, journalRes.records, finalSummary, m_cancel);
+            CheckRemoteThreadEvents(process, pid, finalSummary, m_cancel);
+            CheckProcessAccessEvents(process, pid, finalSummary, m_cancel);
         }
     }
     if(!m_cancel.load()) {
