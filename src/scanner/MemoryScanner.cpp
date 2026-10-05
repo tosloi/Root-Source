@@ -134,7 +134,7 @@ const std::vector<std::string> kRedDetections = {
     "keystrokesmod/keystrokesmod", "ravenbplus", "raven-bplus", "raven/module/", "bplus.keystrokes", "ravenxd", "ravenb3", "ravenb4",
     "Slinky Client", "slinky/client", "slinky.dll", "slinky_x64.dll",
     "Entropy Client", "entropy/client", "entropy.dll",
-    "dreamclient", "dream/client", "kura.client", "kura/client", "kura-client",
+    "dreamclient/", "dream/client", "kura.client", "kura/client", "kura-client",
     "karmanetwork", "karma.rip", "karma/client", "doomsdayclient", "doomsday/client",
     "net/augustus/", "net.augustus.", "Augustus Client",
     "net/novoline/", "net.novoline.", "Novoline Client",
@@ -759,6 +759,19 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
                     std::string input=tail; input.append(buffer.data(),actual);
                     const uintptr_t inputBase=position-tail.size();
                     matcher.Search(input,tail.size(),[&](int id,size_t offset) {
+                        const std::string& orig = compiled[id].original;
+                        if (orig.find("dream") != std::string::npos || orig.find("Dream") != std::string::npos) {
+                            if (offset >= 9) {
+                                std::string prefix = input.substr(offset - 9, 9);
+                                for (auto& c : prefix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                                if (prefix == "floating_") return;
+                            }
+                            if (offset >= 6) {
+                                std::string prefix = input.substr(offset - 6, 6);
+                                for (auto& c : prefix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                                if (prefix == "music/") return;
+                            }
+                        }
                         RegisterDetection(localSummary,compiled[id].original,
                             compiled[id].severity,inputBase+offset,region.baseAddress);
                     });

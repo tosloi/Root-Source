@@ -645,7 +645,11 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                 }
 
                 // Authenticode Signature Validation for DLL Sideloading / Proxy DLLs
-                if (!IsKnownBenignExtractedNative(lowerName, lowerPath) && !IsJdkOrJreModule(lowerName, lowerPath)) {
+                // Only inspect non-system, non-JDK external binaries (e.g. proxy DLLs loaded from game/user directories)
+                if (!IsWindowsSystemLocation(lowerPath) &&
+                    !IsKnownSystemOrDriverDll(lowerName, lowerPath) &&
+                    !IsKnownBenignExtractedNative(lowerName, lowerPath) &&
+                    !IsJdkOrJreModule(lowerName, lowerPath)) {
                     if (attr != INVALID_FILE_ATTRIBUTES && !VerifyAuthenticodeSignature(me.szExePath)) {
                         Emit("Unsigned / Untrusted DLL Loaded",
                              Severity::Suspicious,
