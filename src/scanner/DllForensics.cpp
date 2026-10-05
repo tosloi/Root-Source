@@ -160,7 +160,8 @@ bool IsKnownBenignExtractedNative(const std::string& lowerName, const std::strin
         "jinput", "lwjgl", "jemalloc", "openal", "glfw", "tritonus",
         "webp", "avif", "freetype", "oshi", "jffi", "pty4j", "winpty",
         "simplevoicechat", "plasmovoice", "audioplayer", "authlib",
-        "lz4", "zstd", "snappy", "sqlitejdbc", "discord-rpc", "discord_game_sdk", "jansi"
+        "lz4", "zstd", "snappy", "sqlitejdbc", "discord-rpc", "discord_game_sdk", "jansi",
+        "lame", "liblame", "lame4j", "liblame4j"
     };
 
     // Evasion fix #7: Name must genuinely match an expected native library token.

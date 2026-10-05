@@ -1054,7 +1054,12 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             envLen = GetEnvironmentVariableW(L"USERPROFILE", envBuf, 32768);
             if (envLen && envLen < 32768) roots.emplace_back(std::filesystem::path(envBuf, envBuf + envLen) / L"Downloads");
             envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", envBuf, 32768);
-            if (envLen && envLen < 32768) roots.emplace_back(envBuf, envBuf + envLen);
+            if (envLen && envLen < 32768) {
+                const std::filesystem::path localApp(envBuf, envBuf + envLen);
+                roots.emplace_back(localApp / L"Programs");
+                roots.emplace_back(localApp / L"ModrinthApp");
+                roots.emplace_back(localApp / L"Modrinth App");
+            }
             envLen = GetEnvironmentVariableW(L"APPDATA", envBuf, 32768);
             if (envLen && envLen < 32768) {
                 const std::filesystem::path roaming(envBuf, envBuf + envLen);
@@ -1140,6 +1145,20 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                                   lowerName.find("dll_source") != std::string::npos;
                     const bool effectiveMarkerName = markerName || injectorPathName;
                     const auto lowerPath = ToLowerStr(path.string());
+                    // Skip browser, internet, and Windows HTTP cache directories
+                    if (lowerPath.find("inetcache") != std::string::npos ||
+                        lowerPath.find("cryptneturlcache") != std::string::npos ||
+                        lowerPath.find("webcache") != std::string::npos ||
+                        lowerPath.find("system certificates") != std::string::npos ||
+                        lowerPath.find("microsoft\\windows") != std::string::npos ||
+                        lowerPath.find("\\cache\\") != std::string::npos ||
+                        lowerPath.find("/cache/") != std::string::npos ||
+                        lowerPath.find("microsoft\\edge") != std::string::npos ||
+                        lowerPath.find("google\\chrome") != std::string::npos ||
+                        lowerPath.find("bravesoftware") != std::string::npos ||
+                        lowerPath.find("mozilla\\firefox") != std::string::npos) {
+                        continue;
+                    }
                     const bool sourceTreeMarker = lowerPath.find("elypvpclient") != std::string::npos &&
                         (lowerPath.find("artifact_server") != std::string::npos ||
                          lowerPath.find("nativeinjector.cs") != std::string::npos ||
@@ -1241,7 +1260,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                     // small number of recent PNG/EXE containers for a genuine
                     // appended PE or ZIP/JAR signature, rather than relying on
                     // the name alone.
-                    if (containerChecks < 256 && (ext == ".png" || ext == ".exe" || ext == ".dat" || ext == ".bin" || ext == ".tmp")) {
+                    if (containerChecks < 256 && (ext == ".png" || ext == ".exe" || (effectiveMarkerName && (ext == ".dat" || ext == ".bin" || ext == ".tmp")))) {
                         ++containerChecks;
                         std::vector<BYTE> payloadBytes;
                         if (readRecentContainer(path, payloadBytes)) {

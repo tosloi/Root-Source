@@ -162,7 +162,7 @@ struct Analyzer {
                         "jinput", "lwjgl", "jemalloc", "openal", "glfw", "tritonus",
                         "webp", "avif", "freetype", "oshi", "jffi", "pty4j", "winpty",
                         "simplevoicechat", "plasmovoice", "audioplayer", "authlib", "lz4",
-                        "zstd", "snappy", "sqlitejdbc"
+                        "zstd", "snappy", "sqlitejdbc", "lame", "liblame", "lame4j", "liblame4j"
                     };
                     for (const auto* ben : kBenignDllTokens) {
                         if (lowerDllName.find(ben) != std::string::npos) { isBenignNative = true; break; }
@@ -269,8 +269,14 @@ struct Analyzer {
                 continue;
             }
             if(isJar) {
-                hasEmbeddedMod = true;
-                if (embeddedModName.empty()) embeddedModName = name;
+                const bool isStandardJiJ = (name.starts_with("META-INF/jars/") ||
+                                            name.starts_with("META-INF/libraries/") ||
+                                            name.starts_with("META-INF/jar-in-jar/") ||
+                                            lowerName.find("fabric-api") != std::string::npos);
+                if (!isStandardJiJ) {
+                    hasEmbeddedMod = true;
+                    if (embeddedModName.empty()) embeddedModName = name;
+                }
                 if(depth<2)Archive(bytes,path+"!"+name,depth+1,false);else ++skipped;
                 continue;
             }
@@ -832,7 +838,7 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
                         "jinput", "lwjgl", "jemalloc", "openal", "glfw", "tritonus",
                         "webp", "avif", "freetype", "oshi", "jffi", "pty4j", "winpty",
                         "simplevoicechat", "plasmovoice", "audioplayer", "authlib", "lz4",
-                        "zstd", "snappy", "sqlitejdbc"
+                        "zstd", "snappy", "sqlitejdbc", "lame", "liblame", "lame4j", "liblame4j"
                     };
                     bool isBenign = false;
                     for (const auto* ben : kBenignDllTokens) {
