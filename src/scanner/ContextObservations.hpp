@@ -1,10 +1,28 @@
 #pragma once
 #include "scanner/MemoryScanner.hpp"
 #include <algorithm>
+#include <array>
 namespace scanner {
 struct TcpObservation {
     uint32_t pid, state, localAddress, localPort, remoteAddress, remotePort;
 };
+struct Tcp6Observation {
+    std::array<unsigned char,16> localAddress{},remoteAddress{};
+    uint32_t localScope{},remoteScope{},localPort{},remotePort{},state{},pid{};
+};
+inline bool IsLoopback6(const std::array<unsigned char,16>& address) {
+    const bool prefix=std::all_of(address.begin(),address.begin()+10,[](auto b){return b==0;});
+    if(!prefix) return false;
+    if(address[10]==255&&address[11]==255) return address[12]==127;
+    return address[10]==0&&address[11]==0&&address[12]==0&&address[13]==0&&address[14]==0&&address[15]==1;
+}
+inline bool IsExactLoopbackPeer6(uint32_t targetPid,const Tcp6Observation& target,const Tcp6Observation& peer) {
+    return target.pid==targetPid&&peer.pid&&peer.pid!=targetPid&&target.state==5&&peer.state==5&&
+        IsLoopback6(target.localAddress)&&IsLoopback6(target.remoteAddress)&&
+        target.localAddress==peer.remoteAddress&&target.remoteAddress==peer.localAddress&&
+        target.localScope==peer.remoteScope&&target.remoteScope==peer.localScope&&
+        target.localPort==peer.remotePort&&target.remotePort==peer.localPort;
+}
 // Addresses and ports are in the native GetExtendedTcpTable representation.
 inline bool IsExactLoopbackPeer(uint32_t targetPid,const TcpObservation& target,const TcpObservation& peer) {
     return target.pid==targetPid && peer.pid && peer.pid!=targetPid &&
@@ -16,5 +34,19 @@ inline bool IsExactLoopbackPeer(uint32_t targetPid,const TcpObservation& target,
 inline void RecordContextObservation(ScanSummary& summary,const std::string& observation) {
     const auto note="Context only: "+observation+" No injection or cheating conclusion is established by this observation.";
     if(std::find(summary.notes.begin(),summary.notes.end(),note)==summary.notes.end())summary.notes.push_back(note);
+}
+inline void RecordUnlistedImage(ScanSummary& summary,uintptr_t base,const std::string& path,
+                                bool executable,bool stable) {
+    if(!executable||!stable)return;
+    Detection d;d.message="Executable image absent from loader inventory (review)";
+    d.severity=Severity::Suspicious;d.hits=1;d.address=d.baseAddress=base;d.sourceFile=path;
+    d.evidence="An image mapping with committed executable pages is absent from the captured loader inventory and remains image-backed on recheck. "
+        "Paths and cheat-name strings were not used to suppress this observation. Concurrent loading and custom loaders are possible; this does not prove deliberate unlinking or cheating.";
+    summary.detections.push_back(std::move(d));
+}
+inline void RecordNativeModuleObservation(ScanSummary& summary,const std::string& path) {
+    RecordContextObservation(summary,
+        "Third-party native module loaded in the selected Java process: " + path +
+        ". Its location alone does not distinguish a JNI library, capture hook, or cheat.");
 }
 }

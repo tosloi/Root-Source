@@ -14,12 +14,14 @@
 #include <winevt.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 #ifdef min
@@ -248,6 +250,7 @@ EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath
 }
 
 static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+    std::unordered_map<DWORD,uint64_t> liveStagerEvidence;
     std::unordered_set<std::string> reportedMessages;
 
     auto Emit = [&](const std::string& title, Severity sev, const std::string& evidence,
@@ -652,16 +655,13 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
         }
 
         // E. Windows Event Log Review (Event IDs: Time Change 4616, Volume Format 98, Service Tampering 7040)
-        const wchar_t* secQuery = L"*[System[TimeCreated[timediff(@SystemTime) <= 86400000] and (EventID=4616 or EventID=1)]]";
+        const wchar_t* secQuery = L"*[System[TimeCreated[timediff(@SystemTime) <= 86400000] and EventID=4616]]";
         EVT_HANDLE hEvt = EvtQuery(nullptr, L"Security", secQuery, EvtQueryChannelPath | EvtQueryReverseDirection);
         if (hEvt) {
             EVT_HANDLE evtRec = nullptr;
             DWORD returned = 0;
             if (EvtNext(hEvt, 1, &evtRec, 500, 0, &returned) && returned > 0) {
-                Emit("Bypass Method (Time Change)", Severity::Suspicious,
-                     "System clock time adjustment recorded within the last 24 hours (Event 4616). System time tampering is often used to forge file timestamps.", "Security Log");
-                Emit("Bypass Method (Data change)", Severity::Suspicious,
-                     "System datetime changed since instance boot.", "Security Log");
+                summary.notes.push_back("Context only: Security event 4616 records a clock adjustment within the last 24 hours. Normal time synchronization and administrative changes can cause this; it does not establish a bypass or any link to Minecraft.");
                 EvtClose(evtRec);
             }
             EvtClose(hEvt);
@@ -805,7 +805,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                              lowerCommandLine.find("/nodemode 1") != std::string::npos ||
                              lowerCommandLine.find("/nodereuse:true") != std::string::npos ||
                              lowerCommandLine.find("/nodereuse true") != std::string::npos);
-                        if (procName == "msbuild.exe" && !nodeReuseServer) {
+                        if (procName == "msbuild.exe") {
                             msbuildPids.push_back(pe.th32ProcessID);
                             candidateStagerPids.push_back(pe.th32ProcessID);
                         }
@@ -813,12 +813,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                             (lowerFullPath.find("\\microsoft.net\\framework\\") != std::string::npos ||
                              lowerFullPath.find("\\microsoft.net\\framework64\\") != std::string::npos);
                         if (frameworkMsbuild && !nodeReuseServer) {
-                            Emit("Active .NET MSBuild process during Minecraft scan (review)", Severity::Suspicious,
-                                 "A .NET Framework MSBuild.exe process is active while the selected Minecraft Java process is being scanned: " +
-                                 (fullPath.empty() ? procName : fullPath) +
-                                 (commandLine.empty() ? std::string{} : ". Command line: " + commandLine) +
-                                 ". MSBuild is a legitimate build tool; correlate this review item with localhost:27311, PNG payload markers, or memory evidence before drawing a conclusion.",
-                                 fullPath);
+                            RecordContextObservation(summary, "Active .NET Framework MSBuild process: " + fullPath +
+                                (commandLine.empty() ? std::string{} : ". Command line: " + commandLine));
                         }
 
                         RecordContextObservation(summary,"Process "+procName+" (PID "+std::to_string(pe.th32ProcessID)+
@@ -841,6 +837,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                 if (Process32FirstW(chainSnap, &chain)) {
                     do {
                         if (chain.th32ProcessID == GetCurrentProcessId() || chain.th32ProcessID == pid) continue;
+                        if(std::find(msbuildPids.begin(),msbuildPids.end(),chain.th32ParentProcessID)!=msbuildPids.end())
+                            candidateStagerPids.push_back(chain.th32ProcessID);
                         HANDLE chainProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, chain.th32ProcessID);
                         if (!chainProcess) continue;
                         wchar_t image[MAX_PATH]{}; DWORD imageLength = MAX_PATH;
@@ -910,7 +908,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         for (size_t i = 0; i < count && !cancel.load(); ++i) {
                             const auto& row = table->rows[i];
                             if (row.state != 2 /* LISTENING */) continue;
-                            const bool loopback = row.localAddress == 0x0100007Fu || row.localAddress == 0x7F000001u;
+                            const bool loopback = (row.localAddress & 0xffu) == 127;
                             if (!loopback) continue;
                             HANDLE listener = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, row.pid);
                             if (!listener) continue;
@@ -938,6 +936,37 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                     }
                 }
             }
+            // IPv6 and IPv4-mapped IPv6 are separate owner-PID tables.
+            if (getExtendedTcpTable && !cancel.load()) {
+                struct Tcp6Row { unsigned char local[16]; DWORD localScope,localPort; unsigned char remote[16]; DWORD remoteScope,remotePort,state,pid; };
+                struct Tcp6Table { DWORD count; Tcp6Row rows[1]; };
+                DWORD size=0;
+                getExtendedTcpTable(nullptr,&size,FALSE,23 /* AF_INET6 */,5,0);
+                if(size>=sizeof(DWORD)&&size<=16*1024*1024) {
+                    std::vector<BYTE> bytes(size);
+                    if(getExtendedTcpTable(bytes.data(),&size,FALSE,23,5,0)==NO_ERROR&&size>=sizeof(DWORD)) {
+                        const auto* table=reinterpret_cast<const Tcp6Table*>(bytes.data());
+                        const size_t count=std::min<size_t>(table->count,(size-sizeof(DWORD))/sizeof(Tcp6Row));
+                        auto observation=[](const Tcp6Row& row) {
+                            Tcp6Observation o;std::copy_n(row.local,16,o.localAddress.begin());std::copy_n(row.remote,16,o.remoteAddress.begin());
+                            o.localScope=row.localScope;o.remoteScope=row.remoteScope;o.localPort=row.localPort;o.remotePort=row.remotePort;o.state=row.state;o.pid=row.pid;return o;
+                        };
+                        for(size_t i=0;i<count&&!cancel.load();++i) {
+                            const auto builder=observation(table->rows[i]);
+                            if(std::find(msbuildPids.begin(),msbuildPids.end(),builder.pid)==msbuildPids.end()) continue;
+                            for(size_t j=0;j<count&&!cancel.load();++j) {
+                                const auto peer=observation(table->rows[j]);
+                                if(peer.pid!=GetCurrentProcessId()&&IsExactLoopbackPeer6(builder.pid,builder,peer)) {
+                                    candidateStagerPids.push_back(peer.pid);
+                                    RecordContextObservation(summary,"MSBuild PID "+std::to_string(builder.pid)+
+                                        " has an exact IPv6 loopback peer PID "+std::to_string(peer.pid)+
+                                        " on port "+std::to_string(((peer.localPort&255)<<8)|((peer.localPort>>8)&255)));
+                                }
+                            }
+                        }
+                    } else summary.notes.push_back("IPv6 loopback table could not be read; live network coverage incomplete.");
+                }
+            }
             if (ipHelper) FreeLibrary(ipHelper);
         }
 
@@ -947,57 +976,66 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
         if (!cancel.load() && !candidateStagerPids.empty()) {
             std::sort(candidateStagerPids.begin(), candidateStagerPids.end());
             candidateStagerPids.erase(std::unique(candidateStagerPids.begin(), candidateStagerPids.end()), candidateStagerPids.end());
+            const auto stagerDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
             for (const DWORD stagerPid : candidateStagerPids) {
-                if (cancel.load()) break;
+                if (cancel.load() || std::chrono::steady_clock::now()>=stagerDeadline) {
+                    summary.notes.push_back("Candidate stager memory review stopped at its total time limit or cancellation; coverage incomplete.");break;
+                }
                 HANDLE stager = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, stagerPid);
-                if (!stager) continue;
+                if (!stager) {
+                    summary.notes.push_back("Candidate process "+std::to_string(stagerPid)+" memory unavailable (Windows error "+std::to_string(GetLastError())+"); live loader coverage incomplete.");continue;
+                }
                 SYSTEM_INFO memoryInfo{}; GetSystemInfo(&memoryInfo);
                 uintptr_t cursor = reinterpret_cast<uintptr_t>(memoryInfo.lpMinimumApplicationAddress);
                 const uintptr_t limit = reinterpret_cast<uintptr_t>(memoryInfo.lpMaximumApplicationAddress);
                 size_t scanned = 0;
+                const auto processDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                bool matched = false;
                 std::string evidencePath = "path unavailable";
                 wchar_t image[MAX_PATH]{}; DWORD imageLength = MAX_PATH;
                 if (QueryFullProcessImageNameW(stager, 0, image, &imageLength)) evidencePath = Utf8(image, imageLength);
-                while (cursor < limit && scanned < 32ull * 1024ull * 1024ull && !cancel.load()) {
+                // Prefer managed heaps/private allocations before image pages.
+                for(int pass=0;pass<2&&!matched&&!cancel.load();++pass) {
+                cursor=reinterpret_cast<uintptr_t>(memoryInfo.lpMinimumApplicationAddress);
+                while (cursor < limit && scanned < 32ull * 1024ull * 1024ull && !cancel.load() && !matched && std::chrono::steady_clock::now() < processDeadline && std::chrono::steady_clock::now() < stagerDeadline) {
                     MEMORY_BASIC_INFORMATION region{};
                     if (VirtualQueryEx(stager, reinterpret_cast<LPCVOID>(cursor), &region, sizeof(region)) != sizeof(region)) break;
                     const uintptr_t next = reinterpret_cast<uintptr_t>(region.BaseAddress) + region.RegionSize;
                     if (next <= cursor) break;
                     const bool readable = region.State == MEM_COMMIT && (region.Protect & PAGE_GUARD) == 0 &&
                                           (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
-                    if (readable) {
-                        const size_t amount = std::min<size_t>(region.RegionSize, 64 * 1024);
-                        std::vector<char> memory(amount);
-                        SIZE_T got = 0;
-                        const BOOL readOk = ReadProcessMemory(stager, region.BaseAddress, memory.data(), amount, &got);
-                        scanned += amount;
-                        if ((readOk || got > 0) && got >= 32) {
-                            if (HasLocalhostStagerIndicators(std::string_view(memory.data(), got))) {
-                                Emit("Localhost download and Java memory-write indicators (review)", Severity::Suspicious,
-                                     "Candidate process PID " + std::to_string(stagerPid) + " (" + evidencePath +
-                                     ") contains co-located loopback URL, download API, remote-memory-write API and Java target strings. "
-                                     "These strings support review but do not prove execution or injection into the selected Minecraft process.", evidencePath);
-                                break;
-                            }
-                            const std::string lower = ToLowerStr(std::string(memory.data(), got));
-                            int groups = 0;
-                            if (lower.find("elypvp") != std::string::npos || lower.find("artifact_server") != std::string::npos) ++groups;
-                            if (lower.find("127.0.0.1:27311") != std::string::npos || lower.find("localhost:27311") != std::string::npos) ++groups;
-                            if (lower.find("notifyicongenerated") != std::string::npos || lower.find("make_dll") != std::string::npos || lower.find("gen_jar") != std::string::npos) ++groups;
-                            if (lower.find("writeprocessmemory") != std::string::npos || lower.find("createremotethread") != std::string::npos || lower.find("loadlibrary") != std::string::npos) ++groups;
-                            if (groups >= 2) {
-                                Emit("External localhost stager memory markers", Severity::Detect,
-                                     "Process PID " + std::to_string(stagerPid) + " (" + evidencePath + ") contains " + std::to_string(groups) +
-                                     " corroborating ElypPvP/localhost/generated-payload/injection markers in memory. The builder process is the likely source of the Java payload.", evidencePath);
-                                break;
-                            }
+                    if (readable && (pass==0 ? region.Type!=MEM_IMAGE : region.Type==MEM_IMAGE)) {
+                        // Walk the region instead of sampling only its first 64 KB.
+                        // A rolling overlap preserves markers split across adjacent readable chunks.
+                        std::string tail;
+                        for (size_t offset=0; offset<region.RegionSize && scanned<32ull*1024*1024 && !cancel.load(); ) {
+                            if(std::chrono::steady_clock::now()>=processDeadline || std::chrono::steady_clock::now()>=stagerDeadline) break;
+                            const size_t amount=std::min<size_t>({region.RegionSize-offset,64*1024,32ull*1024*1024-scanned});
+                            std::vector<char> memory(amount); SIZE_T got=0;
+                            ReadProcessMemory(stager,reinterpret_cast<const BYTE*>(region.BaseAddress)+offset,memory.data(),amount,&got);
+                            scanned+=amount; offset+=amount;
+                            if(got) {
+                                const std::string window=tail+std::string(memory.data(),got);
+                                if (HasLocalhostStagerIndicators(window)) {
+                                    Emit("Localhost download and Java memory-write indicators (review)", Severity::Suspicious,
+                                         "Candidate process PID " + std::to_string(stagerPid) + " (" + evidencePath +
+                                         ") contains co-located loopback URL, transfer API, remote-memory API and Java target strings. "
+                                         "These strings support review but do not prove execution or injection into the selected Minecraft process.", evidencePath);
+                                    FILETIME created{},exit{},kernel{},user{};
+                                    if(GetProcessTimes(stager,&created,&exit,&kernel,&user))
+                                        liveStagerEvidence[stagerPid]=(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+                                    matched=true;break;
+                                }
+                                tail=got==amount?window.substr(window.size()-std::min<size_t>(window.size(),8192)):std::string{};
+                            } else tail.clear();
                         }
                     }
                     cursor = next;
                 }
-                if (scanned >= 32ull * 1024ull * 1024ull)
+                }
+                if (!matched && (scanned >= 32ull * 1024ull * 1024ull || std::chrono::steady_clock::now()>=processDeadline))
                     summary.notes.push_back("Candidate process " + std::to_string(stagerPid) +
-                        " memory review reached its 32 MB read-attempt budget; coverage is incomplete.");
+                        " memory review reached its 32 MB / 2 second budget; coverage is incomplete.");
                 CloseHandle(stager);
             }
         }
@@ -1218,11 +1256,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                                           lowerXml.find("make_dll_png") != std::string::npos ||
                                                           lowerXml.find("client.proxy") != std::string::npos;
                                 if ((inlineTask && memoryApi) || (inlineTask && stagerMarker) || (memoryApi && stagerMarker)) {
-                                    Emit(lowerXml.find("wazovski") != std::string::npos || lowerXml.find("bypass ez") != std::string::npos
-                                             ? "Wazovski bypass ez MSBuild XML injector indicators (review)"
-                                             : "MSBuild XML injector indicators (review)", Severity::Detect,
-                                         "Recent XML project '" + path.string() + "' contains corroborating inline-task, memory-injection, or localhost/PNG stager markers. This identifies the configuration MSBuild may have used to create the payload.",
-                                         path.string(), Sha256FileForEvidence(path));
+                                    RecordContextObservation(summary,"XML text contains build-task/API/stager terms: "+path.string()+
+                                        ". Documentation can contain these terms; text matches do not establish an executable project, execution or a link to Java");
                                 }
                             }
                         }
@@ -1282,125 +1317,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
         }
     }
 
-    // =========================================================================
-    // 7b. Out-of-Process Memory Writer / External Process Handle Forensics
-    // =========================================================================
-    if (!cancel.load() && pid != 0 && pid != GetCurrentProcessId()) {
-        using NtQSI_t = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
-        static auto NtQSI = reinterpret_cast<NtQSI_t>(
-            GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation"));
-
-        if (NtQSI) {
-            ULONG handleInfoSize = 1024 * 1024;
-            std::vector<BYTE> handleBuffer(handleInfoSize);
-            ULONG retLen = 0;
-            LONG status = NtQSI(16 /* SystemHandleInformation */, handleBuffer.data(), handleInfoSize, &retLen);
-            while (status == static_cast<LONG>(0xC0000004L) /* STATUS_INFO_LENGTH_MISMATCH */) {
-                handleInfoSize = retLen + 64 * 1024;
-                handleBuffer.resize(handleInfoSize);
-                status = NtQSI(16, handleBuffer.data(), handleInfoSize, &retLen);
-            }
-
-            if (status >= 0 && retLen >= sizeof(ULONG_PTR) && handleBuffer.size() >= sizeof(ULONG_PTR)) {
-                struct SYSTEM_HANDLE_ENTRY {
-                    USHORT UniqueProcessId;
-                    USHORT CreatorBackTraceIndex;
-                    UCHAR ObjectTypeIndex;
-                    UCHAR HandleAttributes;
-                    USHORT HandleValue;
-                    PVOID Object;
-                    ULONG GrantedAccess;
-                };
-
-                ULONG numHandles = *reinterpret_cast<ULONG*>(handleBuffer.data());
-                const size_t entryOffset = sizeof(ULONG_PTR);
-                const size_t availableEntries = (std::min<size_t>(handleBuffer.size(), retLen) - entryOffset) / sizeof(SYSTEM_HANDLE_ENTRY);
-                const size_t boundedHandleCount = std::min<size_t>(numHandles, availableEntries);
-                if (boundedHandleCount == 0) {
-                    summary.notes.push_back("System handle snapshot returned no complete entries; skipped external-writer analysis.");
-                }
-                auto* entries = reinterpret_cast<SYSTEM_HANDLE_ENTRY*>(handleBuffer.data() + entryOffset);
-                const DWORD curPid = GetCurrentProcessId();
-
-                // Resolve parent process ID of javaw.exe (the creator launcher holds PROCESS_ALL_ACCESS by design)
-                DWORD parentPid = 0;
-                using NtQIP_t = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-                static auto pfnNtQIP = reinterpret_cast<NtQIP_t>(
-                    GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationProcess"));
-                if (pfnNtQIP && process) {
-                    struct PBI {
-                        PVOID ExitStatus;
-                        PVOID PebBaseAddress;
-                        PVOID AffinityMask;
-                        PVOID BasePriority;
-                        ULONG_PTR UniqueProcessId;
-                        ULONG_PTR InheritedFromUniqueProcessId;
-                    } pbi{};
-                    ULONG retLen = 0;
-                    if (pfnNtQIP(process, 0, &pbi, sizeof(pbi), &retLen) == 0) {
-                        parentPid = static_cast<DWORD>(pbi.InheritedFromUniqueProcessId);
-                    }
-                }
-
-
-                std::unordered_set<DWORD> reportedWriterPids;
-
-                for (size_t h = 0; h < boundedHandleCount && !cancel.load(); ++h) {
-                    const auto& e = entries[h];
-                    DWORD holderPid = e.UniqueProcessId;
-                    if (holderPid == 0 || holderPid == 4 || holderPid == curPid || holderPid == pid) continue;
-                    if (parentPid != 0 && holderPid == parentPid) continue; // Parent launcher inherits creator handle
-
-                    constexpr ULONG kDangerousAccess = 0x0020 /* VM_WRITE */ | 0x0008 /* VM_OPERATION */ | 0x0002 /* CREATE_THREAD */;
-                    if ((e.GrantedAccess & kDangerousAccess) == 0) continue;
-
-                    if (reportedWriterPids.contains(holderPid)) continue;
-
-                    HANDLE hHolder = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, holderPid);
-                    if (!hHolder) continue;
-
-                    HANDLE hTarget = nullptr;
-                    if (DuplicateHandle(hHolder, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(e.HandleValue)),
-                                        GetCurrentProcess(), &hTarget, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
-                        DWORD targetPid = GetProcessId(hTarget);
-                        if (targetPid == pid) {
-                            wchar_t imgBuf[MAX_PATH] = {0};
-                            DWORD imgSz = MAX_PATH;
-                            std::string holderName = "PID " + std::to_string(holderPid);
-                            if (QueryFullProcessImageNameW(hHolder, 0, imgBuf, &imgSz)) {
-                                holderName = Utf8(imgBuf, imgSz);
-                            }
-
-                            std::string lowerHolder = ToLowerStr(holderName);
-                            bool isWhitelisted = false;
-                            for (const auto* w : kWhitelistedLaunchers) {
-                                if (lowerHolder.find(w) != std::string::npos) {
-                                    isWhitelisted = true;
-                                    break;
-                                }
-                            }
-
-                            if (!isWhitelisted) {
-                                reportedWriterPids.insert(holderPid);
-                                std::string accessStr;
-                                if (e.GrantedAccess & 0x0020) accessStr += "PROCESS_VM_WRITE ";
-                                if (e.GrantedAccess & 0x0008) accessStr += "PROCESS_VM_OPERATION ";
-                                if (e.GrantedAccess & 0x0002) accessStr += "PROCESS_CREATE_THREAD ";
-
-                                RecordContextObservation(summary, "Process '" + holderName + "' holds a handle to the selected Java process with access " + accessStr + ". Access rights do not establish that memory was written.");
-
-                                // Static inspection of external process's executable for embedded payload (DLL/JAR/Class in .rsrc or overlay)
-                                // Packaged resources are not evidence of injection into Java.
-
-                            }
-                        }
-                        CloseHandle(hTarget);
-                    }
-                    CloseHandle(hHolder);
-                }
-            }
-        }
-    }
+    // External handle correlation is performed once below using the extended
+    // handle table. Legacy class 16 truncated PIDs and handle values to 16 bits.
 
     // =========================================================================
     // 8. Background Activity Moderator (BAM) Execution Forensics
@@ -1501,7 +1419,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                 if (isFrameworkMsbuildHistory && ageSeconds <= 7 * 86400) {
                                     Emit("BAM .NET MSBuild execution (review)", Severity::Suspicious,
                                          std::string("Windows BAM records a recent .NET Framework MSBuild.exe execution at ") + timeBuf +
-                                         ": " + pathUtf8 + ". MSBuild is legitimate developer tooling; correlate this with the XML file, localhost:27311, PNG markers, and Java memory evidence.",
+                                         ": " + pathUtf8 + ". MSBuild is legitimate developer tooling; correlate this with the XML file, loopback activity, payload markers, and Java memory evidence.",
                                          pathUtf8);
                                 }
 
@@ -1842,10 +1760,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                                               lowerXml.find("make_dll_png") != std::string::npos ||
                                                               lowerXml.find("client.proxy") != std::string::npos;
                                     if ((inlineTask && memoryApi) || (inlineTask && stagerMarker) || (memoryApi && stagerMarker)) {
-                                        Emit(lowerXml.find("wazovski") != std::string::npos || lowerXml.find("bypass ez") != std::string::npos
-                                                 ? "Wazovski bypass ez MSBuild XML injector indicators (review)"
-                                                 : "MSBuild XML injector indicators (review)", Severity::Detect,
-                                             "The MSBuild XML file '" + xmlPath + "' contains corroborating inline-task, memory-injection, or ElypPvP localhost/PNG stager markers. Review the file and correlate it with the selected Java process.", xmlPath);
+                                        RecordContextObservation(summary,"Referenced XML text contains build-task/API/stager terms: "+xmlPath+
+                                            ". Documentation can contain these terms; text matches do not establish injection into Java");
                                     }
                                 }
                             }
@@ -2009,11 +1925,14 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
         std::vector<BYTE> hBuf(bufSize);
         ULONG retLen = 0;
         NTSTATUS status = pfnNtQSI(64 /* SystemExtendedHandleInformation */, hBuf.data(), bufSize, &retLen);
-        while (status == static_cast<NTSTATUS>(0xC0000004L) /* STATUS_INFO_LENGTH_MISMATCH */ && bufSize < 64 * 1024 * 1024) {
-            bufSize = (retLen > bufSize) ? (retLen + 65536) : (bufSize * 2);
-            hBuf.resize(bufSize);
-            status = pfnNtQSI(64, hBuf.data(), bufSize, &retLen);
+        unsigned retries=0;
+        while (status == static_cast<NTSTATUS>(0xC0000004L) && !cancel.load() && retries++<4) {
+            const uint64_t next=std::max<uint64_t>(uint64_t(retLen)+65536,uint64_t(bufSize)*2);
+            if(next>64ull*1024*1024) break;
+            bufSize=static_cast<ULONG>(next);hBuf.resize(bufSize);
+            status=pfnNtQSI(64,hBuf.data(),bufSize,&retLen);
         }
+        if(status<0) summary.notes.push_back("Extended process-handle snapshot unavailable or capped; live access correlation incomplete.");
 
         if (status >= 0 && retLen >= offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles) &&
             hBuf.size() >= offsetof(SYSTEM_HANDLE_INFORMATION_EX, Handles)) {
@@ -2035,41 +1954,36 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
             if (pTargetProcessObject != nullptr) {
                 std::unordered_set<DWORD> alertedPids;
-                for (ULONG_PTR i = 0; i < boundedHandleCount && !cancel.load(); ++i) {
-                    const auto& h = pInfo->Handles[i];
-                    if (h.Object == pTargetProcessObject && h.UniqueProcessId != curPid && h.UniqueProcessId != pid) {
-                        DWORD extPid = static_cast<DWORD>(h.UniqueProcessId);
-                        if (alertedPids.insert(extPid).second) {
-                            if (h.GrantedAccess & (PROCESS_VM_WRITE | PROCESS_VM_OPERATION)) {
-                                HANDLE hExtProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, extPid);
-                                if (hExtProc) {
-                                    char exePath[MAX_PATH] = {0};
-                                    DWORD sz = sizeof(exePath);
-                                    if (QueryFullProcessImageNameA(hExtProc, 0, exePath, &sz)) {
-                                        std::string pathStr = exePath;
-                                        std::string lowerPath = ToLowerStr(pathStr);
-                                        if (lowerPath.find("csrss.exe") == std::string::npos &&
-                                            lowerPath.find("lsass.exe") == std::string::npos &&
-                                            lowerPath.find("dwm.exe") == std::string::npos &&
-                                            lowerPath.find("services.exe") == std::string::npos &&
-                                            lowerPath.find("svchost.exe") == std::string::npos &&
-                                            lowerPath.find("audiodg.exe") == std::string::npos &&
-                                            lowerPath.find("msmpeng.exe") == std::string::npos) {
-
-                                            char accHex[32];
-                                            snprintf(accHex, sizeof(accHex), "0x%lx", static_cast<unsigned long>(h.GrantedAccess));
-                                            RecordContextObservation(summary, "Process '" + pathStr + "' (PID " + std::to_string(extPid) + ") holds a handle to selected Java with access " + accHex + ". This is permission to access memory, not evidence of a write or injection.");
-                                            // Handle access and bundled archives do not establish an injected payload.
-
-                                        }
-                                    }
-                                    CloseHandle(hExtProc);
-                                }
-                            }
+                const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+                for (ULONG_PTR i=0;i<boundedHandleCount&&!cancel.load();++i) {
+                    if(std::chrono::steady_clock::now()>=deadline) {
+                        summary.notes.push_back("Live process-handle review reached its time limit; coverage incomplete.");break;
+                    }
+                    const auto& h=pInfo->Handles[i];
+                    if(h.Object!=pTargetProcessObject||!h.UniqueProcessId||h.UniqueProcessId>MAXDWORD||
+                       h.UniqueProcessId==curPid||h.UniqueProcessId==pid||(h.GrantedAccess&0x28)!=0x28) continue;
+                    const DWORD extPid=static_cast<DWORD>(h.UniqueProcessId);
+                    if(!alertedPids.insert(extPid).second) continue;
+                    HANDLE holder=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,extPid);
+                    if(!holder) continue;
+                    wchar_t image[32768]{};DWORD length=32768;
+                    if(QueryFullProcessImageNameW(holder,0,image,&length)) {
+                        const auto path=Utf8(image,length);
+                        RecordContextObservation(summary,"Process '"+path+"' (PID "+std::to_string(extPid)+
+                            ") holds VM_WRITE and VM_OPERATION rights to the selected Java process. Rights alone do not prove a memory write");
+                        const auto observed=liveStagerEvidence.find(extPid);
+                        FILETIME created{},exit{},kernel{},user{};
+                        if(observed!=liveStagerEvidence.end()&&GetProcessTimes(holder,&created,&exit,&kernel,&user)&&
+                            CorrelatedLiveStager(pid,extPid,observed->second,(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime,h.GrantedAccess,true)) {
+                            Emit("Live localhost stager with Java write access (review)",Severity::Suspicious,
+                                "Process PID "+std::to_string(extPid)+" ("+path+") contains co-located loopback URL, transfer, remote-memory and Java target markers. "
+                                "The same process lifetime holds VM_WRITE and VM_OPERATION rights to the selected Java process object in the extended handle snapshot. "
+                                "This correlates loader indicators with the selected target, without relying on Sysmon or file names. It does not prove that a write or injection occurred.",path);
                         }
                     }
+                    CloseHandle(holder);
                 }
-            }
+            } else summary.notes.push_back("Selected process object unavailable in handle snapshot; live access correlation incomplete.");
         }
     }
 }

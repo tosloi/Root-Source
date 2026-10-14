@@ -306,7 +306,7 @@ int main() {
         bool foundEauth = false;
         bool foundBloom = false;
         bool foundDragonite = false;
-        bool foundSuspiciousUnloaded = false;
+        bool foundResidualPathContext = false;
         bool foundDisguisedPng = false;
         bool foundDirectSyscall = false;
         bool foundHeaderStrippedPe = false;
@@ -344,7 +344,8 @@ int main() {
             if (d.message == "eAuth Connection") foundEauth = true;
             if (d.message == "Bloom Client Connection") foundBloom = true;
             if (d.message == "Dragonite Client Connection") foundDragonite = true;
-            if (d.message == "Suspicious Unloaded Module") foundSuspiciousUnloaded = true;
+            if (d.message == "Suspicious Unloaded Module" && d.sourceFile == residualPath)
+                throw std::runtime_error("Residual path alone falsely reported as a module unload");
             if (d.message.find("Disguised DLL Injection") != std::string::npos) foundDisguisedPng = true;
             if (d.message == "Direct Syscall Evasion (SysWhispers / HellsGate)") foundDirectSyscall = true;
             if (d.message.find("Header-Stripped Manual-Mapped PE") != std::string::npos) foundHeaderStrippedPe = true;
@@ -401,7 +402,9 @@ int main() {
         if (!foundEauth) throw std::runtime_error("Failed to detect eAuth Connection");
         if (!foundBloom) throw std::runtime_error("Failed to detect Bloom Client Connection");
         if (!foundDragonite) throw std::runtime_error("Failed to detect Dragonite Client Connection");
-        if (!foundSuspiciousUnloaded) throw std::runtime_error("Failed to detect Suspicious Unloaded Module");
+        for(const auto& note:summary.notes)
+            if(note.find(residualPath)!=std::string::npos&&note.find("not an unload event")!=std::string::npos)foundResidualPathContext=true;
+        if (!foundResidualPathContext) throw std::runtime_error("Residual DLL path was not retained as context");
         if (!foundDisguisedPng) throw std::runtime_error("Failed to detect Disguised PNG DLL Injection");
         if (!foundDirectSyscall) throw std::runtime_error("Failed to detect Direct Syscall Evasion");
         if (!foundHeaderStrippedPe) throw std::runtime_error("Failed to detect Header-Stripped Manual-Mapped PE");
@@ -502,7 +505,7 @@ int main() {
             throw std::runtime_error("Failed to detect embedded PE / JAR payloads in executable .rsrc and overlay");
         }
 
-        std::cout << "PASS: All detection engines verified (Journal, ManualMap, Header-Stripped PE, Headerless .text Section, Sparse Delimited Strings, Stack-Strings, Region, VA, Shellcode, Render, JNativeHook, JVMTI, Jnic, Cheat T, Modifications, Keyauth, eAuth, Suspicious Unloaded Module, Disguised PNG DLL, Fileless PNG Payload, Direct Syscalls, Bytecode Mapper, Stager URLs, Attach Watcher, Bare Class 0xCAFEBABE, defineHiddenClass Correlation, Embedded PE/JAR Payload Scanner).\n";
+        std::cout << "PASS: All detection engines verified (Journal, ManualMap, Header-Stripped PE, Headerless .text Section, Sparse Delimited Strings, Stack-Strings, Region, VA, Shellcode, Render, JNativeHook, JVMTI, Jnic, Cheat T, Modifications, Keyauth, eAuth, Residual DLL Path Context, Disguised PNG DLL, Fileless PNG Payload, Direct Syscalls, Bytecode Mapper, Stager URLs, Attach Watcher, Bare Class 0xCAFEBABE, defineHiddenClass Correlation, Embedded PE/JAR Payload Scanner).\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "EXCEPTION: " << e.what() << "\n";

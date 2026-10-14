@@ -2,6 +2,9 @@
 #include "scanner/DllForensics.hpp"
 #include "scanner/ContextObservations.hpp"
 #include "scanner/ModuleIndicators.hpp"
+#include "scanner/UnloadEvidence.hpp"
+#include "scanner/ImageCodeEvidence.hpp"
+#include "scanner/ThreadSnapshot.hpp"
 #include "scanner/AdvancedDetections.hpp"
 
 #ifndef NOMINMAX
@@ -18,6 +21,7 @@
 #pragma comment(lib, "wintrust.lib")
 
 #include <algorithm>
+#include <chrono>
 #include <cctype>
 #include <cstring>
 #include <filesystem>
@@ -78,6 +82,7 @@ typedef NTSTATUS(NTAPI* NtQueryInformationThread_t)(
 constexpr ULONG kThreadQuerySetWin32StartAddress = 9;
 
 bool HasCheatNamingPattern(const std::string& lowerName) {
+    const auto filename=ModuleFilename(lowerName);
     static const char* const kCheatPatterns[] = {
         "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy", "kuraclient", "ravenbplus", "ravenclient", "doomsday",
         "autoclicker", "cheat", "hack", "injected", "hook_x64", "payload", "aimassist",
@@ -85,7 +90,7 @@ bool HasCheatNamingPattern(const std::string& lowerName) {
         "bape_", "xenos", "injector", "bloom", "bloomclient", "dragonite", "dragoniteclient", "mapper.dll", "javainjector"
     };
     for (const auto* pat : kCheatPatterns) {
-        if (lowerName.find(pat) != std::string::npos) return true;
+        if (filename.find(pat) != std::string::npos) return true;
     }
     return false;
 }
@@ -552,6 +557,7 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
     std::vector<std::pair<uintptr_t, uintptr_t>> pebModuleRanges;
     std::vector<std::string> loadedModulePaths;
     std::vector<std::pair<std::string, uintptr_t>> loadedModules;
+    bool moduleInventoryComplete=false;
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap != INVALID_HANDLE_VALUE) {
@@ -652,11 +658,9 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                     !IsKnownBenignExtractedNative(lowerName, lowerPath) &&
                     !IsJdkOrJreModule(lowerName, lowerPath)) {
                     if (attr != INVALID_FILE_ATTRIBUTES && !VerifyAuthenticodeSignature(me.szExePath)) {
-                        Emit("Unsigned / Untrusted DLL Loaded",
-                             Severity::Suspicious,
-                             "Module '" + name + "' mapped at " + HexStr(base) + 
-                             " is not a recognized Java/Minecraft native library and lacks a valid Authenticode digital signature. Potential proxy DLL, sideload, or injected payload: " + path,
-                             base, path);
+                        RecordContextObservation(summary,
+                            "Loaded module has no verified Authenticode signature: " + path +
+                            ". Unsigned native libraries are also used by legitimate applications.");
                     }
                 }
 
@@ -715,121 +719,17 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                 }
 
                 // B. Check for explicit cheat naming patterns in loaded module path/name
-                if (HasCheatNamingPattern(lowerName) || HasCheatNamingPattern(lowerPath)) {
-                    Emit("Generic Cheat Injection",
-                         Severity::Detect,
-                         "Loaded module matches known cheat naming signature: " + path,
-                         base, path);
+                if (HasCheatNamingPattern(lowerName)) {
+                    RecordContextObservation(summary,"Loaded module filename matches a configured naming pattern: "+path+
+                        ". Filename resemblance does not identify its contents or prove injection");
                 }
 
-                // C. Modrinth Profile & Suspicious / Third-Party Injected DLL Detections
-                bool isModrinth = (lowerPath.find("modrinth") != std::string::npos || lowerPath.find("modrinthapp") != std::string::npos);
-                bool isModrinthMetaDir = (lowerPath.find("meta\\java_versions") != std::string::npos ||
-                                          lowerPath.find("meta/java_versions") != std::string::npos ||
-                                          lowerPath.find("meta\\natives") != std::string::npos ||
-                                          lowerPath.find("meta/natives") != std::string::npos);
-                bool isUserPath = (lowerPath.find("\\users\\") != std::string::npos || lowerPath.find("\\appdata\\") != std::string::npos ||
-                                   lowerPath.find("\\temp\\") != std::string::npos || lowerPath.find("\\downloads\\") != std::string::npos ||
-                                   lowerPath.find("\\desktop\\") != std::string::npos || lowerPath.find("\\documents\\") != std::string::npos);
-                bool isMinecraftPath = (lowerPath.find(".minecraft") != std::string::npos || lowerPath.find("curseforge") != std::string::npos ||
-                                        lowerPath.find("prism") != std::string::npos || lowerPath.find("lunar") != std::string::npos ||
-                                        lowerPath.find("feather") != std::string::npos || lowerPath.find("badlion") != std::string::npos);
-                bool isKnownOverlay = (lowerName.find("discordhook") != std::string::npos ||
-                                       lowerName.find("gameoverlayrenderer") != std::string::npos ||
-                                       lowerName.find("graphics-hook") != std::string::npos ||
-                                       lowerName.find("rtsshooks") != std::string::npos ||
-                                       lowerName.find("obs") != std::string::npos ||
-                                       lowerName.find("overwolf") != std::string::npos ||
-                                       lowerName.find("bandicam") != std::string::npos ||
-                                       lowerName.find("medal") != std::string::npos ||
-                                       lowerPath.find("medal") != std::string::npos ||
-                                       lowerName.find("steelseries") != std::string::npos ||
-                                       lowerPath.find("steelseries") != std::string::npos ||
-                                       lowerName.find("outplayed") != std::string::npos ||
-                                       lowerPath.find("outplayed") != std::string::npos ||
-                                       lowerName.find("geforce") != std::string::npos ||
-                                       lowerPath.find("geforce") != std::string::npos ||
-                                       lowerName.find("shadowplay") != std::string::npos ||
-                                       lowerName.find("windhawk") != std::string::npos ||
-                                       lowerPath.find("windhawk") != std::string::npos ||
-                                       lowerName.find("mactype") != std::string::npos ||
-                                       lowerPath.find("mactype") != std::string::npos ||
-                                       lowerName.find("startallback") != std::string::npos ||
-                                       lowerName.find("startisback") != std::string::npos ||
-                                       lowerName.find("translucenttb") != std::string::npos ||
-                                       lowerName.find("wallpaper") != std::string::npos ||
-                                       lowerName.find("powertoys") != std::string::npos ||
-                                       lowerName.find("lghub") != std::string::npos ||
-                                       lowerName.find("rzsynapse") != std::string::npos ||
-                                       lowerName.find("icue") != std::string::npos ||
-                                       lowerName.find("nahimic") != std::string::npos);
-                bool isDriverOrHardware = (lowerName.starts_with("nv") || lowerName.starts_with("amd") ||
-                                           lowerName.starts_with("atig") || lowerName.starts_with("atio") ||
-                                           lowerName.starts_with("ig9") || lowerName.starts_with("igc") ||
-                                           lowerPath.find("nvidia") != std::string::npos ||
-                                           lowerPath.find("amd") != std::string::npos ||
-                                           lowerPath.find("intel") != std::string::npos ||
-                                           lowerPath.find("driverstore") != std::string::npos);
-                bool isSecuritySoftware = (lowerPath.find("crowdstrike") != std::string::npos ||
-                                           lowerPath.find("sentinelone") != std::string::npos ||
-                                           lowerPath.find("windows defender") != std::string::npos ||
-                                           lowerPath.find("kaspersky") != std::string::npos ||
-                                           lowerPath.find("bitdefender") != std::string::npos ||
-                                           lowerPath.find("cylance") != std::string::npos ||
-                                           lowerPath.find("sophos") != std::string::npos);
-
-                bool isUnverifiedThirdParty = !IsWindowsSystemLocation(lowerPath) &&
-                                              !IsJdkOrJreModule(lowerName, lowerPath) &&
-                                              !IsKnownBenignExtractedNative(lowerName, lowerPath) &&
-                                              !isKnownOverlay &&
-                                              !isDriverOrHardware &&
-                                              !isSecuritySoftware &&
-                                              !(isCrtDll && isJreRuntimeDir) &&
-                                              !isModrinthMetaDir;
-
-                if (isUnverifiedThirdParty) {
-                    if (isModrinth) {
-                        Emit("Injected Modrinth DLL",
-                             Severity::Detect,
-                             "Unverified native DLL loaded from Modrinth profile directory: " + path +
-                             ". Legitimate Minecraft mods execute as Java bytecode; native DLLs hidden in Modrinth profiles are injected cheat modules.",
-                             base, path);
-                        Emit("Generic Cheat Injection",
-                             Severity::Detect,
-                             "Native module loaded from Modrinth profile: " + path,
-                             base, path);
-                    } else if (isMinecraftPath) {
-                        Emit("Injected DLL in Game Directory",
-                             Severity::Detect,
-                             "Unverified native DLL loaded from Minecraft directory: " + path +
-                             ". Legitimate Minecraft mods execute as Java bytecode (.jar); native DLLs residing in game/launcher directories are injected cheat modules.",
-                             base, path);
-                        Emit("Generic Cheat Injection",
-                             Severity::Detect,
-                             "Native module loaded from game instance directory: " + path,
-                             base, path);
-                    } else if (lowerPath.find("\\temp\\") != std::string::npos ||
-                               lowerPath.find("\\users\\public\\") != std::string::npos ||
-                               lowerPath.find("\\downloads\\") != std::string::npos ||
-                               lowerPath.find("\\desktop\\") != std::string::npos ||
-                               lowerPath.find("\\documents\\") != std::string::npos ||
-                               lowerPath.find("\\appdata\\") != std::string::npos) {
-                        Emit("Generic Cheat Injection",
-                             Severity::Detect,
-                             "DLL loaded from suspicious user-writable path: " + path,
-                             base, path);
-                    } else {
-                        // DLL resides in Program Files or other administrator location
-                        std::string matchedPattern;
-                        if (ScanModuleMemoryForCheats(process, base, matchedPattern)) {
-                            Emit("Generic Cheat Injection",
-                                 Severity::Detect,
-                                 "Injected native cheat DLL detected in javaw.exe process space: " + path + " (signature: " + matchedPattern + ")",
-                                 base, path);
-                        } else {
-                            summary.notes.push_back("Third-party native DLL in javaw.exe: " + path + " (informational; legitimate application module).");
-                        }
-                    }
+                // Module presence and installation/extraction paths are inventory, not
+                // injection evidence. Do not exempt these modules from the independent
+                // client-marker scan below or the process-memory mapping checks.
+                if (!IsWindowsSystemLocation(lowerPath) &&
+                    !IsJdkOrJreModule(lowerName, lowerPath)) {
+                    RecordNativeModuleObservation(summary, path);
                 }
 
                 // D. In-Memory Module Cheat String Scan for Any Non-System Module
@@ -845,247 +745,78 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                     }
                 }
             } while (Module32NextW(snap, &me));
+            moduleInventoryComplete=GetLastError()==ERROR_NO_MORE_FILES;
         }
         CloseHandle(snap);
     }
+    if(!moduleInventoryComplete)summary.notes.push_back("Module inventory incomplete; absence from this inventory cannot establish an unlisted image.");
 
-    // 2. Thread Win32StartAddress & Dead Thread Execution Analysis
+    // Thread sampling is centralized in RunAdvancedDetections to avoid
+    // duplicate suspensions, stale-context checks, and duplicate verdicts.
+
+    // 3. Bounded native unload history, attributed to this process.
     if (!cancel.load()) {
-        static auto pfnNtQueryInformationThread = reinterpret_cast<NtQueryInformationThread_t>(
-            GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread"));
-
-        if (pfnNtQueryInformationThread) {
-            HANDLE thSnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-            if (thSnap != INVALID_HANDLE_VALUE) {
-                THREADENTRY32 te{};
-                te.dwSize = sizeof(te);
-                if (Thread32First(thSnap, &te)) {
-                    do {
-                        if (te.th32OwnerProcessID == pid) {
-                            HANDLE hThread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-                            if (!hThread) {
-                                hThread = OpenThread(THREAD_QUERY_INFORMATION, FALSE, te.th32ThreadID);
+        auto localNtdll=GetModuleHandleW(L"ntdll.dll");
+        auto query=reinterpret_cast<RtlGetUnloadEventTraceEx_t>(GetProcAddress(localNtdll,"RtlGetUnloadEventTraceEx"));
+        BOOL wow64=FALSE;MODULEINFO localInfo{};uintptr_t remoteNtdll=0;
+        for(const auto& [name,base]:loadedModules)if(ToLowerStr(name)=="ntdll.dll")remoteNtdll=base;
+        bool available=false;
+        if(query&&IsWow64Process(process,&wow64)&&!wow64&&remoteNtdll&&GetModuleInformation(GetCurrentProcess(),localNtdll,&localInfo,sizeof(localInfo))) {
+            PULONG localSize=nullptr,localCount=nullptr;PVOID localTrace=nullptr;
+            query(&localSize,&localCount,&localTrace);
+            const auto localBase=reinterpret_cast<uintptr_t>(localInfo.lpBaseOfDll);
+            auto remoteVariable=[&](const void* address,size_t bytes)->uintptr_t {
+                const auto p=reinterpret_cast<uintptr_t>(address);
+                if(p<localBase||p-localBase>localInfo.SizeOfImage||bytes>localInfo.SizeOfImage-(p-localBase))return 0;
+                return remoteNtdll+(p-localBase);
+            };
+            auto read=[&](uintptr_t address,void* output,size_t bytes) {
+                SIZE_T got=0;return address&&ReadProcessMemory(process,reinterpret_cast<void*>(address),output,bytes,&got)&&got==bytes;
+            };
+            ULONG stride=0,count=0;uintptr_t trace=0;
+            if(read(remoteVariable(localSize,sizeof(stride)),&stride,sizeof(stride))&&
+               read(remoteVariable(localCount,sizeof(count)),&count,sizeof(count))&&
+               read(remoteVariable(localTrace,sizeof(trace)),&trace,sizeof(trace))&&trace&&
+               ValidUnloadTraceDimensions(count,stride,sizeof(RTL_UNLOAD_EVENT_TRACE))) {
+                std::vector<BYTE> buffer(size_t(count)*stride);
+                if(read(trace,buffer.data(),buffer.size())) {
+                    available=true;size_t seen=0,context=0;
+                    FILETIME created{},exit{},kernel{},user{},current{};uint64_t start=0;
+                    if(GetProcessTimes(process,&created,&exit,&kernel,&user))start=(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+                    GetSystemTimeAsFileTime(&current);const uint64_t now=(uint64_t(current.dwHighDateTime)<<32)|current.dwLowDateTime;
+                    std::unordered_set<std::string> records;
+                    for(ULONG i=0;i<count&&!cancel.load();++i) {
+                        RTL_UNLOAD_EVENT_TRACE entry{};memcpy(&entry,buffer.data()+size_t(i)*stride,sizeof(entry));
+                        const auto length=wcsnlen(entry.ImageName,32);
+                        if(!entry.BaseAddress||!entry.SizeOfImage||!length)continue;
+                        const auto name=Utf8FromWChar(entry.ImageName,length),lower=ToLowerStr(name);
+                        const auto base=reinterpret_cast<uintptr_t>(entry.BaseAddress);
+                        if(!records.insert(lower+":"+HexStr(base)+":"+std::to_string(entry.Sequence)).second)continue;
+                        ++seen;
+                        std::string evidence="Target process native loader unload history records '"+name+"' at "+HexStr(base)+
+                            ", size "+std::to_string(entry.SizeOfImage)+", sequence "+std::to_string(entry.Sequence)+
+                            ". PE build timestamp "+HexStr(entry.TimeDateStamp)+" is not an unload time. The bounded loader ring does not cover all manually mapped images.";
+                        if(!SpecificModuleIndicator(lower).empty()) {
+                            Emit("Unloaded module with client-specific name (review)",Severity::Suspicious,evidence+
+                                " The name matches a configured client identifier; names can be spoofed and do not establish self-destruction.",base,name);
+                        } else if(lower.ends_with(".png")||lower.ends_with(".jpg")||lower.ends_with(".jpeg")) {
+                            Emit("Unloaded native image with picture extension (review)",Severity::Suspicious,evidence,base,name);
+                        } else ++context;
+                        for(const auto& record:journalRecords) {
+                            if(UnloadDeletionCandidate(name,record,start,now)) {
+                                Emit("Unloaded module and matching deletion name (review)",Severity::Suspicious,evidence+
+                                    " NTFS also recorded deletion of the exact basename during this process lifetime at "+record.timestampStr+
+                                    ". The unload ring has no full path or unload timestamp, so this does not prove it is the same file or malicious cleanup.",base,name);
+                                break;
                             }
-                            if (!hThread) {
-                                hThread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
-                            }
-                            if (hThread) {
-                                DWORD exitCode = 0;
-                                // ONLY analyze threads that are ACTUALLY active (STILL_ACTIVE)
-                                if (GetExitCodeThread(hThread, &exitCode) && exitCode == STILL_ACTIVE) {
-                                    PVOID startAddr = nullptr;
-                                    if (pfnNtQueryInformationThread(hThread, kThreadQuerySetWin32StartAddress, &startAddr, sizeof(startAddr), nullptr) >= 0 && startAddr) {
-                                        MEMORY_BASIC_INFORMATION mbi{};
-                                        if (VirtualQueryEx(process, startAddr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
-                                            uintptr_t uStart = reinterpret_cast<uintptr_t>(startAddr);
-
-                                            // Condition A: Active thread whose start address was deallocated/freed
-                                            if (mbi.State == MEM_FREE) {
-                                                Emit("Suspicious Unloaded Module",
-                                                     Severity::Detect,
-                                                     "Active thread " + std::to_string(te.th32ThreadID) + " start address " + HexStr(uStart) +
-                                                     " resides in deallocated/freed virtual memory (MEM_FREE). A module was loaded into javaw.exe, created this worker thread, and was subsequently unloaded while leaving the thread active.",
-                                                     uStart);
-                                            } else if (mbi.State == MEM_COMMIT && (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED) &&
-                                                     (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) {
-                                                bool isJvmCodeCache = IsJvmCodeCacheAllocation(process, mbi.AllocationBase);
-                                                if (!isJvmCodeCache) {
-                                                    std::string loc = ResolveDllLocationFromMemory(process, reinterpret_cast<uintptr_t>(mbi.AllocationBase));
-                                                    Emit("Game Process Injection",
-                                                         Severity::Detect,
-                                                         "Active thread " + std::to_string(te.th32ThreadID) + " start address " + HexStr(uStart) +
-                                                         " is located in unbacked private memory (Manual Map / Shellcode injection). Location: " + loc,
-                                                         uStart, loc);
-                                                    Emit("Generic Cheat Injection",
-                                                         Severity::Detect,
-                                                         "Process thread initialized inside unbacked executable allocation " + HexStr(uStart) + " without backing DLL file. Location: " + loc,
-                                                         uStart, loc);
-                                                    Emit("Injected DLL: Execution thread running in unbacked private memory (Manual Map / In-Memory DLL)",
-                                                         Severity::Detect,
-                                                         "Active thread " + std::to_string(te.th32ThreadID) + " start address " + HexStr(uStart) +
-                                                         " points into unbacked private memory (" + (mbi.Type == MEM_PRIVATE ? "MEM_PRIVATE" : "MEM_MAPPED") +
-                                                         ", Protect: " + HexStr(mbi.Protect) + "). Injector converted DLL into raw bytes and spawned thread directly. Injected module: " + loc,
-                                                         uStart, loc);
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // Condition B: Thread Context (RIP & Stack Return Addresses) Check
-                                    // Catches thread hijacking (SetThreadContext) where Win32StartAddress looks clean (e.g. jvm.dll)
-                                    // but thread Rip is executing inside unbacked private memory / manual-mapped DLL.
-                                    if (pid != GetCurrentProcessId()) {
-                                        DWORD prevSuspend = SuspendThread(hThread);
-                                        if (prevSuspend != static_cast<DWORD>(-1)) {
-                                            CONTEXT ctx{};
-                                            ctx.ContextFlags = CONTEXT_CONTROL;
-                                            if (GetThreadContext(hThread, &ctx)) {
-#if defined(_M_X64) || defined(__x86_64__)
-                                                uintptr_t rip = ctx.Rip;
-                                                uintptr_t rsp = ctx.Rsp;
-                                                if (rip > 0x10000 && rip < 0x7FFFFFFFFFFF) {
-                                                    MEMORY_BASIC_INFORMATION ripMbi{};
-                                                    if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(rip), &ripMbi, sizeof(ripMbi)) == sizeof(ripMbi)) {
-                                                        if (ripMbi.State == MEM_FREE) {
-                                                            Emit("Suspicious Unloaded Module",
-                                                                 Severity::Detect,
-                                                                 "Active thread " + std::to_string(te.th32ThreadID) + " instruction pointer RIP (" + HexStr(rip) +
-                                                                 ") is inside deallocated memory (MEM_FREE). Injected code was executed and unmapped.",
-                                                                 rip);
-                                                        } else if (ripMbi.State == MEM_COMMIT && (ripMbi.Type == MEM_PRIVATE || ripMbi.Type == MEM_MAPPED) &&
-                                                                   (ripMbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) {
-                                                            bool isJvmCodeCache = IsJvmCodeCacheAllocation(process, ripMbi.AllocationBase);
-                                                            if (!isJvmCodeCache) {
-                                                                std::string loc = ResolveDllLocationFromMemory(process, reinterpret_cast<uintptr_t>(ripMbi.AllocationBase));
-                                                                Emit("Thread Hijacking / Unbacked Execution (RIP)",
-                                                                     Severity::Detect,
-                                                                     "Active thread " + std::to_string(te.th32ThreadID) + " instruction pointer RIP (" + HexStr(rip) +
-                                                                     ") is executing in unbacked private memory outside JVM CodeCache (Thread Hijacking / Manual Map). Location: " + loc,
-                                                                     rip, loc);
-                                                                Emit("Generic Cheat Injection",
-                                                                     Severity::Detect,
-                                                                     "Thread hijacked to execute unbacked shellcode or manual-mapped DLL at " + HexStr(rip) + ". Location: " + loc,
-                                                                     rip, loc);
-                                                            }
-                                                        }
-                                                    }
-                                                }
-
-                                                if (rsp > 0x10000 && rsp < 0x7FFFFFFFFFFF) {
-                                                    uintptr_t stackFrames[16] = {0};
-                                                    SIZE_T sbr = 0;
-                                                    if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(rsp), stackFrames, sizeof(stackFrames), &sbr) && sbr >= sizeof(uintptr_t)) {
-                                                        size_t numFrames = sbr / sizeof(uintptr_t);
-                                                        for (size_t f = 0; f < numFrames; ++f) {
-                                                            uintptr_t framePtr = stackFrames[f];
-                                                            if (framePtr < 0x10000 || framePtr >= 0x7FFFFFFFFFFF) continue;
-                                                            MEMORY_BASIC_INFORMATION fMbi{};
-                                                            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(framePtr), &fMbi, sizeof(fMbi)) == sizeof(fMbi)) {
-                                                                if (fMbi.State == MEM_COMMIT && (fMbi.Type == MEM_PRIVATE || fMbi.Type == MEM_MAPPED) &&
-                                                                    (fMbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))) {
-                                                                    bool isJvmCodeCache = IsJvmCodeCacheAllocation(process, fMbi.AllocationBase);
-                                                                    if (!isJvmCodeCache) {
-                                                                        std::string loc = ResolveDllLocationFromMemory(process, reinterpret_cast<uintptr_t>(fMbi.AllocationBase));
-                                                                        Emit("Injected Execution Frame on Thread Call Stack",
-                                                                             Severity::Detect,
-                                                                             "Active thread " + std::to_string(te.th32ThreadID) + " call stack frame (" + HexStr(framePtr) +
-                                                                             ") returns into unbacked private memory outside JVM CodeCache. Location: " + loc,
-                                                                             framePtr, loc);
-                                                                        Emit("Generic Cheat Injection",
-                                                                             Severity::Detect,
-                                                                             "Thread call stack contains return address into unbacked manual-mapped DLL: " + HexStr(framePtr) + ". Location: " + loc,
-                                                                             framePtr, loc);
-                                                                        break;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-#endif
-                                            }
-                                            ResumeThread(hThread);
-                                        }
-                                    }
-                                }
-                                CloseHandle(hThread);
-                            }
-                        }
-                    } while (Thread32Next(thSnap, &te));
-                }
-                CloseHandle(thSnap);
-            }
-        }
-    }
-
-    // 3. NT Loader Historical Unload Trace (RtlpUnloadEventTrace / LdrpUnloadedModuleList)
-    if (!cancel.load()) {
-        static auto pfnRtlGetUnloadEventTraceEx = reinterpret_cast<RtlGetUnloadEventTraceEx_t>(
-            GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetUnloadEventTraceEx"));
-
-        if (pfnRtlGetUnloadEventTraceEx) {
-            PULONG pElSize = nullptr;
-            PULONG pElCount = nullptr;
-            PVOID pTraceBuf = nullptr;
-            pfnRtlGetUnloadEventTraceEx(&pElSize, &pElCount, &pTraceBuf);
-
-            if (pElSize && pElCount && pTraceBuf) {
-                ULONG elementSize = 0;
-                ULONG elementCount = 0;
-                PVOID remoteTraceBuf = nullptr;
-                SIZE_T br = 0;
-
-                if (ReadProcessMemory(process, pElSize, &elementSize, sizeof(elementSize), &br) &&
-                    ReadProcessMemory(process, pElCount, &elementCount, sizeof(elementCount), &br) &&
-                    ReadProcessMemory(process, pTraceBuf, &remoteTraceBuf, sizeof(remoteTraceBuf), &br) &&
-                    remoteTraceBuf != nullptr && elementCount > 0 && elementCount <= 512 && elementSize >= sizeof(RTL_UNLOAD_EVENT_TRACE)) {
-
-                    std::vector<BYTE> traceBuffer(elementCount * elementSize);
-                    if (ReadProcessMemory(process, remoteTraceBuf, traceBuffer.data(), traceBuffer.size(), &br)) {
-                        size_t unloadsFound = 0;
-
-                        for (ULONG i = 0; i < elementCount && !cancel.load(); ++i) {
-                            auto* entry = reinterpret_cast<RTL_UNLOAD_EVENT_TRACE*>(traceBuffer.data() + i * elementSize);
-                            if (entry->BaseAddress != nullptr && entry->ImageName[0] != L'\0') {
-                                std::string imageName = Utf8FromWChar(entry->ImageName, wcsnlen(entry->ImageName, 32));
-                                std::string lowerImage = ToLowerStr(imageName);
-                                uintptr_t unloadedBase = reinterpret_cast<uintptr_t>(entry->BaseAddress);
-                                unloadsFound++;
-
-                                // Whitelist standard Windows, graphics, audio, and Java runtime DLLs
-                                bool isKnownSystemOrDriver = IsKnownSystemOrDriverDll(lowerImage);
-                                bool hasCheatPattern = HasCheatNamingPattern(lowerImage);
-
-                                std::string evidence = "NT Loader internal unload event trace (LdrpUnloadedModuleList) recorded module '" +
-                                                       imageName + "' unloaded from base " + HexStr(unloadedBase) +
-                                                       " (Image size: " + std::to_string(entry->SizeOfImage) +
-                                                       " bytes, CheckSum: " + HexStr(entry->CheckSum) +
-                                                       ", TimeDateStamp: " + HexStr(entry->TimeDateStamp) + ").";
-
-                                // Flag any third-party non-system module unloaded from Minecraft javaw.exe
-                                if (!isKnownSystemOrDriver && !IsKnownBenignExtractedNative(lowerImage, "") && !IsJdkOrJreModule(lowerImage, "")) {
-                                    if (hasCheatPattern) {
-                                        Emit("Self-Destructed Cheat DLL (Unloaded)",
-                                             Severity::Detect,
-                                             evidence + " Module matched cheat signature pattern.",
-                                             unloadedBase, imageName);
-                                    }
-                                    Emit("Suspicious Unloaded Module",
-                                         Severity::Detect,
-                                         evidence + (hasCheatPattern ? " Module matched cheat signature pattern." :
-                                                     " Non-system third-party module was dynamically loaded and subsequently unloaded from Minecraft javaw.exe process."),
-                                         unloadedBase, imageName);
-                                }
-
-                                if (lowerImage.ends_with(".png") || lowerImage.ends_with(".jpg") || lowerImage.ends_with(".jpeg")) {
-                                    Emit("Disguised DLL Injection (.png/.image)",
-                                         Severity::Detect,
-                                         evidence + " Module was loaded and unloaded with image file extension (.png/.image).",
-                                         unloadedBase, imageName);
-                                }
-
-                                // Correlate with USN Change Journal deleted files
-                                for (const auto& rec : journalRecords) {
-                                    std::string lowerRec = ToLowerStr(rec.fileName);
-                                    if (lowerRec.find(lowerImage) != std::string::npos || lowerImage.find(lowerRec) != std::string::npos) {
-                                        Emit("Suspicious Unloaded Module",
-                                             Severity::Detect,
-                                             evidence + " Furthermore, NTFS USN Change Journal recorded file deletion of '" + rec.fileName +
-                                             "' at " + rec.timestampStr + " (Journal-correlated DLL Unload).", unloadedBase, rec.fileName);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        if (unloadsFound > 0) {
-                            summary.notes.push_back("NT Loader Unload Trace: evaluated " + std::to_string(unloadsFound) +
-                                                  " historical module unload events in javaw.exe process.");
                         }
                     }
+                    summary.notes.push_back("Native unload history: "+std::to_string(seen)+" records read, "+std::to_string(context)+
+                        " ordinary unloads retained as context only. Unloading alone is normal application behavior; truncated names are not joined to deletions.");
                 }
             }
         }
+        if(!available)summary.notes.push_back("Native unload history unavailable, empty, unsupported architecture, or malformed; unload coverage incomplete.");
     }
 
     // 4. Dangling Function Detour Hooks
@@ -1257,7 +988,7 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
         bool isExecutable = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
 
         if (isCommitted && mbi.Type == MEM_IMAGE && base == allocBase) {
-            if (pebModuleBases.find(base) == pebModuleBases.end()) {
+            if (moduleInventoryComplete && pebModuleBases.find(base) == pebModuleBases.end()) {
                 char headerBuf[512] = {0};
                 SIZE_T br = 0;
                 if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base), headerBuf, sizeof(headerBuf), &br) && br >= 64) {
@@ -1268,46 +999,31 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                         if (GetMappedFileNameA(process, reinterpret_cast<LPVOID>(base), modPath, sizeof(modPath)) > 0) {
                             diskPath = ToLowerStr(modPath);
                         }
-                        bool isKnownBenignDiskImage = false;
-                        if (!diskPath.empty()) {
-                            if (diskPath.find("\\windows\\") != std::string::npos ||
-                                diskPath.find("\\winnt\\") != std::string::npos ||
-                                diskPath.find("\\system32\\") != std::string::npos ||
-                                diskPath.find("\\syswow64\\") != std::string::npos ||
-                                diskPath.find("\\program files") != std::string::npos ||
-                                diskPath.find("java") != std::string::npos ||
-                                diskPath.find("zulu") != std::string::npos ||
-                                diskPath.find("adoptium") != std::string::npos ||
-                                diskPath.find("corretto") != std::string::npos ||
-                                diskPath.find("medal") != std::string::npos ||
-                                diskPath.find("discord") != std::string::npos ||
-                                diskPath.find("obs") != std::string::npos ||
-                                diskPath.find("driver") != std::string::npos ||
-                                diskPath.find("nvidia") != std::string::npos ||
-                                diskPath.find("amd") != std::string::npos ||
-                                diskPath.find("intel") != std::string::npos ||
-                                diskPath.ends_with(".mui")) {
-                                isKnownBenignDiskImage = true;
+                        // Path substrings and absent cheat strings cannot establish trust.
+                        // Recheck the mapping before reporting an inventory discrepancy.
+                        MEMORY_BASIC_INFORMATION verify{};
+                        IMAGE_DOS_HEADER secondHeader{}; SIZE_T secondRead{};
+                        if (VirtualQueryEx(process, reinterpret_cast<void*>(base), &verify, sizeof(verify)) == sizeof(verify) &&
+                            verify.State == MEM_COMMIT && verify.Type == MEM_IMAGE &&
+                            reinterpret_cast<uintptr_t>(verify.AllocationBase) == base &&
+                            ReadProcessMemory(process, reinterpret_cast<void*>(base), &secondHeader, sizeof(secondHeader), &secondRead) &&
+                            secondRead == sizeof(secondHeader) && secondHeader.e_magic == IMAGE_DOS_SIGNATURE) {
+                            std::string resolvedLoc = diskPath.empty() ? "Mapped image @ " + HexStr(base) : DevicePathToDrivePath(diskPath);
+                            bool executableImage=false;
+                            uintptr_t probe=base;
+                            for(size_t n=0;n<128&&!cancel.load();++n) {
+                                MEMORY_BASIC_INFORMATION page{};
+                                if(VirtualQueryEx(process,reinterpret_cast<void*>(probe),&page,sizeof(page))!=sizeof(page)||
+                                   reinterpret_cast<uintptr_t>(page.AllocationBase)!=base)break;
+                                if(page.State==MEM_COMMIT&&page.Type==MEM_IMAGE&&!(page.Protect&(PAGE_GUARD|PAGE_NOACCESS))&&
+                                   (page.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))) {
+                                    executableImage=true;break;
+                                }
+                                const auto next=reinterpret_cast<uintptr_t>(page.BaseAddress)+page.RegionSize;
+                                if(next<=probe)break;
+                                probe=next;
                             }
-                        }
-                        if (!isKnownBenignDiskImage) {
-                            bool hasCheatSig = HasCheatNamingPattern(diskPath);
-                            std::string matchedPattern;
-                            if (!hasCheatSig) {
-                                hasCheatSig = ScanModuleMemoryForCheats(process, base, matchedPattern);
-                            }
-                            if (hasCheatSig) {
-                                std::string resolvedLoc = !diskPath.empty() ? DevicePathToDrivePath(diskPath) : ResolveDllLocationFromMemory(process, base);
-                                Emit("Generic ManualMap Injection",
-                                     Severity::Detect,
-                                     "Committed MEM_IMAGE section at " + HexStr(base) + " (size " + std::to_string(size) +
-                                     " bytes) is active in virtual memory but completely unlinked from PEB InLoadOrderModuleList (Ghost Module). Location: " + resolvedLoc,
-                                     base, resolvedLoc);
-                                Emit("Generic Cheat Injection",
-                                     Severity::Detect,
-                                     "Unlinked PEB module found at " + HexStr(base) + " attempting stealth execution (" + resolvedLoc + ").",
-                                     base, resolvedLoc);
-                            }
+                            RecordUnlistedImage(summary,base,resolvedLoc,executableImage,true);
                         }
                     }
                 }
@@ -1552,10 +1268,13 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                             }
 
                             if (!currentlyLoaded) {
-                                Emit("Suspicious Unloaded Module",
-                                     Severity::Detect,
-                                     "Process heap holds residual file path for unloaded cheat module '" + candidate + "'.",
-                                     base + start, candidate);
+                                if(!SpecificModuleIndicator(lowerCand).empty()) {
+                                    Emit("Client-specific DLL path retained in memory (review)",Severity::Suspicious,
+                                        "Process memory contains '"+candidate+"', which matches a configured client identifier and is absent from the loaded-module snapshot. A retained path does not establish that the DLL was ever loaded or self-destructed.",base+start,candidate);
+                                } else {
+                                    RecordContextObservation(summary,"DLL path retained in memory but not in the module snapshot: "+candidate+
+                                        ". A string alone is not an unload event");
+                                }
                             }
                         }
                         pos += 4;
@@ -1569,107 +1288,78 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
         addr = next;
     }
 
-    // 6. Module Stomping Detection
-    for (const auto& [modName, modBase] : loadedModules) {
-        if (cancel.load()) break;
-
-        std::string lowerName = ToLowerStr(modName);
-        if (lowerName == "ntdll.dll" || lowerName == "kernel32.dll" || lowerName == "kernelbase.dll") {
-            continue;
-        }
-
-        char modPath[MAX_PATH] = {0};
-        if (!GetModuleFileNameExA(process, reinterpret_cast<HMODULE>(modBase), modPath, sizeof(modPath))) {
-            continue;
-        }
-
-        std::ifstream file(modPath, std::ios::binary);
-        if (!file) continue;
-
-        IMAGE_DOS_HEADER diskDos{};
-        file.read(reinterpret_cast<char*>(&diskDos), sizeof(diskDos));
-        if (diskDos.e_magic != IMAGE_DOS_SIGNATURE) continue;
-
-        file.seekg(diskDos.e_lfanew);
-        IMAGE_NT_HEADERS diskNt{};
-        file.read(reinterpret_cast<char*>(&diskNt), sizeof(diskNt));
-        if (diskNt.Signature != IMAGE_NT_SIGNATURE) continue;
-
-        IMAGE_SECTION_HEADER sec{};
-        bool foundText = false;
-        for (WORD i = 0; i < diskNt.FileHeader.NumberOfSections; ++i) {
-            file.read(reinterpret_cast<char*>(&sec), sizeof(sec));
-            if (strncmp(reinterpret_cast<const char*>(sec.Name), ".text", 5) == 0) {
-                foundText = true;
-                break;
+    // 6. Relocation-aware, bounded image code comparison. Neither writable
+    // permissions nor a private working-set page proves external modification.
+    const auto imageDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(4);
+    size_t imageBytes=0,imageCompared=0,imageSkipped=0,imageChanged=0;
+    bool imageLimited=false;
+    for(const auto& [modName,modBase]:loadedModules){
+        if(cancel.load())break;
+        if(imageBytes>=16*1024*1024||std::chrono::steady_clock::now()>=imageDeadline){imageLimited=true;break;}
+        wchar_t modPath[32768]{};
+        if(!GetModuleFileNameExW(process,reinterpret_cast<HMODULE>(modBase),modPath,32768)){++imageSkipped;continue;}
+        std::ifstream file(std::filesystem::path(modPath),std::ios::binary|std::ios::ate);
+        if(!file){++imageSkipped;continue;}
+        const auto length=file.tellg();
+        if(length<=0||length>64*1024*1024){++imageSkipped;continue;}
+        std::vector<unsigned char> bytes(static_cast<size_t>(length));file.seekg(0);
+        if(!file.read(reinterpret_cast<char*>(bytes.data()),bytes.size())){++imageSkipped;continue;}
+        auto plan=PlanImageCode(std::move(bytes),modBase);
+        if(!plan.error.empty()){++imageSkipped;continue;}
+        imageSkipped+=plan.writableCodeSections;
+        IMAGE_NT_HEADERS64 live{};SIZE_T got{};
+        if(modBase>UINTPTR_MAX-plan.ntOffset||!ReadProcessMemory(process,reinterpret_cast<void*>(modBase+plan.ntOffset),&live,sizeof(live),&got)||got!=sizeof(live)||
+           live.Signature!=plan.nt.Signature||live.FileHeader.TimeDateStamp!=plan.nt.FileHeader.TimeDateStamp||
+           live.FileHeader.Machine!=plan.nt.FileHeader.Machine||live.OptionalHeader.SizeOfImage!=plan.nt.OptionalHeader.SizeOfImage||
+           live.OptionalHeader.CheckSum!=plan.nt.OptionalHeader.CheckSum){++imageSkipped;continue;}
+        size_t moduleBytes=0,stableChunks=0,changedBytes=0;uintptr_t firstChanged=0;
+        bool substantial=false,moduleLimited=false;
+        size_t totalPages=0;
+        for(const auto& range:plan.ranges)totalPages+=(range.size+4095ull)/4096;
+        const auto sampledPages=ImageSamplePages(totalPages,256);
+        if(sampledPages.size()<totalPages)imageLimited=true;
+        size_t pageBase=0,sampleIndex=0;
+        for(const auto& range:plan.ranges){
+            const size_t rangePages=(range.size+4095ull)/4096;
+            while(sampleIndex<sampledPages.size()&&sampledPages[sampleIndex]<pageBase+rangePages){
+                const size_t offset=(sampledPages[sampleIndex++]-pageBase)*4096;
+                if(cancel.load()||imageBytes>=16*1024*1024||moduleBytes>=1024*1024||std::chrono::steady_clock::now()>=imageDeadline){imageLimited=true;moduleLimited=true;break;}
+                const size_t count=std::min<size_t>(4096,range.size-offset);const uint32_t rva=range.rva+uint32_t(offset);
+                imageBytes+=count;moduleBytes+=count;
+                if(ImageChunkHasLoaderSlots(plan,rva,count)||modBase>UINTPTR_MAX-rva){++imageSkipped;continue;}
+                MEMORY_BASIC_INFORMATION m{};const auto address=modBase+rva;
+                if(VirtualQueryEx(process,reinterpret_cast<void*>(address),&m,sizeof(m))!=sizeof(m)||m.Type!=MEM_IMAGE||m.State!=MEM_COMMIT||
+                   reinterpret_cast<uintptr_t>(m.AllocationBase)!=modBase||(m.Protect&(PAGE_GUARD|PAGE_NOACCESS))||
+                   !(m.Protect&(PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY))||
+                   address<reinterpret_cast<uintptr_t>(m.BaseAddress)||count>m.RegionSize-(address-reinterpret_cast<uintptr_t>(m.BaseAddress))){++imageSkipped;continue;}
+                std::vector<unsigned char> actual(count),again(count);got=0;
+                if(!ReadProcessMemory(process,reinterpret_cast<void*>(address),actual.data(),count,&got)||got!=count){++imageSkipped;continue;}
+                ++imageCompared;
+                const auto different=ImageCodeDifferences(std::span(plan.expected).subspan(range.raw+offset,count),actual);
+                if(!different)continue;
+                if(imageBytes>16*1024*1024-count||std::chrono::steady_clock::now()>=imageDeadline){imageLimited=true;moduleLimited=true;break;}
+                imageBytes+=count; // Confirmation reads also consume the global budget.
+                if(!ReadProcessMemory(process,reinterpret_cast<void*>(address),again.data(),count,&got)||got!=count||again!=actual){++imageSkipped;continue;}
+                if(!firstChanged)firstChanged=address;
+                ++stableChunks;changedBytes+=different;
+                substantial|=SubstantialImageCodeChange(different,count);
             }
+            pageBase+=rangePages;
+            if(moduleLimited||cancel.load())break;
         }
-
-        if (foundText && sec.SizeOfRawData >= 512) {
-            MEMORY_BASIC_INFORMATION secMbi{};
-            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(modBase + sec.VirtualAddress), &secMbi, sizeof(secMbi)) == sizeof(secMbi)) {
-                if ((secMbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0) {
-                    Emit("Module Stomping (RWX Section)",
-                         Severity::Detect,
-                         "Module '" + modName + "' .text code section at " + HexStr(modBase + sec.VirtualAddress) +
-                         " has writable protection (" + HexStr(secMbi.Protect) +
-                         "). Clean DLL code sections are mapped PAGE_EXECUTE_READ (0x20). Writable permissions indicate module stomping or in-memory code patching.",
-                         modBase, modPath);
-                    Emit("Generic ManualMap Injection",
-                         Severity::Detect,
-                         "Module stomping: Module '" + modName + "' code section tampered with writable permissions.",
-                         modBase, modPath);
-                }
-            }
-
-            std::vector<BYTE> diskCode(std::min<DWORD>(sec.SizeOfRawData, 512));
-            file.seekg(sec.PointerToRawData);
-            file.read(reinterpret_cast<char*>(diskCode.data()), diskCode.size());
-
-            std::vector<BYTE> memCode(diskCode.size(), 0);
-            SIZE_T br = 0;
-            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(modBase + sec.VirtualAddress), memCode.data(), memCode.size(), &br) && br == memCode.size()) {
-                size_t diffCount = 0;
-                bool hasPatchOpcode = false;
-                for (size_t b = 0; b < 64 && b < memCode.size(); ++b) {
-                    if (diskCode[b] != memCode[b]) {
-                        diffCount++;
-                        BYTE m = memCode[b];
-                        if (m == 0xE9 || m == 0xEB || m == 0xC3 || m == 0x90 || m == 0xCC) hasPatchOpcode = true;
-                        if (b + 1 < memCode.size() && m == 0xFF && memCode[b + 1] == 0x25) hasPatchOpcode = true;
-                    }
-                }
-
-                if (diffCount > 32) {
-                    Emit("Generic ManualMap Injection",
-                         Severity::Detect,
-                         "Module '" + modName + "' .text code section in memory at " + HexStr(modBase + sec.VirtualAddress) +
-                         " differs substantially from clean disk image (" + std::to_string(diffCount) +
-                         "/64 initial bytes modified). The module was overwritten/stomped by injected cheat code.",
-                         modBase, modPath);
-                } else if (hasPatchOpcode || diffCount > 16) {
-                    Emit("Inline Memory Patch / Code Tampering",
-                         Severity::Detect,
-                         "Module '" + modName + "' .text code section at " + HexStr(modBase + sec.VirtualAddress) +
-                         " contains inline opcode modifications (" + std::to_string(diffCount) +
-                         " bytes altered from disk binary). In-memory patch, hook, or anti-cheat bypass.",
-                         modBase + sec.VirtualAddress, modPath);
-                }
-
-                PSAPI_WORKING_SET_EX_INFORMATION wsInfo{};
-                wsInfo.VirtualAddress = reinterpret_cast<PVOID>(modBase + sec.VirtualAddress);
-                if (QueryWorkingSetEx(process, &wsInfo, sizeof(wsInfo)) && wsInfo.VirtualAttributes.Valid) {
-                    if (!wsInfo.VirtualAttributes.Shared) {
-                        Emit("Inline Memory Patch / Code Tampering (Copy-On-Write)",
-                             Severity::Detect,
-                             "Module '" + modName + "' executable code page at " + HexStr(modBase + sec.VirtualAddress) +
-                             " has been modified in memory (Copy-On-Write private page in image section). Out-of-process WriteProcessMemory or inline detour hook detected.",
-                             modBase + sec.VirtualAddress, modPath);
-                    }
-                }
-            }
+        if(stableChunks){
+            ++imageChanged;
+            Emit(substantial?"Substantial image code difference (review)":"Small image code difference (review)",Severity::Suspicious,
+                "Module '"+modName+"' differs from its current disk image in "+std::to_string(changedBytes)+
+                " bytes across "+std::to_string(stableChunks)+" sampled chunks after standard x64 relocation normalization. Two reads agree for each reported chunk; image header identity fields match. "
+                "Small changes are retained for review, not attributed to an injector. This is not an attested clean baseline. Legitimate instrumentation, updates, or custom loaders remain possible.",
+                firstChanged,Utf8FromWChar(modPath,wcslen(modPath)));
         }
     }
+    summary.notes.push_back("Image code comparison: "+std::to_string(imageCompared)+" chunks compared; "+std::to_string(imageChanged)+
+        " modules with stable changes; "+std::to_string(imageSkipped)+" unsupported/unavailable observations. Samples span each module's code extent. Limits: 1 MB per module, 16 MB total, 4 seconds; writable code, dynamic/hybrid relocations and loader-owned slots excluded.");
+    if(imageSkipped)summary.notes.push_back("Image integrity coverage incomplete: some code could not be compared to a supported baseline.");
+    if(imageLimited||cancel.load())summary.notes.push_back("Image code comparison reached a limit or cancellation; coverage incomplete.");
 
     // 7. Window Procedure Detour Hook Inspection (GWLP_WNDPROC)
     if (!cancel.load() && pid != GetCurrentProcessId()) {

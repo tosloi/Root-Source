@@ -35,6 +35,8 @@ int main(int argc,char** argv) {
         if(d.fileHash.size()!=64)throw std::runtime_error("Missing SHA256");
     }
     for(const auto& n:summary.notes) {
+        if(n.find("Possible obfuscation: dense short-name pattern")!=std::string::npos)obf=true;
+        if(n.find("Java agent capability in manifest")!=std::string::npos)manifest=true;
         if(n.find("Unreadable mod archive")!=std::string::npos)bad=true;
         if(n.find("Informational mod string: AimAssist")!=std::string::npos)match=true;
         if(n.find("!inside.jar")!=std::string::npos)nested=true;
@@ -205,10 +207,13 @@ int main(int argc,char** argv) {
         bool foundWaverly = false;
         bool foundMojang = false;
         for (const auto& d : wSummary.detections) {
-            if (d.message == "Detected triggerbot combat logic" && d.evidence.find("ClientHandler") != std::string::npos) {
+            if(d.message=="Detected triggerbot combat logic")throw std::runtime_error("API names promoted to a cheat finding");
+        }
+        for (const auto& note : wSummary.notes) {
+            if (note.find("Combat API references")!=std::string::npos && note.find("ClientHandler") != std::string::npos) {
                 foundWaverly = true;
             }
-            if (d.message == "Detected triggerbot combat logic" && d.evidence.find("CombatHelper") != std::string::npos) {
+            if (note.find("Combat API references")!=std::string::npos && note.find("CombatHelper") != std::string::npos) {
                 foundMojang = true;
             }
         }

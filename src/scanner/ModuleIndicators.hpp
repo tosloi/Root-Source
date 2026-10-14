@@ -2,6 +2,10 @@
 #include <string_view>
 
 namespace scanner {
+inline std::string_view ModuleFilename(std::string_view path) {
+    const auto at=path.find_last_of("/\\");
+    return at==std::string_view::npos?path:path.substr(at+1);
+}
 // Generic words and authentication-library names are not client identities.
 // Match complete identifiers so exports such as reauthenticate cannot match eauth.
 inline std::string_view SpecificModuleIndicator(std::string_view lowerBytes) {

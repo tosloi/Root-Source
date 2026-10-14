@@ -1,5 +1,7 @@
 # Build outputs and binaries
 build/
+build-local/
+build-ninja/
 bin/
 obj/
 release/
@@ -16,6 +18,10 @@ report-preview.html
 scratch/
 backups/
 outputs/
+output/
+ONLY SOURCE/
+green_clicker_project/
+green_clicker_project (1)/
 prototype/
 
 # Python scripts and cache
@@ -29,3 +35,12 @@ __pycache__/
 # Session files
 *session*.exe
 PRIVATE_SESSION*.json
+
+# The Discord bot is separate from this scanner repository.
+root-discord/
+
+# Local sample material, disassembly, captures and analysis dependencies.
+analysis/**
+!analysis/doomsday/
+!analysis/doomsday/*.py
+!analysis/doomsday/ANALYSIS.md

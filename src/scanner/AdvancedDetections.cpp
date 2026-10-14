@@ -1,6 +1,9 @@
 #include "scanner/ContextObservations.hpp"
 #include "scanner/AdvancedDetections.hpp"
 #include "scanner/DllForensics.hpp"
+#include "scanner/RemoteExports.hpp"
+#include "scanner/ThreadSnapshot.hpp"
+#include "scanner/MappingChecks.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -556,6 +559,12 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     if (!process) return;
 
     const auto modules = GetProcessModuleExtents(pid);
+    size_t unresolvedExports=0;
+    auto targetExport=[&](const char* moduleName,const char* functionName){
+        const auto address=RemoteExportChain(process,modules,moduleName,functionName);
+        if(!address)++unresolvedExports;
+        return address;
+    };
     std::unordered_set<std::string> registeredTitles;
 
     auto EmitDetection = [&](const std::string& title, Severity sev, const std::string& evidence, uintptr_t addr = 0, const std::string& file = "") {
@@ -584,13 +593,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     for (const auto& target : kHookTargets) {
         if (cancel.load()) break;
 
-        HMODULE hMod = GetModuleHandleA(target.moduleName);
-        if (!hMod) continue;
-
-        FARPROC proc = GetProcAddress(hMod, target.functionName);
-        if (!proc) continue;
-
-        uintptr_t funcAddr = reinterpret_cast<uintptr_t>(proc);
+        const uintptr_t funcAddr=targetExport(target.moduleName,target.functionName);
+        if(!funcAddr)continue;
         uintptr_t destAddr = 0;
         std::string hookType;
 
@@ -661,11 +665,9 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                     if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(funcAddr), &pageMbi, sizeof(pageMbi)) == sizeof(pageMbi)) {
                         if (pageMbi.Type == MEM_PRIVATE || (pageMbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_READWRITE))) {
                             std::string hookTarget = std::string(target.moduleName) + "!" + target.functionName;
-                            EmitDetection("Dormant / Tampered Function Page (Copy-on-Write Hook Residue)", Severity::Detect,
-                                          "Function '" + std::string(target.functionName) + "' in " + target.moduleName +
-                                          " at " + HexStr(funcAddr) + " has unshared Copy-on-Write page status (Shared=0, Protect=" +
-                                          HexStr(pageMbi.Protect) + "). Code page was modified in-process to install hooks and restored/concealed to evade point-in-time scanning.",
-                                          funcAddr, hookTarget);
+                            RecordContextObservation(summary,"Function page "+hookTarget+" at "+HexStr(funcAddr)+
+                                " is private in the working set with protection "+HexStr(pageMbi.Protect)+
+                                ". This does not establish a previous hook, restoration, or an external writer");
                         }
                     }
                 }
@@ -695,15 +697,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
     for (const auto& tt : kTelemetryTargets) {
         if (cancel.load()) break;
-        HMODULE hMod = GetModuleHandleA(tt.moduleName);
-        if (!hMod) {
-            hMod = LoadLibraryA(tt.moduleName);
-            if (!hMod) continue;
-        }
-        FARPROC proc = GetProcAddress(hMod, tt.functionName);
-        if (!proc) continue;
-
-        uintptr_t funcAddr = reinterpret_cast<uintptr_t>(proc);
+        const uintptr_t funcAddr=targetExport(tt.moduleName,tt.functionName);
+        if(!funcAddr)continue;
         BYTE code[8] = {0};
         SIZE_T br = 0;
         if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(funcAddr), code, sizeof(code), &br) && br >= 4) {
@@ -736,6 +731,10 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     }
 
     // =========================================================================
+    // Missing, forwarded, or unreadable exports must not look like clean checks.
+    if(unresolvedExports)summary.notes.push_back("Hook inspection: "+std::to_string(unresolvedExports)+
+        " target exports absent, unreadable, or unresolved within the bounded forwarder chain; these checks were unavailable. No local-process addresses were substituted.");
+
     // 1c. Process Creation Mitigation Policy (BlockDLLs) & PPID Spoofing Checks
     // =========================================================================
     PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY sigPolicy{};
@@ -924,139 +923,40 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
         return scanner::IsJvmCodeCacheRegion(process, allocBase);
     };
 
-    if (NtQIT) {
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            THREADENTRY32 te{};
-            te.dwSize = sizeof(te);
-            if (Thread32First(snap, &te)) {
-                do {
-                    if (te.th32OwnerProcessID == pid) {
-                        HANDLE hThread = OpenThread(THREAD_QUERY_INFORMATION | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID);
-                        if (hThread) {
-                            // 3a. Thread creation start address check
-                            PVOID startAddr = nullptr;
-                            ULONG retLen = 0;
-                            if (NtQIT(hThread, 9 /* ThreadQuerySetWin32StartAddress */, &startAddr, sizeof(startAddr), &retLen) == 0 && startAddr) {
-                                MEMORY_BASIC_INFORMATION tmbi{};
-                                if (VirtualQueryEx(process, startAddr, &tmbi, sizeof(tmbi)) == sizeof(tmbi)) {
-                                    bool isUnbacked = (tmbi.Type == MEM_PRIVATE || tmbi.Type == MEM_MAPPED);
-                                    bool isExecutable = (tmbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-                                    if (isUnbacked && isExecutable && !IsAddressInAnyModule(reinterpret_cast<uintptr_t>(startAddr), modules)) {
-                                        bool isJvmJit = IsJvmCodeCacheRegion(tmbi.AllocationBase);
-                                        if (!isJvmJit) {
-                                            std::string resolvedLoc = ResolveDllLocationFromMemory(process, reinterpret_cast<uintptr_t>(tmbi.AllocationBase));
-                                            EmitDetection("Thread Start Address in Unbacked Memory", Severity::Detect,
-                                                          "Thread ID " + std::to_string(te.th32ThreadID) + " start address " + HexStr(reinterpret_cast<uintptr_t>(startAddr)) +
-                                                          " resides in unbacked executable memory (MEM_PRIVATE). Fileless mapper thread creation detected.",
-                                                          reinterpret_cast<uintptr_t>(startAddr), resolvedLoc);
-                                            EmitDetection("Game Process Injection", Severity::Detect,
-                                                          "Thread created in unbacked executable memory allocation.",
-                                                          reinterpret_cast<uintptr_t>(startAddr), resolvedLoc);
-                                            EmitDetection("Generic Cheat Injection", Severity::Detect,
-                                                          "Thread created in unbacked executable memory allocation.",
-                                                          reinterpret_cast<uintptr_t>(startAddr), resolvedLoc);
-                                            EmitDetection("Generic Cheat A", Severity::Detect,
-                                                          "Injected thread context detected in game process space.",
-                                                          reinterpret_cast<uintptr_t>(startAddr), resolvedLoc);
-                                            EmitDetection("Generic Cheat C", Severity::Detect,
-                                                          "Confirmed external code injection into game instance.",
-                                                          reinterpret_cast<uintptr_t>(startAddr), resolvedLoc);
-                                        }
-                                    }
-                                }
-                            }
-
-                            // 3b. Active instruction pointer (RIP), call stack frames & hardware debug registers
-                            CONTEXT ctx{};
-                            ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
-                            if (GetThreadContext(hThread, &ctx)) {
-                                // Check for Hardware Breakpoints (DR0-DR3 / VEH Detour Hooking)
-                                if (ctx.Dr0 != 0 || ctx.Dr1 != 0 || ctx.Dr2 != 0 || ctx.Dr3 != 0) {
-                                    std::string drList;
-                                    if (ctx.Dr0) drList += "DR0=" + HexStr(ctx.Dr0) + " ";
-                                    if (ctx.Dr1) drList += "DR1=" + HexStr(ctx.Dr1) + " ";
-                                    if (ctx.Dr2) drList += "DR2=" + HexStr(ctx.Dr2) + " ";
-                                    if (ctx.Dr3) drList += "DR3=" + HexStr(ctx.Dr3) + " ";
-                                    EmitDetection("Hardware Breakpoint Hooking (DR0-DR3 / VEH Detour)", Severity::Detect,
-                                                  "Thread ID " + std::to_string(te.th32ThreadID) + " has active hardware debug registers (" +
-                                                  drList + "). Hardware breakpoints combined with Vectored Exception Handlers allow cheats to intercept execution without modifying memory bytes.",
-                                                  ctx.Dr0 ? ctx.Dr0 : ctx.Dr1);
-                                }
-
-                                uintptr_t rip = ctx.Rip;
-                                if (rip > 0x10000 && rip < 0x7FFFFFFFFFFF && !IsAddressInAnyModule(rip, modules)) {
-                                    MEMORY_BASIC_INFORMATION rmbi{};
-                                    if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(rip), &rmbi, sizeof(rmbi)) == sizeof(rmbi)) {
-                                        bool isUnbacked = (rmbi.Type == MEM_PRIVATE || rmbi.Type == MEM_MAPPED);
-                                        bool isExecutable = (rmbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-                                        if (isUnbacked && isExecutable) {
-                                            bool isJvmJit = IsJvmCodeCacheRegion(rmbi.AllocationBase);
-                                            if (!isJvmJit) {
-                                                std::string resolvedLoc = ResolveDllLocationFromMemory(process, reinterpret_cast<uintptr_t>(rmbi.AllocationBase));
-                                                EmitDetection("Active Thread Execution in Unbacked Memory (RIP)", Severity::Detect,
-                                                              "Thread ID " + std::to_string(te.th32ThreadID) + " instruction pointer (" + HexStr(rip) +
-                                                              ") is executing in unbacked private memory (MEM_PRIVATE). Hijacked thread or manual-mapped code detected.",
-                                                              rip, resolvedLoc);
-                                                EmitDetection("Game Process Injection", Severity::Detect,
-                                                              "Active thread executing in unbacked private memory.", rip, resolvedLoc);
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 3c. Inspect call stack return addresses (RSP)
-                                uintptr_t stackFrames[64] = {0};
-                                SIZE_T sbr = 0;
-                                if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(ctx.Rsp), stackFrames, sizeof(stackFrames), &sbr) && sbr >= sizeof(uintptr_t)) {
-                                    size_t numPtrs = sbr / sizeof(uintptr_t);
-                                    for (size_t k = 0; k < numPtrs; ++k) {
-                                        uintptr_t framePtr = stackFrames[k];
-                                        if (framePtr > 0x10000 && framePtr < 0x7FFFFFFFFFFF && !IsAddressInAnyModule(framePtr, modules)) {
-                                            MEMORY_BASIC_INFORMATION fmbi{};
-                                            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(framePtr), &fmbi, sizeof(fmbi)) == sizeof(fmbi)) {
-                                                bool isUnbacked = (fmbi.Type == MEM_PRIVATE || fmbi.Type == MEM_MAPPED);
-                                                bool isExecutable = (fmbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
-                                                if (isUnbacked && isExecutable) {
-                                                    bool isJvmJit = IsJvmCodeCacheRegion(fmbi.AllocationBase);
-                                                    if (!isJvmJit) {
-                                                        std::string resolvedLoc = ResolveDllLocationFromMemory(process, reinterpret_cast<uintptr_t>(fmbi.AllocationBase));
-                                                        EmitDetection("Thread Call Stack Execution in Unbacked Memory", Severity::Detect,
-                                                                      "Thread ID " + std::to_string(te.th32ThreadID) + " call stack return address (" + HexStr(framePtr) +
-                                                                      ") points into unbacked executable memory (MEM_PRIVATE). Manual-mapped injection call frame detected.",
-                                                                      framePtr, resolvedLoc);
-                                                        EmitDetection("Game Process Injection", Severity::Detect,
-                                                                      "Unbacked call stack return address in game thread.", framePtr, resolvedLoc);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                // 3d. Check thread description for HotSpot "Attach Listener"
-                                using GetThreadDescription_t = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-                                static auto pfnGetThreadDesc = reinterpret_cast<GetThreadDescription_t>(
-                                    GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetThreadDescription"));
-                                if (pfnGetThreadDesc) {
-                                    PWSTR threadDesc = nullptr;
-                                    if (SUCCEEDED(pfnGetThreadDesc(hThread, &threadDesc)) && threadDesc) {
-                                        std::wstring wDesc(threadDesc);
-                                        LocalFree(threadDesc);
-                                        if (wDesc == L"Attach Listener") {
-                                            summary.notes.push_back("HotSpot Attach Listener thread active in javaw.exe (PID " + std::to_string(pid) + ")");
-                                        }
-                                    }
-                                }
-                            }
-                            CloseHandle(hThread);
-                        }
-                    }
-                } while (Thread32Next(snap, &te));
-            }
+    if(NtQIT&&!cancel.load()){
+        const auto threadMappings=CaptureMappedImages(process,cancel);
+        for(const auto& note:threadMappings.notes)summary.notes.push_back("Thread correlation: "+note);
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+        size_t inspected=0,unavailable=0;bool limited=false;
+        HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+        if(snap!=INVALID_HANDLE_VALUE){
+            THREADENTRY32 te{};te.dwSize=sizeof(te);
+            if(Thread32First(snap,&te))do{
+                if(cancel.load()||inspected>=256||std::chrono::steady_clock::now()>=deadline){limited=true;break;}
+                if(te.th32OwnerProcessID!=pid)continue;
+                ++inspected;
+                HANDLE thread=OpenThread(THREAD_QUERY_INFORMATION|THREAD_GET_CONTEXT|THREAD_SUSPEND_RESUME,FALSE,te.th32ThreadID);
+                if(!thread)thread=OpenThread(THREAD_QUERY_INFORMATION,FALSE,te.th32ThreadID);
+                if(!thread){++unavailable;continue;}
+                if(GetProcessIdOfThread(thread)!=pid){CloseHandle(thread);++unavailable;continue;}
+                PVOID start{};
+                if(NtQIT(thread,9,&start,sizeof(start),nullptr)>=0&&start)
+                    RecordThreadMemoryObservation(process,te.th32ThreadID,reinterpret_cast<uintptr_t>(start),ThreadObservationKind::Start,threadMappings,summary);
+                CONTEXT context{};context.ContextFlags=CONTEXT_CONTROL|CONTEXT_DEBUG_REGISTERS;
+                const auto capture=CaptureThreadSnapshot(thread,pid,context);
+                CloseHandle(thread);
+                if(capture==ContextCapture::ResumeFailed){summary.notes.push_back("Thread snapshot resume failed; stopping further thread sampling. TID "+std::to_string(te.th32ThreadID));limited=true;break;}
+                if(capture!=ContextCapture::Success){++unavailable;continue;}
+                RecordThreadMemoryObservation(process,te.th32ThreadID,context.Rip,ThreadObservationKind::Instruction,threadMappings,summary);
+                if(HasEnabledHardwareBreakpoint(context))RecordContextObservation(summary,"Thread "+std::to_string(te.th32ThreadID)+" has a DR7-enabled hardware breakpoint. Debugger use is possible; no VEH or cheat conclusion is established");
+                uintptr_t words[16]{};SIZE_T read{};
+                if(ReadProcessMemory(process,reinterpret_cast<void*>(context.Rsp),words,sizeof(words),&read))
+                    for(size_t i=0;i<read/sizeof(uintptr_t);++i)RecordThreadMemoryObservation(process,te.th32ThreadID,words[i],ThreadObservationKind::StackWord,threadMappings,summary);
+            }while(Thread32Next(snap,&te));
             CloseHandle(snap);
-        }
+        }else{++unavailable;}
+        summary.notes.push_back("Thread correlation inspected "+std::to_string(inspected)+" threads; "+std::to_string(unavailable)+" context captures unavailable. Raw stack words are context only, not unwound frames.");
+        if(limited)summary.notes.push_back("Thread correlation reached its time/count limit or stopped early; coverage incomplete.");
     }
 
     // 3e. JVM Attach API IPC Sockets & Pipes (.java_pid<pid> / javatool)
@@ -1065,17 +965,14 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
         if (GetTempPathW(MAX_PATH, tempPath) > 0) {
             std::wstring attachSocket = std::wstring(tempPath) + L".java_pid" + std::to_wstring(pid);
             if (GetFileAttributesW(attachSocket.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                EmitDetection("JVM Attach API Socket (.java_pid)", Severity::Detect,
-                              "Java Attach API IPC file '.java_pid" + std::to_string(pid) + "' detected in temp directory (" +
-                              Utf8FromWChar(attachSocket.c_str(), attachSocket.size()) +
-                              "). Confirms dynamic agent attachment into target JVM.", 0);
+                RecordContextObservation(summary,"JVM attach endpoint exists: " + Utf8FromWChar(attachSocket.c_str(), attachSocket.size()) +
+                              ". Endpoint presence does not establish an agent attachment");
             }
         }
         std::wstring pipePath = L"\\\\.\\pipe\\javatool" + std::to_wstring(pid);
         if (WaitNamedPipeW(pipePath.c_str(), 0) != 0 || GetLastError() == ERROR_SEM_TIMEOUT || GetLastError() == ERROR_PIPE_BUSY) {
-            EmitDetection("JVM Attach API Pipe (javatool)", Severity::Detect,
-                          "Java Attach API named pipe '" + Utf8FromWChar(pipePath.c_str(), pipePath.size()) +
-                          "' is active. Confirms dynamic agent attachment into target JVM.", 0);
+            RecordContextObservation(summary,"JVM attach pipe is available: " + Utf8FromWChar(pipePath.c_str(), pipePath.size()) +
+                          ". Endpoint presence does not establish an agent attachment");
         }
     }
 
@@ -1931,40 +1828,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                             " to peer PID "+std::to_string(peer.pid)+" on port "+std::to_string(ParsePort(peer.localPort))+
                             " ("+peerPath+"). Both endpoints match; socket ownership does not identify a loaded DLL or payload");
 
-                        std::string lowerPeerPath = ToLowerStr(peerPath);
-                        bool isCheatPeer = (lowerPeerPath.find("vape") != std::string::npos ||
-                                            lowerPeerPath.find("drip") != std::string::npos ||
-                                            lowerPeerPath.find("slinky") != std::string::npos ||
-                                            lowerPeerPath.find("kura") != std::string::npos ||
-                                            lowerPeerPath.find("inject") != std::string::npos ||
-                                            lowerPeerPath.find("cheat") != std::string::npos ||
-                                            lowerPeerPath.find("stager") != std::string::npos ||
-                                            lowerPeerPath.find("bloom") != std::string::npos);
-                        const auto peerPort = ParsePort(target.remotePort);
-                        const bool isDotNetLocalhostChain =
-                            (lowerPeerPath.ends_with("\\msbuild.exe") || lowerPeerPath.ends_with("/msbuild.exe")) &&
-                            peerPort == 27311;
-                        bool isTempPeer = (lowerPeerPath.find("\\temp\\") != std::string::npos ||
-                                           lowerPeerPath.find("\\appdata\\local\\temp") != std::string::npos);
-
-                        if (isCheatPeer) {
-                            EmitDetection("Active Localhost Stager Connection to Cheat Process", Severity::Detect,
-                                          "Minecraft process (PID " + std::to_string(pid) + ") has an active loopback connection with known cheat process (PID " +
-                                          std::to_string(peer.pid) + ", '" + peerPath + "'). Localhost server/client IPC used for payload injection and control.",
-                                          0, peerPath);
-                            EmitDetection("Generic Cheat Injection", Severity::Detect,
-                                          "Active localhost IPC to cheat process: " + peerPath, 0, peerPath);
-                        } else if (isDotNetLocalhostChain) {
-                            EmitDetection(".NET localhost PNG stager chain (review)", Severity::Suspicious,
-                                          "Selected Java PID " + std::to_string(pid) + " has an active loopback connection on port 27311 to MSBuild.exe (PID " +
-                                          std::to_string(peer.pid) + ", '" + peerPath + "'). This combination is consistent with a .NET localhost builder/stager, but the connection alone does not prove that a DLL was injected.",
-                                          0, peerPath);
-                        } else if (isTempPeer) {
-                            EmitDetection("Active Localhost Connection to Temporary Executable", Severity::Suspicious,
-                                          "Minecraft process (PID " + std::to_string(pid) + ") has an active loopback connection with executable running from Temp directory (PID " +
-                                          std::to_string(peer.pid) + ", '" + peerPath + "'). External stagers commonly spin up ephemeral localhost servers to inject payloads.",
-                                          0, peerPath);
-                        }
+                        // Names, ports and installation paths do not establish injection. The exact socket observation above remains context.
                         break;
                     }
                 }

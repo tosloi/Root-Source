@@ -9,6 +9,10 @@
 #include "scanner/SystemForensics.hpp"
 #include "scanner/DllForensics.hpp"
 #include "scanner/RemoteThreadChecks.hpp"
+#include "scanner/MappingChecks.hpp"
+#include "scanner/RuntimeJars.hpp"
+#include "scanner/KnownClientEvidence.hpp"
+#include "scanner/NativeLoaderEvidence.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -547,7 +551,9 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
     }
 
     m_stage.store(Stage::Preparing);
+    const auto initialJars=DiscoverOpenJars(process,m_cancel);
     const auto initialModules=SnapshotModules(pid);
+    const auto initialMappings=CaptureMappedImages(process,m_cancel);
     CpuInfo cpu = DetectCpuInfo();
     ScanConfig config = OptimizeScanConfig(cpu);
 
@@ -745,6 +751,10 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
         size_t index;
         while((index=nextRegion.fetch_add(1))<regions.size() && !m_cancel.load()) {
             const auto& region=regions[index];
+            MEMORY_BASIC_INFORMATION nativePage{};
+            const bool nativeCandidate=VirtualQueryEx(process,reinterpret_cast<void*>(region.baseAddress),&nativePage,sizeof(nativePage))==sizeof(nativePage)&&
+                nativePage.State==MEM_COMMIT&&nativePage.Type==MEM_PRIVATE&&
+                (nativePage.Protect&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY));
             uintptr_t position=region.baseAddress;
             size_t remaining=region.size;
             std::string tail;
@@ -758,6 +768,19 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
                 if(actual) {
                     std::string input=tail; input.append(buffer.data(),actual);
                     const uintptr_t inputBase=position-tail.size();
+                    if(nativeCandidate) {
+                        const auto& code=ObservedNativeLoaderCode();size_t offset=0;
+                        while((offset=input.find(code,offset))!=std::string::npos) {
+                            uintptr_t allocation{};
+                            if(offset+code.size()>tail.size()&&VerifyObservedNativeLoader(process,inputBase+offset,allocation)) {
+                                Detection d;d.message="Native loader matching observed Doomsday injection (review)";
+                                d.severity=Severity::Suspicious;d.hits=1;d.address=inputBase+offset;d.baseAddress=allocation;
+                                d.evidence="Private executable memory matches 256 native-code bytes and 64 allocation-prefix bytes at the same relative offset observed during the controlled Doomsday injection test. Both byte sequences were reread twice and page identity/protection rechecked. This is native-code evidence, independent of client-name strings. The controlled test observed a new thread starting at this code address; this scan alone does not establish a current thread, external writer or general coverage of other versions. Shared loader code may occur in other software; review required.";
+                                localSummary.detections.push_back(std::move(d));
+                            }
+                            ++offset;
+                        }
+                    }
                     matcher.Search(input,tail.size(),[&](int id,size_t offset) {
                         const std::string& orig = compiled[id].original;
                         if (orig.find("dream") != std::string::npos || orig.find("Dream") != std::string::npos) {
@@ -775,7 +798,7 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
                         RegisterDetection(localSummary,compiled[id].original,
                             compiled[id].severity,inputBase+offset,region.baseAddress);
                     });
-                    tail=input.substr(input.size()-std::min(input.size(),matcher.maxLength-1));
+                    tail=input.substr(input.size()-std::min(input.size(),std::max(matcher.maxLength-1,ObservedNativeLoaderCode().size()-1)));
                     advance=actual;readBytes.fetch_add(actual);
                     pageMode=!ok;
                 } else if(!pageMode && requested>pageRemaining) {
@@ -851,7 +874,7 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
         if(!m_cancel.load()) {
             m_progress.store(.87f);
             m_stage.store(Stage::Mods);
-            try { ScanMods(cmdLine,finalSummary,m_cancel,process); }
+            try { ScanMods(cmdLine,finalSummary,m_cancel,process,&initialJars); }
             catch(const std::exception&) { finalSummary.notes.push_back("Mod inspection interrupted by an analysis error; coverage is incomplete."); }
         }
     }
@@ -891,12 +914,14 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
             RunDllForensics(process, pid, journalRes.records, finalSummary, m_cancel);
             CheckRemoteThreadEvents(process, pid, finalSummary, m_cancel);
             CheckProcessAccessEvents(process, pid, finalSummary, m_cancel);
+            CheckInjectionChainEvents(process, pid, finalSummary, m_cancel);
         }
     }
     if(!m_cancel.load()) {
         m_stage.store(Stage::Fileless); m_progress.store(.96f);
         CheckFilelessEvents(finalSummary,m_cancel);
     }
+    ReviewMappedImages(process,initialMappings,finalSummary,m_cancel);
     m_stage.store(Stage::Services);
     std::vector<std::string> serviceIssues = CheckWindowsServices();
     for (const auto& issue : serviceIssues) {
@@ -908,11 +933,13 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
     finalSummary.bytesSkipped=skippedBytes.load();
     finalSummary.signatureCount=compiled.size();
     if(skippedBytes.load()) finalSummary.notes.push_back("Some memory pages were unreadable; results cover only bytes successfully read.");
+    finalSummary.notes.push_back("Coverage limits: this scan samples a running process and existing logs. Activity between snapshots, existing-thread execution, and memory-only Java classes may not leave recoverable evidence. No findings does not certify the absence of injection.");
     finalSummary.notes.push_back("User-supplied string matches require review; common method names can occur in legitimate mods. Stored hit addresses are capped at 256 per rule per worker; counts include all occurrences.");
     if(m_cancel.load()) m_lastError="Scan cancelled before completion.";
     else if(!readBytes.load()) m_lastError="No process memory could be read.";
     else if(WaitForSingleObject(process,0)==WAIT_OBJECT_0) m_lastError="Minecraft exited before the scan completed.";
     // Unqualified user strings are observations, never cheat findings on their own.
+    for(auto& detection:finalSummary.detections)RetainKnownClientMemoryObservation(detection);
     std::set<std::string> genericMatches;
     std::erase_if(finalSummary.detections,[&](const Detection& detection) {
         if(detection.sourceFile.empty() && kYellowLookup.contains(detection.message)) {

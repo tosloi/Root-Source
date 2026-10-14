@@ -1,0 +1,15 @@
+# Mapping and unload update — 2026-10-09
+
+Added an early capture of page-aligned PE layouts in private/mapped committed memory. It validates x64 headers/section bounds and actual executable/readable section-start permissions, and searches beyond the first 64 KB of a region. It inventories executable allocations first, avoiding ordinary Java data heaps and prioritizing readable header pages over code pages. Zero-prefix cases require three coherent named PE section records with corroborating committed pages. Ordinary function prologues, zeroed JVM code caches and read-only PE file buffers are insufficient for this new check. Uniform RWX layouts are supported.
+
+Early observations remain in scanner-owned state until the final comparison. A previously observed suspicious layout whose address is free in two consecutive queries is reported as **Suspicious executable mapping removed during scan (review)**. Unreadable pages, changes to metadata, and target termination are distinct outcomes, not proof of cleanup. Process ID and creation time must match. This detects observed transitions while Root is running; it cannot recover bytes removed before capture or prove intent. Checks do not execute fixture bytes, write to Java memory, or suspend its threads.
+
+Native loader unload history now has bounded sizes, exact-length reads, architecture checks, and ntdll-relative variable addresses. Generic third-party unloads no longer automatically imply a self-destructed cheat. Client-specific names and native images with picture extensions are review indicators. Deletion correlation requires an exact untruncated basename, an actual delete record, and a timestamp within the selected process lifetime. Matching names do not establish identical full paths. The loader's PE timestamp is explicitly labeled as a build timestamp, not an unload time. Retained heap paths no longer claim an unload happened.
+
+Limits: capture inspects at most 32,768 page candidates (128 MB of 4 KB reads), three seconds and 128 matched layouts; only page-aligned header candidates and x64 structured layouts are supported. Section validation checks section starts rather than every byte or page. Loader history is a bounded ring and may omit manual maps. There is no always-on monitor, new driver, or recovery of erased historical evidence.
+
+Validation: MappingTests passed 25 checks using inert in-process fixtures: deep-region PE, cleared-prefix section layout, RWX layout, malformed metadata, ordinary stubs, read-only buffers, unavailable memory, release during scan, PID lifetime mismatch, unload buffer limits, exact deletion matching and cancellation. Existing JournalTests, JournalProgressTests, ContextTests and InjectionTests are also required. No supplied real-world mapper/cleanup sample was available, so that client's coverage remains unverified.
+
+References:
+- [Microsoft RtlGetUnloadEventTraceEx](https://learn.microsoft.com/en-us/windows/win32/devnotes/rtlgetunloadeventtraceex)
+- [Microsoft VirtualQueryEx semantics](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex)

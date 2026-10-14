@@ -1,4 +1,6 @@
 #include "scanner/ModScanner.hpp"
+#include "scanner/RuntimeJars.hpp"
+#include "scanner/KnownClientEvidence.hpp"
 #include "scanner/SignatureMatcher.hpp"
 #include "scanner/UserSignatures.hpp"
 #include "scanner/ObfuscatorMarkers.hpp"
@@ -32,7 +34,8 @@ std::string Sha256(const std::string& data) {
     const char* digits="0123456789abcdef";std::string hash;
     for(auto c:digest){hash+=digits[c>>4];hash+=digits[c&15];}return hash;
 }
-struct ClassInfo { std::vector<std::string> strings,names; };
+struct MethodReference { std::string owner,name,descriptor; };
+struct ClassInfo { std::vector<std::string> strings,names; std::vector<MethodReference> methods; };
 ClassInfo ParseClass(const std::string& bytes) {
     size_t offset=0;
     auto read=[&](size_t n)->uint32_t {
@@ -42,16 +45,30 @@ ClassInfo ParseClass(const std::string& bytes) {
     auto skip=[&](size_t n){if(n>bytes.size()-offset)throw std::runtime_error("Truncated class");offset+=n;};
     if(read(4)!=0xCAFEBABE)throw std::runtime_error("Invalid class magic");
     skip(4);auto count=read(2);std::vector<std::string> pool(count);ClassInfo info;
+    struct Constant { uint32_t tag{},first{},second{}; };
+    std::vector<Constant> constants(count);
     for(uint32_t i=1;i<count;++i) {
         auto tag=read(1);
+        constants[i].tag=tag;
         switch(tag) {
             case 1: {auto n=read(2);if(n>bytes.size()-offset)throw std::runtime_error("Invalid UTF8 length");pool[i]=bytes.substr(offset,n);info.strings.push_back(pool[i]);skip(n);break;}
-            case 3:case 4:case 9:case 10:case 11:case 12:case 17:case 18:skip(4);break;
+            case 9:case 10:case 11:case 12:constants[i].first=read(2);constants[i].second=read(2);break;
+            case 3:case 4:case 17:case 18:skip(4);break;
             case 5:case 6:skip(8);++i;break;
-            case 7:case 8:case 16:case 19:case 20:skip(2);break;
+            case 7:constants[i].first=read(2);break;
+            case 8:case 16:case 19:case 20:skip(2);break;
             case 15:skip(3);break;
             default:throw std::runtime_error("Unsupported class constant");
         }
+    }
+    auto entry=[&](uint32_t index,uint32_t tag)->const Constant& {
+        if(!index||index>=count||constants[index].tag!=tag)throw std::runtime_error("Invalid method reference");
+        return constants[index];
+    };
+    for(const auto& c:constants)if(c.tag==10||c.tag==11) {
+        const auto& owner=entry(c.first,7);const auto& nt=entry(c.second,12);
+        entry(owner.first,1);entry(nt.first,1);entry(nt.second,1);
+        info.methods.push_back({pool[owner.first],pool[nt.first],pool[nt.second]});
     }
     skip(6);skip(read(2)*2);
     auto attributes=[&]{auto n=read(2);while(n--){skip(2);auto length=read(4);skip(length);}};
@@ -80,6 +97,17 @@ struct Analyzer {
         matcher.Build();
     }
     void Finding(const std::string& file,const std::string& message,const std::string& evidence,Severity severity,const std::string& hash) {
+        // These features exist in vanilla Minecraft, launchers and ordinary libraries.
+        // Keep inspection coverage without turning capability/naming into accusations.
+        if(message=="Detected aim assist rotation logic"||message=="Detected triggerbot combat logic"||
+           message=="Java agent capability in manifest"||message=="Possible obfuscation: dense short-name pattern"||
+           message=="Secondary code loading capability (review)") {
+            summary.notes.push_back("Context only (not a cheat finding): "+file+" | "+
+                (message=="Detected aim assist rotation logic" ? "Rotation API references" :
+                 message=="Detected triggerbot combat logic" ? "Combat API references" : message)+
+                " | "+evidence+" These features alone do not establish cheating.");
+            return;
+        }
         Detection d;d.message=message;d.evidence=evidence;d.sourceFile=file;d.severity=severity;d.hits=1;
         d.fileHash=hash;summary.detections.push_back(std::move(d));
     }
@@ -97,6 +125,11 @@ struct Analyzer {
         }
         ++archives;
         const auto hash=Sha256(data);
+        if(IsSuppliedDoomsdayArchive(hash))
+            Finding(path,"Supplied Doomsday archive identified (SHA-256)",
+                "Archive bytes exactly match the sample supplied as Doomsday (SHA-256 "+hash+
+                "). This identifies the archive, not successful injection or execution in the selected game. Review archive provenance and runtime evidence.",
+                Severity::Suspicious,hash);
         size_t memberCount=0,shortMembers=0,classCount=0,shortClasses=0;
         std::string shortEvidence;
         std::map<int,std::string> matches;
@@ -391,6 +424,30 @@ struct Analyzer {
                 }
 
                 bool network=false;std::set<std::string> classValues(info.strings.begin(),info.strings.end());
+                // Structural constant-pool method references, not text matches. This is
+                // capability evidence only: dependencies/plugins also load extra code.
+                bool urlLoader=false,loadClass=false,byteLoader=false,byteSource=false;
+                std::string loaderEvidence;
+                for(const auto& ref:info.methods) {
+                    const bool url=ref.owner=="java/net/URLClassLoader" &&
+                        (ref.name=="<init>"||ref.name=="newInstance"||ref.name=="addURL");
+                    const bool load=(ref.owner=="java/net/URLClassLoader"||ref.owner=="java/lang/ClassLoader") && ref.name=="loadClass";
+                    const bool define=(ref.owner=="java/lang/ClassLoader"||ref.owner=="java/lang/invoke/MethodHandles$Lookup"||
+                        ref.owner=="sun/misc/Unsafe"||ref.owner=="jdk/internal/misc/Unsafe") &&
+                        (ref.name=="defineClass"||ref.name=="defineHiddenClass"||ref.name=="defineAnonymousClass");
+                    const bool source=(ref.owner=="java/net/URL"&&ref.name=="openStream")||
+                        (ref.owner=="java/nio/file/Files"&&ref.name=="readAllBytes")||
+                        (ref.owner=="java/util/jar/JarFile"&&ref.name=="getInputStream")||
+                        (ref.owner=="java/util/zip/ZipInputStream"&&ref.name=="getNextEntry");
+                    urlLoader|=url;loadClass|=load;byteLoader|=define;byteSource|=source;
+                    if((url||load||define||source)&&loaderEvidence.size()<1500)
+                        loaderEvidence+=ref.owner+"."+ref.name+ref.descriptor+"; ";
+                }
+                if(capabilityFindings<128&&((urlLoader&&loadClass)||(byteLoader&&byteSource))) {
+                    ++capabilityFindings;
+                    Finding(path,"Secondary code loading capability (review)","Class "+name+" references "+loaderEvidence+
+                        "Static references can identify a loader even after a secondary JAR closes. They do not prove execution, identify the loaded payload, or confirm cheating.",Severity::Suspicious,hash);
+                }
 
                 // 6. AimAssist AST capability heuristic (including mouse GCD and changeLookDirection)
                 bool hasDirectLook = classValues.contains("method_5872") || classValues.contains("changeLookDirection") ||
@@ -799,9 +856,19 @@ std::vector<std::filesystem::path> DiscoverModPaths(const std::string& commandLi
 
     return {found.begin(),found.end()};
 }
-void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::atomic<bool>& cancel,HANDLE process) {
+void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::atomic<bool>& cancel,HANDLE process,const RuntimeJarInventory* earlier) {
     auto paths=DiscoverModPaths(commandLine,process);
-    summary.notes.push_back("Mod scope: instance mods directories from explicit gameDir arguments and live JVM memory-mapped JARs.");
+    const auto runtime=DiscoverOpenJars(process,cancel);
+    paths.insert(paths.end(),runtime.paths.begin(),runtime.paths.end());
+    summary.notes.insert(summary.notes.end(),runtime.notes.begin(),runtime.notes.end());
+    if(earlier) {
+        if(runtime.created && earlier->pid==runtime.pid && earlier->created==runtime.created) {
+            paths.insert(paths.end(),earlier->paths.begin(),earlier->paths.end());
+            summary.notes.insert(summary.notes.end(),earlier->notes.begin(),earlier->notes.end());
+            summary.notes.push_back("Retained "+std::to_string(earlier->paths.size())+" archive paths from the scan-start snapshot of this process. Files are reopened now and may have changed; a retained path does not establish current loading.");
+        } else summary.notes.push_back("Earlier runtime archive inventory rejected: process identity unavailable or mismatched.");
+    }
+    summary.notes.push_back("Mod scope: instance mods directories, live JVM memory-mapped JARs, and open archive handles in the selected process. Already-closed and memory-only payloads may be unavailable; loader capabilities are review evidence, not confirmed cheats.");
     if(paths.empty()){summary.notes.push_back("Mod paths could not be resolved from Java launch arguments or active process; mod inspection was not completed.");return;}
     Analyzer analyzer(summary,cancel);
     std::set<std::filesystem::path> seen;
