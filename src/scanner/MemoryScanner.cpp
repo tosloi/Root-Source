@@ -13,6 +13,11 @@
 #include "scanner/RuntimeJars.hpp"
 #include "scanner/KnownClientEvidence.hpp"
 #include "scanner/NativeLoaderEvidence.hpp"
+#include "scanner/JvmReview.hpp"
+#include "scanner/CallbackRouteChecks.hpp"
+#include "scanner/JvmLaunchInputs.hpp"
+#include "scanner/MainImageChecks.hpp"
+#include "scanner/NativeThreadEntries.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -839,42 +844,14 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
     {
         m_stage.store(Stage::Jvm);
         std::string cmdLine = ReadJvmCommandLine(process);
-        if (!cmdLine.empty()) {
-            std::string cmdLineLower = cmdLine;
-            for (auto& c : cmdLineLower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-            for (const auto& sig : kJVMInjectionDetections) {
-                std::string sigLower = ToLower(sig);
-                if (cmdLineLower.find(sigLower) != std::string::npos) {
-                    if (sigLower.starts_with("-xbootclasspath") || sigLower.starts_with("-djava.system.class.loader") || sigLower.starts_with("--patch-module")) {
-                        RegisterDetection(finalSummary, "JVM Command-Line Hijack: " + sig + " (Runtime class substitution / classloader redirect)", Severity::Detect, 0, 0);
-                        continue;
-                    }
-                    static const char* const kLegitAgents[] = {
-                        "authlib-injector", "fabric-loader", "curseforge", "prism",
-                        "modrinth", "lunar", "feather", "badlion", "intellij",
-                        "jbr", "visualvm", "overwolf", "byte-buddy", "lombok",
-                        "appinsights", "launcher", "optifine"
-                    };
-                    bool isLegit = false;
-                    for (const auto* legit : kLegitAgents) {
-                        if (cmdLineLower.find(legit) != std::string::npos) {
-                            isLegit = true; break;
-                        }
-                    }
-
-                    if (isLegit) {
-                        finalSummary.notes.push_back("Java agent option present: " + sig + " (recognized legitimate launcher/development tool).");
-                    } else {
-                        RegisterDetection(finalSummary, "Java agent option present: " + sig + " (may be legitimate)", Severity::Warning, 0, 0);
-                    }
-                }
-            }
-        } else finalSummary.notes.push_back("Java launch settings unavailable; this check was not completed.");
+        if(cmdLine.empty()) finalSummary.notes.push_back("Java launch settings unavailable; startup review incomplete.");
+        ReviewJvmRuntime(process,cmdLine,finalSummary,m_cancel);
+        const auto launchInputs=CollectJvmLaunchInputs(process,cmdLine,m_cancel);
+        finalSummary.notes.insert(finalSummary.notes.end(),launchInputs.notes.begin(),launchInputs.notes.end());
         if(!m_cancel.load()) {
             m_progress.store(.87f);
             m_stage.store(Stage::Mods);
-            try { ScanMods(cmdLine,finalSummary,m_cancel,process,&initialJars); }
+            try { ScanMods(cmdLine,finalSummary,m_cancel,process,&initialJars,&launchInputs.archives); }
             catch(const std::exception&) { finalSummary.notes.push_back("Mod inspection interrupted by an analysis error; coverage is incomplete."); }
         }
     }
@@ -922,6 +899,10 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
         CheckFilelessEvents(finalSummary,m_cancel);
     }
     ReviewMappedImages(process,initialMappings,finalSummary,m_cancel);
+    if(!m_cancel.load())ReviewCallbackRoutes(process,finalSummary,m_cancel);
+    if(!m_cancel.load())ReviewMainImageIdentity(process,finalSummary,m_cancel);
+    if(!m_cancel.load())ReviewNativeThreadEntries(process,finalSummary,m_cancel);
+    if(!m_cancel.load()) ReviewSupportingHistory(finalSummary,m_cancel);
     m_stage.store(Stage::Services);
     std::vector<std::string> serviceIssues = CheckWindowsServices();
     for (const auto& issue : serviceIssues) {

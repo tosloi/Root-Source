@@ -73,6 +73,16 @@ int main(int argc,char** argv) {
             f.write(content.data(), content.size());
         }
 
+        // A common library filename must not suppress the same static marker.
+        {
+            std::ofstream f(mockModrinth / "natives" / "lwjgl.dll", std::ios::binary);
+            f << "MZdriplite_hook_native";
+        }
+        // Ordinary capabilities and a client-looking filename stay contextual.
+        {
+            std::ofstream f(mockModrinth / "natives" / "vape_named_benign.dll", std::ios::binary);
+            f << "MZJNI_GetCreatedJavaVMs Agent_OnAttach keyauth eauth";
+        }
         scanner::ScanSummary mSummary;
         std::atomic<bool> mCancel = false;
         scanner::ScanMods("javaw.exe --gameDir \"" + mockModrinth.string() + "\"", mSummary, mCancel);
@@ -83,10 +93,16 @@ int main(int argc,char** argv) {
 
         for (const auto& d : mSummary.detections) {
             if (d.message.find("Disguised Native DLL in Mods Folder") != std::string::npos) foundDisguised = true;
-            if (d.message.find("Cheat DLL in Mod / Profile Directory: vape") != std::string::npos) foundVapeInMods = true;
-            if (d.message.find("Cheat DLL in Mod / Profile Directory: driplite") != std::string::npos) foundDripInNatives = true;
+            if (d.message.find("Native client indicator in mod/profile file (review): vape") != std::string::npos) foundVapeInMods = true;
+            if (d.message.find("Native client indicator in mod/profile file (review): driplite") != std::string::npos) foundDripInNatives = true;
         }
 
+        bool renamedFound=false,capabilityFlag=false;
+        for(const auto& d:mSummary.detections){
+            if(std::filesystem::path(d.sourceFile).filename()=="lwjgl.dll")renamedFound=d.severity==scanner::Severity::Suspicious;
+            if(std::filesystem::path(d.sourceFile).filename()=="vape_named_benign.dll")capabilityFlag=true;
+        }
+        if(!renamedFound||capabilityFlag)throw std::runtime_error("Native content review name suppression or capability false positive");
         std::filesystem::remove_all(mockModrinth);
 
         if (!foundDisguised) throw std::runtime_error("Failed to detect disguised PE DLL (.jar with MZ magic)");

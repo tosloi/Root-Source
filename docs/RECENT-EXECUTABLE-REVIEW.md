@@ -1,0 +1,11 @@
+# Recent executable and live Java-access review
+
+Added 2026-10-14. Default history window is two hours.
+
+Root reads existing BAM records, selects executable timestamps within the window, and checks the current file's embedded Authenticode signature and local SHA-256/SHA-1 catalog registration. Future timestamps are rejected. A current unsigned file produces a Suspicious review finding with its path, recorded local execution time and bounded current SHA-256. Missing files, invalid signatures, trust failures and changed files are not classified as unsigned. Current file bytes need not be the bytes historically executed.
+
+Checks are bounded to 32 files, 64 MiB per file and an eight-second scheduling budget, using local fixed-drive paths and cache-only trust verification. Individual Windows calls can exceed the scheduling budget. Reports retain counts and coverage gaps. BAM is not comprehensive execution telemetry and does not cover every console process or deleted record. Signature status does not identify a cheat, and signed binaries can also host injected code.
+
+Live access review retains a context note when a handle to selected Java is independently duplicated and validated: target PID and creation time, source creation time before/after, and actual granted VM_WRITE plus VM_OPERATION rights. No filename, folder, port or payload-string prerequisite is used. Duplicated handles are closed locally; the source handle and target process are unchanged. This establishes capability, not a historical memory write. Capability alone produces no finding because launchers and legitimate debugging software can hold these rights. Independent correlated behavior remains eligible for existing review rules. Closed handles and completed injection are outside snapshot coverage.
+
+Tests passed for the two-hour boundary, future/zero timestamps, wrong target, recycled owner/target identity, insufficient rights and duplicate observations. Signature integration passed on the unsigned test executable, signed Windows kernel32.dll and a missing file. Context, journal/advanced/system, 66 injection regression checks and fileless tests passed. GUI and diagnostic builds succeeded. The previously reported remote PC injection remains unverified because its binaries and report are unavailable.

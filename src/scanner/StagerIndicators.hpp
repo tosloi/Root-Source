@@ -5,6 +5,23 @@
 #include "scanner/InjectionEvidence.hpp"
 
 namespace scanner {
+// Text capability combination only. Never an execution or target attribution verdict.
+inline bool HasInlineJavaStagerIndicators(std::string_view bytes) {
+    auto matches=[](std::string text){
+        for(auto& c:text)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        auto has=[&](const char* s){return text.find(s)!=text.npos;};
+        const bool task=has("<usingtask")&&(has("codetaskfactory")||has("roslyncodetaskfactory"));
+        const bool code=has("<code")&&(has("language=\"cs\"")||has("language='cs'")||has("<![cdata["));
+        const bool target=has("javaw")||has("minecraft");
+        const bool acquire=has("downloaddata")||has("getbytearrayasync")||has("readasbytearrayasync")||has("frombase64string")||has("readallbytes");
+        const bool write=has("writeprocessmemory")||has("ntwritevirtualmemory")||has("zwwritevirtualmemory")||has("ntmapviewofsection");
+        const bool execute=has("createremotethread")||has("ntcreatethreadex")||has("rtlcreateuserthread")||has("queueuserapc")||has("ntqueueapcthread")||has("setthreadcontext");
+        return task&&code&&target&&acquire&&write&&execute;
+    };
+    if(matches(std::string(bytes)))return true;
+    for(size_t alignment=0;alignment<2;++alignment){std::string decoded;decoded.reserve(bytes.size()/2);for(size_t i=alignment;i+1<bytes.size();i+=2)decoded+=bytes[i+1]==0&&static_cast<unsigned char>(bytes[i])<128?bytes[i]:'\0';if(matches(std::move(decoded)))return true;}
+    return false;
+}
 // Co-located staging indicators, not proof of execution or target attribution.
 inline bool HasLocalhostStagerIndicators(std::string_view bytes) {
     auto matches = [](std::string text) {

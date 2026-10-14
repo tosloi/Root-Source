@@ -59,6 +59,22 @@ int main(int argc,char**) {
     expect(!HasLocalhostStagerIndicators("http://localhost.evil/x DownloadData WriteProcessMemory javaw"),"host suffix false positive");
     expect(!HasLocalhostStagerIndicators("http://localhost/x DownloadData AesManaged javaw"),"crypto is not injection");
     expect(!HasLocalhostStagerIndicators("http://localhost/x WriteProcessMemory javaw"),"no transfer");
+    const std::string project="<Project><UsingTask TaskFactory=\"RoslynCodeTaskFactory\"><Task><Code Language=\"cs\"><![CDATA[ javaw GetByteArrayAsync WriteProcessMemory NtCreateThreadEx ]]></Code></Task></UsingTask></Project>";
+    expect(HasInlineJavaStagerIndicators(project),"inline build native Java staging combination");
+    auto embedded=project;embedded.replace(embedded.find("GetByteArrayAsync"),17,"FromBase64String");
+    expect(HasInlineJavaStagerIndicators(embedded),"embedded stage without URL or PNG");
+    for(const auto& token:{"javaw","WriteProcessMemory","NtCreateThreadEx","GetByteArrayAsync","<UsingTask"}){
+        auto benign=project;benign.erase(benign.find(token),std::string(token).size());
+        expect(!HasInlineJavaStagerIndicators(benign),"missing independent capability not sufficient");
+    }
+    expect(!HasInlineJavaStagerIndicators("hosting.exe 27311 preview.png jvmwork.dll Payload.Chunks Microsoft EdgeUpdate"),"names port and assets alone benign");
+    std::string wide;for(char ch:project){wide+=ch;wide+='\0';}
+    expect(HasInlineJavaStagerIndicators(wide),"UTF16 project");
+    f=fixture;f[2].image="C:\\Users\\User\\AppData\\Local\\Microsoft\\EdgeUpdate\\hosting.exe";f[3].image=f[2].image;f[4].sourceImage=f[2].image;
+    expect(run(f).size()==1&&run(f)[0].hasNetwork,"update folder must not suppress attributed actions");
+    auto direct=b;auto directNet=n;directNet.guid=b.guid;directNet.pid=b.pid;directNet.image=b.image;
+    auto directAction=a;directAction.sourceGuid=b.guid;directAction.sourcePid=b.pid;directAction.sourceImage=b.image;
+    expect(run(std::vector<InjectionEvent>{j,direct,directNet,directAction}).size()==1,"direct MSBuild injection with independently hosted network endpoint");
     expect(CorrelatedLiveStager(10,70000,born,born,0x28,true),"live stager high PID");
     expect(!CorrelatedLiveStager(10,70000,born,born+1,0x28,true),"live stager recycled PID");
     expect(!CorrelatedLiveStager(10,70000,born,born,0x20,true),"write alone insufficient");

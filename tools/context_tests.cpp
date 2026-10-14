@@ -1,4 +1,5 @@
 #include "scanner/ContextObservations.hpp"
+#include "scanner/ExecutionReview.hpp"
 #include "scanner/ModuleIndicators.hpp"
 #include "scanner/KnownClientEvidence.hpp"
 #include "scanner/StagerIndicators.hpp"
@@ -79,5 +80,24 @@ int main() {
     }
     expect(nativeSummary.notes.size()==4 && nativeSummary.detections.empty());
     expect(nativeSummary.detectCount==0 && nativeSummary.suspiciousCount==0 && nativeSummary.warningCount==0);
-    std::cout<<"PASS exact socket attribution; wrong port/address/state/PID rejected; contextual observations produce no findings and are deduplicated\n";
+    scanner::ScanSummary writers;writers.pid=200;
+    auto record=[&](uint32_t owner,uint64_t first,uint64_t last,uint64_t target,uint64_t duplicate,uint32_t duplicatedPid,uint32_t rights){return scanner::RecordValidatedJavaWriter(writers,owner,first,last,target,duplicate,duplicatedPid,rights,"C:\\Fixture\\unsigned.exe");};
+    expect(!record(200,1,1,2,2,200,0x28));
+    expect(!record(300,1,3,2,2,200,0x28));
+    expect(!record(300,1,1,2,3,200,0x28));
+    expect(!record(300,1,1,2,2,201,0x28));
+    expect(!record(300,1,1,2,2,200,0x10));
+    expect(record(300,1,1,2,2,200,0x28));
+    expect(!record(300,1,1,2,2,200,0x28));
+    expect(writers.detections.empty()&&writers.notes.size()==1);
+    scanner::ScanSummary reportRegression;reportRegression.pid=9988;
+    expect(scanner::RecordValidatedJavaWriter(reportRegression,22312,134364651317672278ULL,134364651317672278ULL,
+        134364651359893100ULL,134364651359893100ULL,9988,0x28,"C:\\Fixture\\Modrinth App.exe"));
+    expect(reportRegression.detections.empty()&&reportRegression.notes.size()==1);
+    expect(scanner::RecordValidatedJavaWriter(reportRegression,22313,1,1,2,2,9988,0x28,"C:\\Fixture\\unknown.exe"));
+    expect(reportRegression.detections.empty()&&reportRegression.notes.size()==2);
+    constexpr uint64_t hour=3600ULL*10000000,now=10*hour;
+    expect(scanner::RecentExecution(now-hour,now));expect(scanner::RecentExecution(now-2*hour,now));
+    expect(!scanner::RecentExecution(now-2*hour-1,now));expect(!scanner::RecentExecution(now+1,now));expect(!scanner::RecentExecution(0,now));
+    std::cout<<"PASS socket attribution, writer lifetime/rights validation, two-hour boundaries, benign context and deduplication\n";
 }

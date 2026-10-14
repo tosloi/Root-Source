@@ -1,3 +1,7 @@
+#include "scanner/JvmReviewEvidence.hpp"
+#include "scanner/JvmLaunchInputs.hpp"
+#include "scanner/ManifestReferences.hpp"
+#include "scanner/LocalArchiveRead.hpp"
 #include "scanner/ModScanner.hpp"
 #include "scanner/RuntimeJars.hpp"
 #include "scanner/KnownClientEvidence.hpp"
@@ -760,6 +764,12 @@ std::vector<std::filesystem::path> DiscoverModPaths(const std::string& commandLi
     }
 
     if(argv) {
+        auto launchArgs=JavaLauncherPrefix(std::vector<std::wstring>(argv,argv+argc),true);
+        for(const auto& agent:StartupAgents(launchArgs)) if(agent.file&&agent.kind==L"javaagent") {
+            std::filesystem::path file(agent.path);
+            if(file.is_relative()&&!cwd.empty())file=cwd/file;
+            if(file.is_absolute())found.insert(file);
+        }
         for(int i=1;i<argc;++i) {
             std::wstring arg=argv[i],value;
             if(arg==L"--gameDir"&&i+1<argc)value=argv[++i];
@@ -856,8 +866,9 @@ std::vector<std::filesystem::path> DiscoverModPaths(const std::string& commandLi
 
     return {found.begin(),found.end()};
 }
-void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::atomic<bool>& cancel,HANDLE process,const RuntimeJarInventory* earlier) {
+void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::atomic<bool>& cancel,HANDLE process,const RuntimeJarInventory* earlier,const std::vector<std::filesystem::path>* launchArchives) {
     auto paths=DiscoverModPaths(commandLine,process);
+    if(launchArchives){paths.insert(paths.begin(),launchArchives->begin(),launchArchives->end());summary.notes.push_back("Added "+std::to_string(launchArchives->size())+" target-specific environment/argument-file and class-path archive references. These are prioritized before general folders; current files are inspected and launch-time contents/execution remain unverified.");}
     const auto runtime=DiscoverOpenJars(process,cancel);
     paths.insert(paths.end(),runtime.paths.begin(),runtime.paths.end());
     summary.notes.insert(summary.notes.end(),runtime.notes.begin(),runtime.notes.end());
@@ -868,20 +879,50 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
             summary.notes.push_back("Retained "+std::to_string(earlier->paths.size())+" archive paths from the scan-start snapshot of this process. Files are reopened now and may have changed; a retained path does not establish current loading.");
         } else summary.notes.push_back("Earlier runtime archive inventory rejected: process identity unavailable or mismatched.");
     }
-    summary.notes.push_back("Mod scope: instance mods directories, live JVM memory-mapped JARs, and open archive handles in the selected process. Already-closed and memory-only payloads may be unavailable; loader capabilities are review evidence, not confirmed cheats.");
+    summary.notes.push_back("Mod scope: startup Java-agent archives, instance mods directories, live JVM memory-mapped JARs, and open archive handles in the selected process. Already-closed and memory-only payloads may be unavailable; loader capabilities are review evidence, not confirmed cheats.");
     if(paths.empty()){summary.notes.push_back("Mod paths could not be resolved from Java launch arguments or active process; mod inspection was not completed.");return;}
     Analyzer analyzer(summary,cancel);
     std::set<std::filesystem::path> seen;
+    std::vector<std::pair<std::filesystem::path,unsigned>> manifestPending;
+    std::map<std::filesystem::path,unsigned> manifestDepth;
+    size_t manifestReferences=0,manifestUnavailable=0;
     auto inspect=[&](const std::filesystem::path& file,bool metadata){
         if(cancel)return;
         try {
-            auto canonical=std::filesystem::weakly_canonical(file);
+            auto canonical=std::filesystem::absolute(std::filesystem::path(LocalArchiveSpelling(file))).lexically_normal();
             if(!seen.insert(canonical).second)return;
-            auto size=std::filesystem::file_size(file);
-            if(size>128*1024*1024||size>analyzer.inputBudget){++analyzer.skipped;return;}
-            analyzer.inputBudget-=static_cast<size_t>(size);
-            std::ifstream input(file,std::ios::binary);std::string bytes(static_cast<size_t>(size),0);
-            if(!input.read(bytes.data(),bytes.size())){++analyzer.skipped;return;}
+            std::string bytes,readFailure;
+            if(!ReadLocalArchive(canonical,std::min<size_t>(128*1024*1024,analyzer.inputBudget),bytes,readFailure,cancel)){
+                ++analyzer.skipped;summary.notes.push_back("Archive/file inspection unavailable: "+Utf8(file)+"; "+readFailure);return;
+            }
+            analyzer.inputBudget-=bytes.size();
+            auto suffix=file.extension().wstring();for(auto& c:suffix)if(c>=L'A'&&c<=L'Z')c+=32;
+            if((suffix==L".jar"||suffix==L".zip")&&manifestReferences<64){
+                Zip container(bytes);
+                if(container.open){
+                    const int index=mz_zip_reader_locate_file(&container.zip,"META-INF/MANIFEST.MF",nullptr,0);
+                    mz_zip_archive_file_stat stat{};
+                    if(index>=0&&mz_zip_reader_file_stat(&container.zip,index,&stat)){
+                        if(stat.m_uncomp_size>65536)++manifestUnavailable;
+                        else {
+                            std::string manifest(static_cast<size_t>(stat.m_uncomp_size),0);
+                            if(mz_zip_reader_extract_to_mem(&container.zip,index,manifest.data(),manifest.size(),0)){
+                                const auto refs=LocalManifestReferences(manifest);manifestUnavailable+=refs.unavailable;
+                                const auto depth=manifestDepth[canonical];
+                                for(const auto& reference:refs.references){
+                                    if(depth>=2||manifestReferences>=64){++manifestUnavailable;continue;}
+                                    auto linked=(canonical.parent_path()/Wide(reference.path)).lexically_normal();auto spelling=linked.wstring();
+                                    if(spelling.size()<3||spelling[1]!=L':'||GetDriveTypeW(spelling.substr(0,3).c_str())!=DRIVE_FIXED){++manifestUnavailable;continue;}
+                                    ++manifestReferences;auto identity=std::filesystem::absolute(linked).lexically_normal();
+                                    if(seen.count(identity)||manifestDepth.count(identity))continue;
+                                    manifestDepth[identity]=depth+1;manifestPending.push_back({linked,depth+1});
+                                    summary.notes.push_back("Manifest "+reference.attribute+" archive reference: "+Utf8(file)+" -> "+Utf8(linked)+". Current referenced archive is inspected; declaration does not prove loading or injection.");
+                                }
+                            }else ++manifestUnavailable;
+                        }
+                    }
+                }
+            }
 
             // Check for PE binary (starts with 'MZ')
             if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0x4D && static_cast<unsigned char>(bytes[1]) == 0x5A) {
@@ -896,50 +937,28 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
                 } else {
                     std::string filename = file.filename().string();
                     for (auto& c : filename) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    std::string lowerPath = Utf8(file);
-                    for (auto& c : lowerPath) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-                    static const char* const kBenignDllTokens[] = {
-                        "speex", "libspeex", "opus", "libopus", "rnnoise", "soundtouch",
-                        "voicechat", "plasmo", "discord", "sqlite", "jna", "jnidispatch",
-                        "jinput", "lwjgl", "jemalloc", "openal", "glfw", "tritonus",
-                        "webp", "avif", "freetype", "oshi", "jffi", "pty4j", "winpty",
-                        "simplevoicechat", "plasmovoice", "audioplayer", "authlib", "lz4",
-                        "zstd", "snappy", "sqlitejdbc", "lame", "liblame", "lame4j", "liblame4j"
+                    std::string lowerBytes = bytes;
+                    for (auto& c : lowerBytes) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    // Paths and filenames never suppress content review. Generic
+                    // JNI/agent/auth APIs are capabilities, not client identities.
+                    static const char* const kClientStrings[] = {
+                        "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy",
+                        "kuraclient", "ravenbplus", "doomsday", "autoclicker", "aimassist",
+                        "crystalaura", "silentaim", "killaura", "velocityspoof", "reachadjust", "customreach"
                     };
-                    bool isBenign = false;
-                    for (const auto* ben : kBenignDllTokens) {
-                        if (filename.find(ben) != std::string::npos || lowerPath.find(ben) != std::string::npos) {
-                            isBenign = true; break;
-                        }
+                    std::string clientSig;
+                    for (const auto* sig : kClientStrings) {
+                        if (lowerBytes.find(sig) != std::string::npos) { clientSig=sig;break; }
                     }
-                    if (!isBenign) {
-                        std::string lowerBytes = bytes;
-                        for (auto& c : lowerBytes) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                        static const char* const kCheatStrings[] = {
-                            "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy",
-                            "kuraclient", "ravenbplus", "doomsday", "autoclicker", "aimassist",
-                            "crystalaura", "silentaim", "killaura", "velocityspoof", "reachadjust",
-                            "customreach", "agent_onattach", "jni_getcreatedjavavms", "keyauth", "eauth"
-                        };
-                        bool hasCheat = false;
-                        std::string cheatSig;
-                        for (const auto* sig : kCheatStrings) {
-                            if (lowerBytes.find(sig) != std::string::npos || filename.find(sig) != std::string::npos) {
-                                hasCheat = true; cheatSig = sig; break;
-                            }
-                        }
-                        if (hasCheat) {
-                            analyzer.Finding(Utf8(file),
-                                "Cheat DLL in Mod / Profile Directory: " + cheatSig,
-                                "Native DLL '" + Utf8(file) + "' found in mod/profile directory contains confirmed cheat indicator: " + cheatSig,
-                                Severity::Detect, hash);
-                        } else {
-                            analyzer.Finding(Utf8(file),
-                                "Suspicious Native DLL in Mods Directory",
-                                "Native DLL '" + Utf8(file) + "' located in mods/profile directory. Minecraft mods are Java bytecode archives; native DLLs are used for injection.",
-                                Severity::Suspicious, hash);
-                        }
+                    if (!clientSig.empty()) {
+                        analyzer.Finding(Utf8(file),
+                            "Native client indicator in mod/profile file (review): " + clientSig,
+                            "Current MZ-prefixed file contains static client marker '" + clientSig +
+                            "'. Filename/directory trust was not used. Text can be unused or coincidental; this does not validate PE structure, loading, injection or cheating.",
+                            Severity::Suspicious, hash);
+                    } else {
+                        summary.notes.push_back("Context only: MZ-prefixed native candidate in mod/profile scope: " + Utf8(file) +
+                            ". Native libraries and JNI/agent capabilities alone do not establish injection or cheating.");
                     }
                 }
                 return;
@@ -949,6 +968,8 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
     };
     for(const auto& path:paths) {
         if(cancel)break;
+        auto extension=path.extension().wstring();for(auto& c:extension)if(c>=L'A'&&c<=L'Z')c+=32;
+        if(extension==L".jar"||extension==L".zip"){inspect(path,false);continue;}
         std::error_code error;
         if(std::filesystem::is_directory(path,error)) {
             summary.notes.push_back("Mod folder inspected: "+Utf8(path)+" (folder contents are candidates, not proof all are loaded)");
@@ -984,6 +1005,8 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
         } else if(std::filesystem::is_regular_file(path,error))inspect(path,false);
         else summary.notes.push_back("Mod location unavailable: "+Utf8(path));
     }
+    for(size_t i=0;i<manifestPending.size()&&!cancel&&i<64;++i){const auto linked=manifestPending[i].first;inspect(linked,false);}
+    summary.notes.push_back("Manifest-linked archive review: "+std::to_string(manifestReferences)+" references considered, "+std::to_string(manifestUnavailable)+" unavailable/unsupported/limited. Local relative JAR/ZIP references only; depth two, 64-reference and existing input/decompression limits. Missing or changed files do not establish absence of loading.");
     summary.notes.push_back("Mod Analyzer: evaluated "+std::to_string(analyzer.archives)+" mod archives, "+std::to_string(analyzer.classes)+" class files, "+std::to_string(analyzer.skipped)+" skipped/unreadable items. Static bytecode decompilation; no mod code executed.");
 }
 }

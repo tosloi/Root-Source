@@ -15,7 +15,7 @@ inline std::string FilelessIndicator(std::string text) {
     if((has(".png") || has(".jpg") || has(".jpeg") || has(".gif") || has(".bmp") || has(".ico")) &&
        (has("readallbytes") || has("downloaddata") || has("get-content")) &&
        (has("reflection.assembly") || has("::load(") || has("virtualalloc") || has("rundll32") || has("loadlibrary")))
-        return "Disguised payload: Image file (.png/.jpg) loaded as executable assembly or native code";
+        return "Image-path acquisition and code-loading API terms in the same event; an embedded GUI image is not proof of a disguised executable";
     // 5. ScriptBlock logging suppression via Set-PSBreakpoint on ScriptBlock
     if(has("set-psbreakpoint") && has("scriptblock"))
         return "ScriptBlock logging suppression: Set-PSBreakpoint used to suppress PowerShell event logging";

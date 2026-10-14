@@ -1,5 +1,6 @@
 #include "scanner/ContextObservations.hpp"
 #include "scanner/StagerIndicators.hpp"
+#include "scanner/ExecutionReview.hpp"
 #include "scanner/SystemForensics.hpp"
 
 #ifndef NOMINMAX
@@ -12,6 +13,9 @@
 #include <psapi.h>
 #include <intrin.h>
 #include <winevt.h>
+#include <wintrust.h>
+#include <softpub.h>
+#include <mscat.h>
 
 #include <algorithm>
 #include <chrono>
@@ -33,9 +37,54 @@
 
 #pragma comment(lib, "wevtapi.lib")
 #pragma comment(lib, "bcrypt.lib")
+#pragma comment(lib, "wintrust.lib")
 
 namespace scanner {
 namespace {
+
+FileSignatureState ReviewFileSignature(const std::wstring& path) {
+    WINTRUST_FILE_INFO file{};file.cbStruct=sizeof(file);file.pcwszFilePath=path.c_str();
+    WINTRUST_DATA data{};data.cbStruct=sizeof(data);data.dwUIChoice=WTD_UI_NONE;data.fdwRevocationChecks=WTD_REVOKE_NONE;
+    data.dwUnionChoice=WTD_CHOICE_FILE;data.pFile=&file;data.dwStateAction=WTD_STATEACTION_VERIFY;
+    data.dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL;GUID policy=WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG status=WinVerifyTrust(nullptr,&policy,&data);data.dwStateAction=WTD_STATEACTION_CLOSE;WinVerifyTrust(nullptr,&policy,&data);
+    if(status==ERROR_SUCCESS)return FileSignatureState::Signed;
+    if(status!=TRUST_E_NOSIGNATURE)return FileSignatureState::Invalid;
+    // Windows binaries may be catalog signed without embedded Authenticode.
+    HANDLE handle=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(handle==INVALID_HANDLE_VALUE)return FileSignatureState::Unavailable;
+    LARGE_INTEGER size{};
+    if(!GetFileSizeEx(handle,&size)||size.QuadPart<0||size.QuadPart>64LL*1024*1024){CloseHandle(handle);return FileSignatureState::Unavailable;}
+    bool unavailable=false,foundCatalog=false;
+    for(const auto* algorithm:{BCRYPT_SHA256_ALGORITHM,BCRYPT_SHA1_ALGORITHM}) {
+        HCATADMIN admin{};
+        if(!CryptCATAdminAcquireContext2(&admin,nullptr,algorithm,nullptr,0)){unavailable=true;continue;}
+        DWORD length=0;
+        CryptCATAdminCalcHashFromFileHandle2(admin,handle,&length,nullptr,0);
+        if(!length||length>128){unavailable=true;CryptCATAdminReleaseContext(admin,0);continue;}
+        std::vector<BYTE> hash(length);
+        LARGE_INTEGER zero{};SetFilePointerEx(handle,zero,nullptr,FILE_BEGIN);
+        if(!CryptCATAdminCalcHashFromFileHandle2(admin,handle,&length,hash.data(),0)){unavailable=true;CryptCATAdminReleaseContext(admin,0);continue;}
+        HCATINFO catalog=CryptCATAdminEnumCatalogFromHash(admin,hash.data(),length,0,nullptr);
+        if(catalog){
+            foundCatalog=true;CATALOG_INFO info{};info.cbStruct=sizeof(info);
+            if(CryptCATCatalogInfoFromContext(catalog,&info,0)) {
+                std::wstring tag;const wchar_t* hex=L"0123456789ABCDEF";for(DWORD i=0;i<length;++i){tag+=hex[hash[i]>>4];tag+=hex[hash[i]&15];}
+                WINTRUST_CATALOG_INFO member{};member.cbStruct=sizeof(member);member.pcwszCatalogFilePath=info.wszCatalogFile;
+                member.pcwszMemberTag=tag.c_str();member.pcwszMemberFilePath=path.c_str();member.hMemberFile=handle;member.pbCalculatedFileHash=hash.data();member.cbCalculatedFileHash=length;member.hCatAdmin=admin;
+                WINTRUST_DATA trust{};trust.cbStruct=sizeof(trust);trust.dwUIChoice=WTD_UI_NONE;trust.fdwRevocationChecks=WTD_REVOKE_NONE;
+                trust.dwUnionChoice=WTD_CHOICE_CATALOG;trust.pCatalog=&member;trust.dwStateAction=WTD_STATEACTION_VERIFY;trust.dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL;
+                LONG result=WinVerifyTrust(nullptr,&policy,&trust);trust.dwStateAction=WTD_STATEACTION_CLOSE;WinVerifyTrust(nullptr,&policy,&trust);
+                CryptCATAdminReleaseCatalogContext(admin,catalog,0);CryptCATAdminReleaseContext(admin,0);
+                if(result==ERROR_SUCCESS){CloseHandle(handle);return FileSignatureState::Signed;}continue;
+            }
+            unavailable=true;CryptCATAdminReleaseCatalogContext(admin,catalog,0);
+        }
+        CryptCATAdminReleaseContext(admin,0);
+    }
+    CloseHandle(handle);
+    return foundCatalog?FileSignatureState::Invalid:(unavailable?FileSignatureState::Unavailable:FileSignatureState::Unsigned);
+}
 
 static const char* const kWhitelistedLaunchers[] = {
     "modrinth app.exe", "modrinth.exe", "prism launcher.exe", "prismlauncher.exe",
@@ -80,6 +129,7 @@ const std::vector<std::string> kKnownVulnerableDrivers = {
     "amifldrv64.sys", "pcileech.sys", "mapmem.sys", "winio64.sys", "inpoutx64.sys"
 };
 } // namespace
+FileSignatureState ReviewExecutableSignature(const std::wstring& path) {return ReviewFileSignature(path);}
 
 std::string Sha256FileForEvidence(const std::filesystem::path& path);
 
@@ -994,6 +1044,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                 std::string evidencePath = "path unavailable";
                 wchar_t image[MAX_PATH]{}; DWORD imageLength = MAX_PATH;
                 if (QueryFullProcessImageNameW(stager, 0, image, &imageLength)) evidencePath = Utf8(image, imageLength);
+                RecordContextObservation(summary,"Network/build-related candidate PID "+std::to_string(stagerPid)+" currently resolves to "+evidencePath+
+                    ". Browser/update installation paths are not trust evidence. A peer server need not be an MSBuild child; socket activity alone does not prove payload delivery");
                 // Prefer managed heaps/private allocations before image pages.
                 for(int pass=0;pass<2&&!matched&&!cancel.load();++pass) {
                 cursor=reinterpret_cast<uintptr_t>(memoryInfo.lpMinimumApplicationAddress);
@@ -1095,6 +1147,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             if (envLen && envLen < 32768) {
                 const std::filesystem::path localApp(envBuf, envBuf + envLen);
                 roots.emplace_back(localApp / L"Programs");
+                roots.insert(roots.begin(),localApp / L"Microsoft" / L"EdgeUpdate");
                 roots.emplace_back(localApp / L"ModrinthApp");
                 roots.emplace_back(localApp / L"Modrinth App");
             }
@@ -1114,6 +1167,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                 if (GetDriveTypeW(volumeRoot) == DRIVE_FIXED) roots.insert(roots.begin(), std::filesystem::path(volumeRoot));
             }
             const auto now = std::filesystem::file_time_type::clock::now();
+            // Review the specifically reported update directory before broad
+            // drive walks exhaust the shared visited-file budget.
+            std::stable_partition(roots.begin(),roots.end(),[](const auto& root){return root.filename()==L"EdgeUpdate";});
             // Only attribute files created immediately around this scan. A
             // broad historical window caused unrelated old PNGs to appear as
             // current stager output.
@@ -1191,7 +1247,6 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         lowerPath.find("microsoft\\windows") != std::string::npos ||
                         lowerPath.find("\\cache\\") != std::string::npos ||
                         lowerPath.find("/cache/") != std::string::npos ||
-                        lowerPath.find("microsoft\\edge") != std::string::npos ||
                         lowerPath.find("google\\chrome") != std::string::npos ||
                         lowerPath.find("bravesoftware") != std::string::npos ||
                         lowerPath.find("mozilla\\firefox") != std::string::npos) {
@@ -1206,7 +1261,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                          lowerPath.find("modernvisualsgui.java") != std::string::npos ||
                          lowerPath.find("notifyicongeneratedaumid") != std::string::npos);
                     const auto ext = ToLowerStr(path.extension().string());
-                    if (ext != ".png" && ext != ".dll" && ext != ".jar" && ext != ".xml" && ext != ".exe" && ext != ".txt" && ext != ".log" && ext != ".dat" && ext != ".bin" && ext != ".tmp" && ext != ".java" && ext != ".cs" && ext != ".cpp") continue;
+                    if (ext != ".png" && ext != ".dll" && ext != ".jar" && ext != ".xml" && ext != ".csproj" && ext != ".proj" && ext != ".targets" && ext != ".exe" && ext != ".txt" && ext != ".log" && ext != ".dat" && ext != ".bin" && ext != ".tmp" && ext != ".java" && ext != ".cs" && ext != ".cpp") continue;
                     const auto modified = it->last_write_time(ec);
                     const auto lookback = ext == ".exe" ? executableLookback : artifactLookback;
                     if (!sourceTreeMarker && (ec || modified < now - lookback)) continue;
@@ -1233,13 +1288,17 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                     // reach RunMRU. Inspect only small, recently modified XML
                     // files and require corroboration across independent
                     // marker classes before reporting the configuration.
-                    if (ext == ".xml") {
+                    if (ext == ".xml" || ext == ".csproj" || ext == ".proj" || ext == ".targets") {
                         std::error_code xmlSizeEc;
                         const auto xmlSize = std::filesystem::file_size(path, xmlSizeEc);
                         if (!xmlSizeEc && xmlSize <= 4ull * 1024ull * 1024ull) {
                             std::ifstream xmlInput(path, std::ios::binary);
                             if (xmlInput) {
                                 std::string xml((std::istreambuf_iterator<char>(xmlInput)), std::istreambuf_iterator<char>());
+                                if(HasInlineJavaStagerIndicators(xml)) {
+                                    RecordContextObservation(summary,"Inline MSBuild project contains Java targeting, payload acquisition, remote-memory writing and remote-execution API terms: "+path.string()+
+                                        ". Includes embedded-base64 and downloaded variants; filenames, HTTP port and PNG assets are not required. Static source may contain unused/test code; execution and target attribution remain unverified");
+                                }
                                 const std::string lowerXml = ToLowerStr(xml);
                                 const bool inlineTask = lowerXml.find("codetaskfactory") != std::string::npos ||
                                                          lowerXml.find("taskfactory") != std::string::npos ||
@@ -1349,6 +1408,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             L"SYSTEM\\CurrentControlSet\\Services\\bam\\State\\UserSettings",
             L"SYSTEM\\CurrentControlSet\\Services\\bam\\UserSettings"
         };
+        size_t signatureChecks=0,signatureUnavailable=0,unsignedExecutions=0;
+        std::unordered_set<std::wstring> signaturePaths;
+        const auto signatureDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(8);
 
         FILETIME nowFt{};
         GetSystemTimeAsFileTime(&nowFt);
@@ -1402,6 +1464,32 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                 // Check if file still exists on disk
                                 DWORD attrs = GetFileAttributesW(dosPath.c_str());
                                 bool isDeleted = (attrs == INVALID_FILE_ATTRIBUTES);
+                                if(RecentExecution(fileTimeU.QuadPart,nowU.QuadPart)&&lowerPath.ends_with(".exe")&&signaturePaths.insert(dosPath).second) {
+                                    if(signatureChecks>=32||std::chrono::steady_clock::now()>=signatureDeadline) {
+                                        ++signatureUnavailable;
+                                    } else if(dosPath.size()<3||dosPath[1]!=L':'||GetDriveTypeW(dosPath.substr(0,3).c_str())!=DRIVE_FIXED||isDeleted) {
+                                        ++signatureUnavailable;
+                                        RecordContextObservation(summary,"BAM records executable activity within two hours: "+pathUtf8+" at "+timeBuf+
+                                            ". Current local file unavailable; unsigned status cannot be established");
+                                    } else {
+                                        ++signatureChecks;WIN32_FILE_ATTRIBUTE_DATA before{},after{};
+                                        const bool readable=GetFileAttributesExW(dosPath.c_str(),GetFileExInfoStandard,&before)!=FALSE;
+                                        const auto signature=readable?ReviewFileSignature(dosPath):FileSignatureState::Unavailable;
+                                        const bool stable=readable&&GetFileAttributesExW(dosPath.c_str(),GetFileExInfoStandard,&after)&&
+                                            before.nFileSizeHigh==after.nFileSizeHigh&&before.nFileSizeLow==after.nFileSizeLow&&CompareFileTime(&before.ftLastWriteTime,&after.ftLastWriteTime)==0;
+                                        if(stable&&signature==FileSignatureState::Unsigned) {
+                                            ++unsignedExecutions;
+                                            Emit("BAM unsigned executable recorded within two hours (review)",Severity::Suspicious,
+                                                "BAM records execution-related activity at "+std::string(timeBuf)+" (local time) for "+pathUtf8+
+                                                ". Current file has no embedded Authenticode signature and no locally registered SHA-256/SHA-1 catalog signature; size and last-write metadata stayed stable during inspection. "
+                                                "This is historical execution and current-file evidence, not proof that identical bytes ran or that Java was injected. Unsigned developer tools are common.",pathUtf8,Sha256FileForEvidence(dosPath));
+                                        } else if(!stable||signature!=FileSignatureState::Signed) {
+                                            ++signatureUnavailable;
+                                            RecordContextObservation(summary,"Recent BAM executable signature could not be established as valid or unsigned: "+pathUtf8+
+                                                ". Signature/trust failure, file change and absent signature are distinct states");
+                                        }
+                                    }
+                                }
 
                                 // Ignore legitimate administrative / task manager / diagnostic tools
                                 if (lowerPath.find("processhacker") != std::string::npos ||
@@ -1434,7 +1522,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
                                 bool hasCheatName = false;
                                 for (const auto* kw : kCheatLoaderKeywords) {
-                                    if (lowerPath.find(kw) != std::string::npos) {
+                                    if (ToLowerStr(std::filesystem::path(dosPath).filename().string()).find(kw) != std::string::npos) {
                                         hasCheatName = true;
                                         break;
                                     }
@@ -1454,18 +1542,18 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                     std::string evidence = "Windows BAM registry record confirms execution of binary '" + pathUtf8 +
                                                            "' at " + timeBuf + " (User SID: " + Utf8(sidName, wcslen(sidName)) + ").";
                                     if (isDeleted) {
-                                        evidence += " The executable has since been deleted from disk (anti-forensic self-destruct).";
-                                        Emit("BAM Registry Forensics: Deleted Cheat Binary", Severity::Detect, evidence, pathUtf8);
+                                        evidence += " The file is currently unavailable; this does not establish deletion, self-destruction, or current Minecraft injection.";
+                                        Emit("BAM named executable currently unavailable (review)", Severity::Suspicious, evidence, pathUtf8);
                                     } else {
-                                        Emit("BAM Registry Forensics: Cheat Binary Execution", Severity::Detect, evidence, pathUtf8);
+                                        Emit("BAM named executable history (review)", Severity::Suspicious, evidence, pathUtf8);
                                     }
                                 }
                                 // Rule 2: Deleted executable executed from Temp directory within last 24h
                                 else if (isDeleted && isTempDir && ageSeconds <= 86400) {
                                     std::string evidence = "Windows BAM registry record confirms execution of temporary binary '" + pathUtf8 +
                                                            "' at " + timeBuf + " (User SID: " + Utf8(sidName, wcslen(sidName)) + 
-                                                           "), which was subsequently deleted from disk.";
-                                    Emit("BAM Registry Forensics: Deleted Temporary Executable", Severity::Suspicious, evidence, pathUtf8);
+                                                           "), and is currently unavailable; deletion and injection are not established.";
+                                    Emit("BAM temporary executable currently unavailable (review)", Severity::Suspicious, evidence, pathUtf8);
                                 }
                                 // Rule 3: Executable executed recently from user/temp directory containing embedded payload in .rsrc/overlay
                                 // Recent execution plus bundled resources does not establish payload execution.
@@ -1481,6 +1569,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                 RegCloseKey(hBaseKey);
             }
         }
+        summary.notes.push_back("Recent executable signature review: two-hour BAM window; "+std::to_string(signatureChecks)+
+            " files checked, "+std::to_string(unsignedExecutions)+" current unsigned files, "+std::to_string(signatureUnavailable)+
+            " unavailable/invalid/limited observations. At most 32 files, 64 MiB each, eight-second scheduling budget; local fixed drives and offline trust/catalog checks only. BAM is not a complete execution log and missing records do not establish absence of execution.");
     }
 
     // =========================================================================
@@ -1964,13 +2055,26 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                        h.UniqueProcessId==curPid||h.UniqueProcessId==pid||(h.GrantedAccess&0x28)!=0x28) continue;
                     const DWORD extPid=static_cast<DWORD>(h.UniqueProcessId);
                     if(!alertedPids.insert(extPid).second) continue;
-                    HANDLE holder=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,extPid);
+                    HANDLE holder=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_DUP_HANDLE,FALSE,extPid);
+                    const bool canDuplicate=holder!=nullptr;
+                    if(!holder)holder=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,extPid);
                     if(!holder) continue;
                     wchar_t image[32768]{};DWORD length=32768;
                     if(QueryFullProcessImageNameW(holder,0,image,&length)) {
                         const auto path=Utf8(image,length);
                         RecordContextObservation(summary,"Process '"+path+"' (PID "+std::to_string(extPid)+
                             ") holds VM_WRITE and VM_OPERATION rights to the selected Java process. Rights alone do not prove a memory write");
+                        auto birth=[](HANDLE value){FILETIME c{},e{},k{},u{};return GetProcessTimes(value,&c,&e,&k,&u)?(uint64_t(c.dwHighDateTime)<<32)|c.dwLowDateTime:uint64_t{};};
+                        const auto ownerBorn=birth(holder);
+                        HANDLE copy=nullptr;
+                        if(canDuplicate&&DuplicateHandle(holder,reinterpret_cast<HANDLE>(h.HandleValue),GetCurrentProcess(),&copy,0,FALSE,DUPLICATE_SAME_ACCESS)) {
+                            using QueryObject=NTSTATUS(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);
+                            auto queryObject=reinterpret_cast<QueryObject>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryObject"));
+                            struct ObjectBasic {ULONG attributes,access,handles,pointers,reserved[10];};ObjectBasic basic{};ULONG bytes{};
+                            if(queryObject&&queryObject(copy,0,&basic,sizeof(basic),&bytes)>=0)
+                                RecordValidatedJavaWriter(summary,extPid,ownerBorn,birth(holder),birth(process),birth(copy),GetProcessId(copy),basic.access,path);
+                            CloseHandle(copy);
+                        } else summary.notes.push_back("External Java write-access owner PID "+std::to_string(extPid)+" could not be independently revalidated; retained as context only.");
                         const auto observed=liveStagerEvidence.find(extPid);
                         FILETIME created{},exit{},kernel{},user{};
                         if(observed!=liveStagerEvidence.end()&&GetProcessTimes(holder,&created,&exit,&kernel,&user)&&
@@ -1989,10 +2093,13 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 }
 
 std::string Sha256FileForEvidence(const std::filesystem::path& path) {
+    std::error_code sizeError;
+    const auto size=std::filesystem::file_size(path,sizeError);
+    if(sizeError||size==0||size>64ull*1024*1024)return {};
     std::ifstream input(path, std::ios::binary);
     if (!input) return {};
-    std::string data((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    if (data.empty() || data.size() > 64ull * 1024ull * 1024ull) return {};
+    std::string data(static_cast<size_t>(size),0);
+    if(!input.read(data.data(),static_cast<std::streamsize>(size)))return {};
     BCRYPT_ALG_HANDLE algorithm{};
     if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return {};
     unsigned char digest[32]{};

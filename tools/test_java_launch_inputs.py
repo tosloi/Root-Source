@@ -1,0 +1,71 @@
+"""Validate launcher syntax against an installed Java using a harmless owned class."""
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+
+root = Path(__file__).resolve().parent.parent
+fixture = root / 'build-ninja' / 'launcher-java-fixture'
+fixture.mkdir(parents=True, exist_ok=True)
+java = Path(sys.argv[1])
+
+def u2(value): return struct.pack('>H', value)
+def u4(value): return struct.pack('>I', value)
+def utf(text):
+    data = text.encode('ascii')
+    return b'\x01' + u2(len(data)) + data
+def one(tag, index): return bytes([tag]) + u2(index)
+def pair(tag, first, second): return bytes([tag]) + u2(first) + u2(second)
+
+# main prints only the synthetic root.marker property. No files/network/agents.
+constants = [utf('RootLaunchLexerFixture'), one(7, 1), utf('java/lang/Object'), one(7, 3),
+    utf('main'), utf('([Ljava/lang/String;)V'), utf('Code'), utf('java/lang/System'), one(7, 8),
+    utf('getProperty'), utf('(Ljava/lang/String;)Ljava/lang/String;'), pair(12, 10, 11), pair(10, 9, 12),
+    utf('root.marker'), one(8, 14), utf('out'), utf('Ljava/io/PrintStream;'), pair(12, 16, 17),
+    pair(9, 9, 18), utf('java/io/PrintStream'), one(7, 20), utf('println'), utf('(Ljava/lang/String;)V'),
+    pair(12, 22, 23), pair(10, 21, 24)]
+code = bytes.fromhex('b20013120fb8000db60019b1')
+attribute = u2(2) + u2(1) + u4(len(code)) + code + u2(0) + u2(0)
+method = u2(9) + u2(5) + u2(6) + u2(1) + u2(7) + u4(len(attribute)) + attribute
+blob = bytes.fromhex('cafebabe00000034') + u2(len(constants)+1) + b''.join(constants)
+blob += u2(0x21)+u2(2)+u2(4)+u2(0)+u2(0)+u2(1)+method+u2(0)
+(fixture / 'RootLaunchLexerFixture.class').write_bytes(blob)
+argument_file = fixture / 'launch.args'
+argument_file.write_text('# inert fixture\n-cp "' + fixture.as_posix() +
+    '"\n-Droot.marker="quoted fixture marker"\nRootLaunchLexerFixture\n-javaagent:application-only.jar\n', encoding='ascii')
+environment = os.environ.copy()
+for key in ('JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS', 'JDK_JAVA_OPTIONS', 'CLASSPATH'):
+    environment.pop(key, None)
+def run(arguments, expected, extra=None):
+    env = environment | (extra or {})
+    result = subprocess.run([str(java), *arguments], env=env, capture_output=True, text=True,
+                            timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode or result.stdout.strip() != expected:
+        raise RuntimeError('Owned Java launcher fixture failed; return code ' + str(result.returncode))
+
+run(['@'+str(argument_file)], 'quoted fixture marker')
+run(['@'+str(argument_file), '-Droot.marker=application-tail'], 'quoted fixture marker')
+run(['-cp', str(fixture), 'RootLaunchLexerFixture'], 'environment marker',
+    {'JAVA_TOOL_OPTIONS': '-Droot.marker="environment marker"'})
+run(['-cp', str(fixture), 'RootLaunchLexerFixture'], 'JDK marker',
+    {'JDK_JAVA_OPTIONS': '-Droot.marker="JDK marker"'})
+prepended_file = fixture / 'prepended.args'
+prepended_file.write_text('-Droot.marker="JDK file marker"\n', encoding='ascii')
+run(['-cp', str(fixture), 'RootLaunchLexerFixture'], 'JDK file marker',
+    {'JDK_JAVA_OPTIONS': '"@'+prepended_file.as_posix()+'"'})
+run(['-cp', str(fixture), '-Droot.marker=visible-override', 'RootLaunchLexerFixture'], 'visible-override',
+    {'JDK_JAVA_OPTIONS': '-Droot.marker=prepended'})
+print('PASS actual Java argument-file, application-tail, environment/prepended-file syntax and option order; owned marker only')
+
+# A separate laboratory target simply sleeps. Native-thread tests use it as
+# an owned disposable JVM; no test payload is resumed or executed in it.
+cache_constants = [utf('RootCacheFixture'), one(7, 1), utf('java/lang/Object'), one(7, 3),
+    utf('main'), utf('([Ljava/lang/String;)V'), utf('Code'), utf('java/lang/Thread'), one(7, 8),
+    utf('sleep'), utf('(J)V'), pair(12, 10, 11), pair(10, 9, 12), b'\x05'+struct.pack('>Q', 30000)]
+sleep_code = bytes.fromhex('14000eb8000db1')
+sleep_attribute = u2(2)+u2(1)+u4(len(sleep_code))+sleep_code+u2(0)+u2(0)
+sleep_method = u2(9)+u2(5)+u2(6)+u2(1)+u2(7)+u4(len(sleep_attribute))+sleep_attribute
+sleep_blob = bytes.fromhex('cafebabe00000034')+u2(16)+b''.join(cache_constants)
+sleep_blob += u2(0x21)+u2(2)+u2(4)+u2(0)+u2(0)+u2(1)+sleep_method+u2(0)
+(fixture / 'RootCacheFixture.class').write_bytes(sleep_blob)

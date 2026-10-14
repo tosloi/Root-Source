@@ -3,6 +3,7 @@
 #include "scanner/AdvancedDetections.hpp"
 #include "scanner/SystemForensics.hpp"
 #include "scanner/DllForensics.hpp"
+#include "scanner/ExecutionReview.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <cassert>
@@ -10,6 +11,12 @@
 int main() {
     try {
         std::cout << "Testing Journal, Advanced detections & System Forensics...\n";
+        wchar_t self[32768]{},system[32768]{};
+        if(!GetModuleFileNameW(nullptr,self,32768)||!GetSystemDirectoryW(system,32768))throw std::runtime_error("Signature fixtures unavailable");
+        if(scanner::ReviewExecutableSignature(self)!=scanner::FileSignatureState::Unsigned)throw std::runtime_error("Unsigned test executable misclassified");
+        if(scanner::ReviewExecutableSignature(std::wstring(system)+L"\\kernel32.dll")!=scanner::FileSignatureState::Signed)throw std::runtime_error("Signed Windows fixture misclassified");
+        if(scanner::ReviewExecutableSignature(std::wstring(system)+L"\\RootMissingSignatureFixture.exe")==scanner::FileSignatureState::Unsigned)throw std::runtime_error("Missing executable misclassified as unsigned");
+        std::cout<<"PASS unsigned local executable, signed Windows file, missing-file distinction\n";
 
         scanner::ScanSummary summary;
         std::atomic<bool> cancel = false;
