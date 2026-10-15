@@ -8,11 +8,11 @@ Root helps players and reviewers check a running Minecraft instance for cheat-re
 
 1. Start Minecraft Java Edition and leave it running.
 2. Open **Root.exe** from the `release` folder.
-3. Root automatically finds Minecraft and starts scanning. If multiple instances are open, choose the one you want to check.
+3. Select **scan**. Root finds a running Minecraft instance and starts checking it. If several instances are open, close the ones you do not want checked.
 4. Follow the loading bar and status message while the scan runs.
-5. When it finishes, select **View results**.
+5. When it finishes, select **Show results**.
 
-Use a 64-bit Windows PC with a running Minecraft Java instance. If a check cannot access something it needs, review the coverage notes; administrator permissions may be needed for some checks.
+Use a 64-bit Windows PC with a running Minecraft Java instance and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/). The menu is embedded in Root.exe; it does not need separate HTML files. If a check cannot access something it needs, review the coverage notes; administrator permissions may be needed for some checks.
 
 ## What Root can flag
 
@@ -30,7 +30,7 @@ The current build includes checks associated with these clients:
 | Rise | Astolfo | Tenacity |
 | Moon | Aristois | Future |
 | RusherHack | Oringo | Whoami |
-| Arctic | | |
+| Arctic | Vora | |
 
 This list describes checks included in the current build. It does not guarantee detection of every version or configuration. A finding needs review, and an empty report does not guarantee that a client is cheat-free.
 
@@ -60,7 +60,7 @@ Reports are saved under `%TEMP%\RootScanner`. Keep the report if you need it lat
 
 ## Local scans and session PINs
 
-A regular build runs locally and displays **LOCAL**. A personalized build can include a session PIN and submit results to its configured session service. Website delivery depends on that service being available; the local report remains available if an upload fails.
+A regular build saves results locally. A personalized build can include a session PIN and submit results to its configured session service. Website delivery depends on that service being available; the local report remains available if an upload fails.
 
 ## If something looks wrong
 
@@ -73,6 +73,19 @@ When reporting a possible false positive or missed detection, include:
 - The mod or client version involved and what you expected.
 
 Root's game checks are read-only. It does not remove mods, change game settings, or ban players. Reviewers make the final decision.
+
+## Building from source
+
+Use Visual Studio with Desktop development with C++, a Windows SDK, and CMake. Build for x64:
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release --target MinecraftScanner
+```
+
+The scanner menu uses WebView2. Its native SDK headers and static loader are included under `third_party/webview2`; users need the WebView2 Runtime. HTML, styles, scripts, and the static app icon are embedded in the executable. ImGui, GLFW, and OpenGL are no longer used.
+
+The scanner and Discord bot are separate projects. Bot source, credentials, scan reports, and local analysis material are excluded from this repository and the scanner package.
 
 ---
 

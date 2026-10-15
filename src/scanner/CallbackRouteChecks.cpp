@@ -25,11 +25,11 @@ struct Image {
     }
     IMAGE_DATA_DIRECTORY Directory(size_t index)const{return index<nt.OptionalHeader.NumberOfRvaAndSizes?nt.OptionalHeader.DataDirectory[index]:IMAGE_DATA_DIRECTORY{};}
 };
-bool StablePrivateRoute(const Image& image,uintptr_t slot,uintptr_t dest){
+bool StableNonImageRoute(const Image& image,uintptr_t slot,uintptr_t dest){
     if(!dest||image.Contains(dest))return false;
     MEMORY_BASIC_INFORMATION first{},last{};uintptr_t repeat{};
     if(VirtualQueryEx(image.p,reinterpret_cast<void*>(dest),&first,sizeof(first))!=sizeof(first)||
-       first.State!=MEM_COMMIT||first.Type!=MEM_PRIVATE||!Executable(first.Protect))return false;
+       first.State!=MEM_COMMIT||(first.Type!=MEM_PRIVATE&&first.Type!=MEM_MAPPED)||!Executable(first.Protect))return false;
     return Read(image.p,slot,&repeat,sizeof(repeat))&&repeat==dest&&
         VirtualQueryEx(image.p,reinterpret_cast<void*>(dest),&last,sizeof(last))==sizeof(last)&&
         first.AllocationBase==last.AllocationBase&&first.BaseAddress==last.BaseAddress&&first.RegionSize==last.RegionSize&&
@@ -38,7 +38,7 @@ bool StablePrivateRoute(const Image& image,uintptr_t slot,uintptr_t dest){
 void AddRoute(ScanSummary& summary,const std::string& kind,const std::string& path,uintptr_t base,uintptr_t slot,uintptr_t dest,const std::string& details){
     Detection d;d.message=kind;d.severity=Severity::Suspicious;d.hits=1;d.address=dest;d.baseAddress=base;d.sourceFile=path;
     d.evidence=details+" Pointer slot "+Hex(slot)+" -> "+Hex(dest)+
-        "; committed executable MEM_PRIVATE destination outside the owning image. Pointer and page identity/protection were reread. "
+        "; committed executable non-image destination (MEM_PRIVATE or MEM_MAPPED) outside the owning image. Pointer and page identity/protection were reread. "
         "No function was executed, no thread was created, and no filename/cheat string was used. This is an execution-route anomaly for review, not proof the route ran or an external process injected it; legitimate custom instrumentation is possible.";
     summary.detections.push_back(std::move(d));
 }
@@ -67,7 +67,7 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
             if(!terminated){++gaps;limited|=count>=pointers.size()||stop();}
             else if(image.ReadRva(tls.VirtualAddress,&again,sizeof(again))&&!memcmp(&first,&again,sizeof(first))){
                 for(size_t i=0;i<count&&!stop();++i){++tlsEntries;auto slot=uintptr_t(first.AddressOfCallBacks)+i*8;
-                    if(StablePrivateRoute(image,slot,pointers[i]))AddRoute(s,"TLS callback routes to private executable memory (review)",path,base,slot,pointers[i],"PE TLS directory "+Hex(base+tls.VirtualAddress)+", callback index "+std::to_string(i)+".");
+                    if(StableNonImageRoute(image,slot,pointers[i]))AddRoute(s,"TLS callback routes to non-image executable memory (review)",path,base,slot,pointers[i],"PE TLS directory "+Hex(base+tls.VirtualAddress)+", callback index "+std::to_string(i)+".");
                 }
             }else ++gaps;
         }
@@ -95,7 +95,7 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
                     if(!image.ReadRva(identifier,&hint,2)||!image.ReadRva(identifier+2,&initial,1)||initial<33||initial>126){++gaps;continue;}
                 }
                 ++delayEntries;auto slot=base+d.iat+n*8;
-                if(!StablePrivateRoute(image,slot,dest))continue;
+                if(!StableNonImageRoute(image,slot,dest))continue;
                 uintptr_t idAgain{};
                 if(!image.ReadRva(uint64_t(d.intTable)+n*8,&idAgain,8)||idAgain!=identifier||
                    !image.ReadRva(uint64_t(delay.VirtualAddress)+i*sizeof(d),&again,sizeof(again))||memcmp(&d,&again,sizeof(d))){++gaps;continue;}
@@ -105,8 +105,8 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
             else if(image.ReadRva(uint64_t(delay.VirtualAddress)+i*sizeof(d),&again,sizeof(again))&&!memcmp(&d,&again,sizeof(d))) {
                 for(const auto& route:candidates){uintptr_t identifier{};
                     if(stop())break;
-                    if(!image.ReadRva(uint64_t(d.intTable)+route.index*8,&identifier,8)||identifier!=route.identifier||!StablePrivateRoute(image,route.slot,route.destination)){++gaps;continue;}
-                    AddRoute(s,"Delay-load import routes to private executable memory (review)",path,base,route.slot,route.destination,"PE delay-import descriptor for "+std::string(name.data())+", import index "+std::to_string(route.index)+". Ordinary unresolved delay-loader thunks inside the owner image are excluded.");
+                    if(!image.ReadRva(uint64_t(d.intTable)+route.index*8,&identifier,8)||identifier!=route.identifier||!StableNonImageRoute(image,route.slot,route.destination)){++gaps;continue;}
+                    AddRoute(s,"Delay-load import routes to non-image executable memory (review)",path,base,route.slot,route.destination,"PE delay-import descriptor for "+std::string(name.data())+", import index "+std::to_string(route.index)+". Ordinary unresolved delay-loader thunks inside the owner image are excluded.");
                 }
             }else ++gaps;
         }
@@ -126,11 +126,11 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
                 if(!rva||(rva>=exports.VirtualAddress&&uint64_t(rva)-exports.VirtualAddress<exports.Size)||rva<image.size)continue;
                 if(rva>UINTPTR_MAX-base)continue;auto destination=base+rva;
                 auto slot=base+first.AddressOfFunctions+i*sizeof(DWORD);MEMORY_BASIC_INFORMATION page{},repeatPage{};DWORD repeat{};
-                if(VirtualQueryEx(p,reinterpret_cast<void*>(destination),&page,sizeof(page))!=sizeof(page)||page.State!=MEM_COMMIT||page.Type!=MEM_PRIVATE||!Executable(page.Protect))continue;
+                if(VirtualQueryEx(p,reinterpret_cast<void*>(destination),&page,sizeof(page))!=sizeof(page)||page.State!=MEM_COMMIT||(page.Type!=MEM_PRIVATE&&page.Type!=MEM_MAPPED)||!Executable(page.Protect))continue;
                 if(!Read(p,slot,&repeat,sizeof(repeat))||repeat!=rva||!image.ReadRva(exports.VirtualAddress,&again,sizeof(again))||memcmp(&first,&again,sizeof(first))||
                    VirtualQueryEx(p,reinterpret_cast<void*>(destination),&repeatPage,sizeof(repeatPage))!=sizeof(repeatPage)||
                    page.AllocationBase!=repeatPage.AllocationBase||page.BaseAddress!=repeatPage.BaseAddress||page.Protect!=repeatPage.Protect||page.State!=repeatPage.State||page.Type!=repeatPage.Type){++gaps;continue;}
-                AddRoute(s,"Export address table routes outside image to private code (review)",path,base,slot,destination,
+                AddRoute(s,"Export address table routes outside image to non-image code (review)",path,base,slot,destination,
                     "PE export directory "+Hex(base+exports.VirtualAddress)+", ordinal "+std::to_string(uint64_t(first.Base)+i)+"; stable 32-bit export RVA "+Hex(rva)+". Forwarder strings and ordinary in-image exports are excluded.");
             }
         }
@@ -148,9 +148,9 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
                     std::pair<const char*,uintptr_t>{"dispatch",uintptr_t(first.GuardCFDispatchFunctionPointer)}}){
                     if(!slot||stop())continue;uintptr_t destination{};
                     if(!Read(p,slot,&destination,sizeof(destination))){++gaps;continue;}++guardEntries;
-                    if(!StablePrivateRoute(image,slot,destination))continue;
+                    if(!StableNonImageRoute(image,slot,destination))continue;
                     if(!image.ReadRva(config.VirtualAddress,&again,amount)||memcmp(&first,&again,amount)){++gaps;continue;}
-                    AddRoute(s,"Control-flow guard pointer routes to private executable memory (review)",path,base,slot,destination,
+                    AddRoute(s,"Control-flow guard pointer routes to non-image executable memory (review)",path,base,slot,destination,
                         "CF-instrumented image load configuration "+Hex(base+config.VirtualAddress)+", guard "+std::string(label)+" pointer slot. Default in-image and image-backed system dispatch destinations are excluded.");
                 }
             }

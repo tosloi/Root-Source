@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <cstring>
 namespace scanner {
-enum class ArchivePrefixKind {None,NativeCandidate,JavaClass,Zip};
+enum class ArchivePrefixKind {None,NativeCandidate,JavaClass,Zip,Png};
 inline ArchivePrefixKind ClassifyArchivePrefix(std::string_view bytes){
     if(bytes.size()>=2&&bytes[0]=='M'&&bytes[1]=='Z')return ArchivePrefixKind::NativeCandidate;
     if(bytes.size()<4)return ArchivePrefixKind::None;

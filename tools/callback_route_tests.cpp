@@ -57,6 +57,30 @@ int main(){try{
     config.GuardFlags=0;memcpy(image.p+0x5000,&config,sizeof(config));expect(scan().detections.empty(),"non-CF-instrumented metadata ignored");
     config.GuardFlags=IMAGE_GUARD_CF_INSTRUMENTED;config.Size=64;memcpy(image.p+0x5000,&config,sizeof(config));expect(scan().detections.empty(),"old load-config size ignored");
     config.Size=sizeof(config)+1;memcpy(image.p+0x5000,&config,sizeof(config));expect(scan().detections.empty(),"oversized load-config declaration rejected");
+    // Anonymous executable section mappings are fileless MEM_MAPPED, rather
+    // than VirtualAlloc's MEM_PRIVATE. The fixture never invokes any pointer.
+    struct Shared{HANDLE section{};void* view{};~Shared(){if(view)UnmapViewOfFile(view);if(section)CloseHandle(section);}}shared;
+    shared.section=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_EXECUTE_READWRITE,0,4096,nullptr);
+    expect(shared.section!=nullptr,"owned pagefile-backed executable section created");
+    for(size_t step=16;step<256&&!shared.view;++step){
+        const auto requested=base+step*65536;
+        if(requested<base)break;
+        shared.view=MapViewOfFileEx(shared.section,FILE_MAP_READ|FILE_MAP_WRITE|FILE_MAP_EXECUTE,0,0,4096,reinterpret_cast<void*>(requested));
+    }
+    expect(shared.view!=nullptr,"owned mapped view near fixture for 32-bit export RVA");const auto mapped=reinterpret_cast<uintptr_t>(shared.view);
+    MEMORY_BASIC_INFORMATION mappedPage{};expect(VirtualQuery(shared.view,&mappedPage,sizeof(mappedPage))==sizeof(mappedPage)&&mappedPage.Type==MEM_MAPPED,"mapped fixture memory type confirmed");
+    unsigned missed=0;
+    auto route=[&](const char* label){auto observed=scan();std::cout<<"MAPPED ROUTE "<<label<<" | findings="<<observed.detections.size()<<'\n';
+        if(observed.detections.size()!=1||observed.detections[0].address!=mapped)++missed;
+        else expect(observed.detections[0].severity==scanner::Severity::Suspicious,"mapped routes stay review evidence");};
+    auto clear=[&]{for(auto index:{IMAGE_DIRECTORY_ENTRY_TLS,IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT,IMAGE_DIRECTORY_ENTRY_EXPORT,IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG})nt.OptionalHeader.DataDirectory[index]={};};
+    clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS]={0x800,sizeof(tls)};header();pointer(0x1000,mapped);pointer(0x1008,0);route("TLS callback");
+    clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT]={0x2000,64};header();memcpy(image.p+0x2000,descriptor,sizeof(descriptor));pointer(0x3000,mapped);pointer(0x3008,0);pointer(0x3100,IMAGE_ORDINAL_FLAG64|1);pointer(0x3108,0);route("delay-load import");
+    clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT]={0x4000,0x100};header();exports.NumberOfFunctions=1;exports.AddressOfFunctions=0x4200;memcpy(image.p+0x4000,&exports,sizeof(exports));functions[0]=static_cast<DWORD>(mapped-base);memcpy(image.p+0x4200,functions,sizeof(DWORD));route("export address table");
+    clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG]={0x5000,sizeof(config)};header();config.Size=sizeof(config);config.GuardFlags=IMAGE_GUARD_CF_INSTRUMENTED;memcpy(image.p+0x5000,&config,sizeof(config));pointer(0x5500,mapped);pointer(0x5508,base+0x1800);route("CFG check pointer");
+    pointer(0x5500,base+0x1800);pointer(0x5508,mapped);route("CFG dispatch pointer");
+    expect(missed==0,"five section-backed fileless execution routes must be reviewed");
+    expect(VirtualProtect(shared.view,4096,PAGE_READWRITE,&old)!=FALSE,"mapped negative-control protection");expect(scan().detections.empty(),"non-executable shared mappings remain benign");
     scanner::ScanSummary probe;scanner::ReviewCallbackRoutes(GetCurrentProcess(),probe,cancel);
     expect(probe.detections.empty(),"ordinary test-process modules contain no private routes");expect(!probe.notes.empty(),"collector coverage notes");
     std::cout<<"PASS "<<tests<<" new TLS/delay-import route checks and real module-collector probe; no fixture instructions executed\n";return 0;

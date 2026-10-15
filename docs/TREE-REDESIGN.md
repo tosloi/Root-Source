@@ -1,3 +1,5 @@
+> Historical notes for the retired ImGui interface. The current scanner uses the WebView2 menu described in README.md.
+
 # Summer photo redesign
 
 The active background is assets/summer-oak.png: an AI-generated photorealistic summer oak with warm sunshine and no exposed roots. It replaces the earlier Blender artwork. Earlier editable Blender experiments remain in assets/tree-scene, but are not embedded in the release.

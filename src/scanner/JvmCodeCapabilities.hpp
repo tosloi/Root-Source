@@ -5,9 +5,11 @@
 namespace scanner {
 struct JvmMethodReference {std::string owner,name,descriptor;};
 enum JvmCallRole : uint32_t {JvmNoRole=0,JvmAcquire=1,JvmDecode=2,JvmDefine=4,JvmHiddenDefine=8,JvmNativeLoad=16,JvmTransform=32,
-    JvmAttach=64,JvmAgentLoad=128,JvmCodeSource=256,JvmDeleteRequest=512};
+    JvmAttach=64,JvmAgentLoad=128,JvmCodeSource=256,JvmDeleteRequest=512,JvmMapLookup=1024,JvmCompile=2048};
 inline uint32_t JvmInvocationRoles(const JvmMethodReference& call){
     const auto& owner=call.owner;const auto& name=call.name;const auto& signature=call.descriptor;
+    if(owner=="java/util/Map"&&name=="get"&&signature=="(Ljava/lang/Object;)Ljava/lang/Object;")return JvmMapLookup;
+    if(owner=="javax/tools/ToolProvider"&&name=="getSystemJavaCompiler"&&signature=="()Ljavax/tools/JavaCompiler;")return JvmCompile;
     if(owner=="java/net/URL"&&name=="openStream"&&signature=="()Ljava/io/InputStream;")return JvmAcquire;
     if(owner=="java/nio/file/Files"&&name=="readAllBytes"&&signature=="(Ljava/nio/file/Path;)[B")return JvmAcquire;
     if(owner=="java/util/Base64$Decoder"&&name=="decode"&&(signature=="([B)[B"||signature=="(Ljava/lang/String;)[B"))return JvmDecode;
@@ -34,9 +36,9 @@ inline uint32_t JvmInvocationRoles(const JvmMethodReference& call){
 }
 inline bool JvmKnownApiInvocationKind(const JvmMethodReference& call,uint8_t opcode,uint32_t constantTag){
     if(JvmInvocationRoles(call)==JvmNoRole)return true;
-    if(call.owner=="java/lang/instrument/Instrumentation")return opcode==0xb9&&constantTag==11;
+    if(call.owner=="java/lang/instrument/Instrumentation"||call.owner=="java/util/Map")return opcode==0xb9&&constantTag==11;
     if(constantTag!=10)return false;
-    const bool isStatic=call.owner=="java/lang/System"||call.owner=="java/nio/file/Files"||
+    const bool isStatic=call.owner=="java/lang/System"||call.owner=="java/nio/file/Files"||call.owner=="javax/tools/ToolProvider"||
         (call.owner=="com/sun/tools/attach/VirtualMachine"&&call.name=="attach");
     return isStatic?opcode==0xb8:(opcode==0xb6||opcode==0xb7);
 }
@@ -48,6 +50,7 @@ inline std::vector<std::string> JvmMethodCapabilityReviews(const std::vector<Jvm
     if((roles&JvmTransform)&&(roles&(JvmAcquire|JvmDecode)))messages.push_back("Bytecode acquisition/decoding and instrumentation in one method (review)");
     if((roles&JvmAttach)&&(roles&JvmAgentLoad))messages.push_back("JVM attach and agent-loading calls in one method (review)");
     if((roles&JvmCodeSource)&&(roles&JvmDeleteRequest))messages.push_back("Code-source lookup and file-deletion requests in one method (review)");
+    if((roles&JvmMapLookup)&&(roles&JvmDefine))messages.push_back("Map lookup and inherited class definition in one method (review)");
     return messages;
 }
 struct JvmMethodCodeEvidence {std::string method;std::vector<JvmMethodReference> calls;};

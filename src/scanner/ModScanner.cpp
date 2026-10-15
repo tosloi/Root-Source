@@ -3,10 +3,14 @@
 #include "scanner/ManifestReferences.hpp"
 #include "scanner/LocalArchiveRead.hpp"
 #include "scanner/ArchivePayloadEvidence.hpp"
+#include "scanner/EmbeddedPayload.hpp"
 #include "scanner/ArchiveResourceReferences.hpp"
 #include <deque>
 #include "scanner/JvmBytecode.hpp"
+#include "scanner/ClassAnalysis.hpp"
+#include "scanner/JavaExecutorEvidence.hpp"
 #include "scanner/JvmCodeCapabilities.hpp"
+#include "scanner/JvmLiteralStrings.hpp"
 #include "scanner/ModScanner.hpp"
 #include "scanner/RuntimeJars.hpp"
 #include "scanner/KnownClientEvidence.hpp"
@@ -45,93 +49,8 @@ std::string Sha256(const std::string& data) {
     for(auto c:digest){hash+=digits[c>>4];hash+=digits[c&15];}return hash;
 }
 using MethodReference=JvmMethodReference;
-struct ClassInfo { std::vector<std::string> strings,names,literals; std::vector<MethodReference> methods;std::string internalName;
-    std::vector<JvmMethodCodeEvidence> code;size_t codeUnavailable{},codeInspected{}; };
-ClassInfo ParseClass(const std::string& bytes,size_t& codeBudget) {
-    size_t offset=0;
-    auto read=[&](size_t n)->uint32_t {
-        if(n>4||n>bytes.size()-offset)throw std::runtime_error("Truncated class");
-        uint32_t v=0;while(n--)v=(v<<8)|static_cast<unsigned char>(bytes[offset++]);return v;
-    };
-    auto skip=[&](size_t n){if(n>bytes.size()-offset)throw std::runtime_error("Truncated class");offset+=n;};
-    if(read(4)!=0xCAFEBABE)throw std::runtime_error("Invalid class magic");
-    skip(4);auto count=read(2);std::vector<std::string> pool(count);ClassInfo info;
-    struct Constant { uint32_t tag{},first{},second{}; };
-    std::vector<Constant> constants(count);
-    for(uint32_t i=1;i<count;++i) {
-        auto tag=read(1);
-        constants[i].tag=tag;
-        switch(tag) {
-            case 1: {auto n=read(2);if(n>bytes.size()-offset)throw std::runtime_error("Invalid UTF8 length");pool[i]=bytes.substr(offset,n);info.strings.push_back(pool[i]);skip(n);break;}
-            case 9:case 10:case 11:case 12:constants[i].first=read(2);constants[i].second=read(2);break;
-            case 3:case 4:case 17:case 18:skip(4);break;
-            case 5:case 6:skip(8);++i;break;
-            case 7:constants[i].first=read(2);break;
-            case 8:constants[i].first=read(2);break;
-            case 16:case 19:case 20:skip(2);break;
-            case 15:skip(3);break;
-            default:throw std::runtime_error("Unsupported class constant");
-        }
-    }
-    auto entry=[&](uint32_t index,uint32_t tag)->const Constant& {
-        if(!index||index>=count||constants[index].tag!=tag)throw std::runtime_error("Invalid method reference");
-        return constants[index];
-    };
-    for(const auto& constant:constants)if(constant.tag==8){entry(constant.first,1);info.literals.push_back(pool[constant.first]);}
-    std::map<uint32_t,MethodReference> methodConstants;bool codeCandidate=false;
-    for(size_t i=1;i<constants.size();++i){const auto& c=constants[i];if(c.tag==10||c.tag==11) {
-        const auto& owner=entry(c.first,7);const auto& nt=entry(c.second,12);
-        entry(owner.first,1);entry(nt.first,1);entry(nt.second,1);
-        MethodReference reference{pool[owner.first],pool[nt.first],pool[nt.second]};
-        codeCandidate|=JvmInvocationRoles(reference)!=JvmNoRole;
-        info.methods.push_back(reference);methodConstants.emplace(uint32_t(i),std::move(reference));
-    }}
-    read(2);const auto thisClass=read(2);read(2);
-    if(thisClass<count&&constants[thisClass].tag==7&&constants[thisClass].first<count&&constants[constants[thisClass].first].tag==1)
-        info.internalName=pool[constants[thisClass].first];
-    skip(read(2)*2);
-    auto attributes=[&](bool method,const std::string& methodName){auto n=read(2);bool sawCode=false;
-        while(n--){const auto attribute=read(2);const auto length=read(4);if(length>bytes.size()-offset)throw std::runtime_error("Truncated attribute");
-            const auto end=offset+length;
-            if(method&&codeCandidate&&attribute<pool.size()&&pool[attribute]=="Code"){
-                if(sawCode){++info.codeUnavailable;info.code.clear();offset=end;continue;}sawCode=true;
-                try{
-                    if(length<12)throw std::runtime_error("Truncated Code attribute");read(2);read(2);const auto size=read(4);
-                    if(!size||size>65535||size>end-offset||size>codeBudget)throw std::runtime_error("Code extent/budget");
-                    codeBudget-=size;
-                    auto body=std::span(reinterpret_cast<const unsigned char*>(bytes.data()+offset),size);skip(size);
-                    if(end-offset<2)throw std::runtime_error("Missing exception table");const auto entries=read(2);
-                    if(entries>128||size_t(entries)*8>end-offset)throw std::runtime_error("Exception table bound");
-                    std::vector<JvmCodeHandler> handlers;
-                    for(uint32_t i=0;i<entries;++i){const auto start=read(2),finish=read(2),handler=read(2),catchType=read(2);if(catchType)entry(catchType,7);handlers.push_back({start,finish,handler});}
-                    if(end-offset<2)throw std::runtime_error("Missing Code attributes");auto nested=read(2);
-                    while(nested--){if(end-offset<6)throw std::runtime_error("Truncated Code subattribute");read(2);const auto nestedLength=read(4);if(nestedLength>end-offset)throw std::runtime_error("Code subattribute bound");skip(nestedLength);}
-                    if(offset!=end)throw std::runtime_error("Unexpected Code trailing data");
-                    const auto decoded=DecodeJvmCode(body,handlers);if(!decoded.valid||!decoded.completeFlow)throw std::runtime_error("Instruction/control-flow coverage incomplete");
-                    JvmMethodCodeEvidence evidence;evidence.method=methodName.size()<=256?methodName:"[oversized method name omitted]";std::set<uint32_t> seen;
-                    for(const auto& call:decoded.calls){
-                        if(!call.reachable||call.opcode==0xba)continue;
-                        auto found=methodConstants.find(call.constant);if(found==methodConstants.end())throw std::runtime_error("Invalid invocation reference");
-                        const auto tag=constants[call.constant].tag;
-                        if((call.opcode==0xb9&&tag!=11)||(call.opcode==0xb6&&tag!=10))throw std::runtime_error("Invocation constant tag mismatch");
-                        if(!JvmKnownApiInvocationKind(found->second,call.opcode,tag))throw std::runtime_error("Known API invocation kind mismatch");
-                        if(JvmInvocationRoles(found->second)!=JvmNoRole&&seen.insert(call.constant).second)evidence.calls.push_back(found->second);
-                    }
-                    ++info.codeInspected;if(!evidence.calls.empty())info.code.push_back(std::move(evidence));
-                }catch(const std::exception&){++info.codeUnavailable;offset=end;}
-            }else skip(length);
-        }};
-    for(int section=0;section<2;++section) {
-        auto n=read(2);while(n--) {
-            auto flags=read(2),name=read(2);skip(2);
-            if(name>=pool.size())throw std::runtime_error("Invalid member name");
-            if(!(flags&0x1000) && !pool[name].empty() && pool[name][0]!='<')info.names.push_back(pool[name]);
-            attributes(section==1,pool[name]);
-        }
-    }
-    attributes(false,{});
-    return info;
-}
+using class_analysis::ClassInfo;
+using class_analysis::ParseClass;
 struct Zip {
     mz_zip_archive zip{};bool open{};
     explicit Zip(const std::string& data) {open=mz_zip_reader_init_mem(&zip,data.data(),data.size(),0)!=0;}
@@ -145,6 +64,10 @@ struct Analyzer {
     size_t prefixProbes=0,referencedProbes=0,referencedSelections=0,prefixUnavailable=0;bool prefixLimited=false;
     std::chrono::steady_clock::duration prefixWork{};
     size_t archivePrefixProbes=0;
+    size_t containerImages=0,containerIncomplete=0,archiveContainerImages=0;
+    size_t literalBudget=16*1024*1024,builderCodeBudget=16*1024*1024,encodedInputBudget=32*1024*1024,encodedInputs=0,encodedIncomplete=0;
+    struct ContainerAllowance{size_t images{},bytes=32*1024*1024;std::chrono::steady_clock::duration work{};};
+    ContainerAllowance ordinaryContainers,referencedContainers;
     ArchivePrefixKind Probe(mz_zip_archive* zip,mz_uint index,bool referenced,bool& attempted){
         attempted=false;
         if(cancel||prefixProbes>=8192||(!referenced&&archivePrefixProbes>=128)||prefixWork>=std::chrono::seconds(2)){prefixLimited=true;return ArchivePrefixKind::None;}
@@ -159,6 +82,7 @@ struct Analyzer {
         },&prefix,0);
         prefixWork+=std::chrono::steady_clock::now()-started;
         if(prefix.bytes.size()<2)++prefixUnavailable;
+        if(prefix.bytes==std::string_view("\x89PNG",4))return ArchivePrefixKind::Png;
         return ClassifyArchivePrefix(prefix.bytes);
     }
     Analyzer(ScanSummary& s,const std::atomic<bool>& c):summary(s),cancel(c) {
@@ -170,7 +94,8 @@ struct Analyzer {
         // Keep inspection coverage without turning capability/naming into accusations.
         if(message=="Detected aim assist rotation logic"||message=="Detected triggerbot combat logic"||
            message=="Java agent capability in manifest"||message=="Possible obfuscation: dense short-name pattern"||
-           message=="Secondary code loading capability (review)") {
+           message=="Secondary code loading capability (review)"||
+           message=="Map lookup and inherited class definition in one method (review)") {
             summary.notes.push_back("Context only (not a cheat finding): "+file+" | "+
                 (message=="Detected aim assist rotation logic" ? "Rotation API references" :
                  message=="Detected triggerbot combat logic" ? "Combat API references" : message)+
@@ -197,6 +122,8 @@ struct Analyzer {
         // shared so one resource-heavy startup archive cannot consume it all.
         const auto previousProbes=archivePrefixProbes;archivePrefixProbes=0;
         struct RestoreProbeCount{size_t& value;size_t old;~RestoreProbeCount(){value=old;}}restore{archivePrefixProbes,previousProbes};
+        const auto previousContainers=archiveContainerImages;archiveContainerImages=0;
+        RestoreProbeCount restoreContainers{archiveContainerImages,previousContainers};
         const auto hash=Sha256(data);
         if(IsSuppliedDoomsdayArchive(hash))
             Finding(path,"Supplied Doomsday archive identified (SHA-256)",
@@ -260,6 +187,24 @@ struct Analyzer {
             budget-=static_cast<size_t>(stat.m_uncomp_size);
             std::string bytes(static_cast<size_t>(stat.m_uncomp_size),'\0');
             if(!mz_zip_reader_extract_to_mem(&archive.zip,i,bytes.data(),bytes.size(),0)){++skipped;continue;}
+
+            if(IsPngPayload(bytes)){
+                auto& allowance=referenced?referencedContainers:ordinaryContainers;
+                if((!referenced&&archiveContainerImages>=16)||allowance.images>=128||allowance.work>=std::chrono::seconds(1)||!allowance.bytes){++containerIncomplete;continue;}
+                ++containerImages;++allowance.images;if(!referenced)++archiveContainerImages;
+                const auto started=std::chrono::steady_clock::now();
+                const auto content=InspectEmbeddedPayload(bytes,cancel,std::min<size_t>(allowance.bytes,16*1024*1024));
+                allowance.work+=std::chrono::steady_clock::now()-started;allowance.bytes-=std::min(allowance.bytes,content.decodedBytes);
+                if(!content.complete){++containerIncomplete;summary.notes.push_back("PNG payload review incomplete in "+path+"!"+name+": "+content.reason+". Missing content is not a clean result.");}
+                for(const auto& candidate:content.findings)
+                    Finding(path,"Embedded native payload in PNG (review): "+name,
+                        "Resource "+name+" contains a bounded "+(candidate.dll?"DLL":"native executable")+
+                        " file layout via "+candidate.route+", candidate offset "+std::to_string(candidate.offset)+
+                        " within that reconstructed stream, file extent "+std::to_string(candidate.extent)+
+                        " bytes. PNG framing/CRC and native header/section bounds were checked. Payload text, filename and directory reputation were not used. "
+                        "These static bytes may be unused or legitimate; decoding/reassembly does not prove loading, injection, an external writer or cheating. Resources were not executed.",Severity::Suspicious,hash);
+                continue;
+            }
 
             if(isDll || isPotentialDisguised) {
                 const bool isPe=HasBoundedPeSignature(bytes);
@@ -359,7 +304,23 @@ struct Analyzer {
                 continue;
             }
             try {
-                auto info=ParseClass(bytes,codeBudget);++classes;++classCount;
+                auto info=ParseClass(bytes,codeBudget,literalBudget,builderCodeBudget);++classes;++classCount;encodedIncomplete+=info.literalLimited;
+                std::set<std::string> encodedPayloadHashes;
+                auto inspectEncoded=[&](std::string_view text,const std::string& origin){
+                    if(text.size()<128)return;
+                    std::string prefix;for(char c:text){if(prefix.size()==2)break;if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;prefix+=c;}if(prefix!="TV")return;
+                    if(text.size()>encodedInputBudget){++encodedIncomplete;return;}encodedInputBudget-=text.size();++encodedInputs;
+                    const auto decoded=DecodePayloadBase64(text,cancel,2*1024*1024);
+                    if(decoded.limited){++encodedIncomplete;return;}if(!decoded.valid)return;
+                    const auto native=ValidateEmbeddedPe(decoded.bytes);if(!native)return;
+                    const auto payloadHash=Sha256(decoded.bytes.substr(0,native.extent));if(!encodedPayloadHashes.insert(payloadHash).second)return;
+                    Finding(path,"Embedded encoded native payload in class (review): "+name,
+                        "Class resource "+name+" contains a bounded "+(native.dll?"DLL":"native executable")+" layout after strict complete Base64 decoding of "+origin+
+                        ", extent "+std::to_string(native.extent)+" bytes, decoded candidate SHA-256 "+payloadHash+
+                        ". Native headers/sections were validated; a client name or API string was not required. This is static content, not proof it was decoded, loaded, injected or used to cheat. No class or native code was executed.",Severity::Suspicious,hash);
+                };
+                for(const auto& literal:info.literals)inspectEncoded(literal,"one CONSTANT_String literal (possibly unused)");
+                for(const auto& literal:info.assembled)inspectEncoded(literal.text,"a typed linear literal-only StringBuilder/StringBuffer sequence at bytecode offset "+std::to_string(literal.pc)+", "+std::to_string(literal.parts)+" parts; method execution is unverified");
                 // Inspect referenced resources before ordinary prefix sampling can
                 // exhaust its per-archive allowance. A literal selects bytes only.
                 for(const auto& literal:info.literals)for(const auto& candidate:ArchiveResourceReferenceCandidates(literal,info.internalName)){
@@ -378,6 +339,8 @@ struct Analyzer {
                     evidence+="normal branch reachability and handlers covering reached instructions were considered; exception types and thrown paths remain conservative. Unused constant-pool references and bytes inside operands do not count. No receiver/data-flow, feasible branch predicate, method invocation, class loading or execution was established. Plugin loaders, instrumentation and mod frameworks can legitimately match.";
                     Finding(path,message,evidence,Severity::Suspicious,hash);
                 }
+                if(const auto identity=VoraClassEvidence(info);!identity.empty())Finding(path,"Vora Java executor components (review): "+info.internalName,
+                    "Class resource "+name+" matches "+identity+". Full class structure and typed declarations were parsed; code evidence uses instruction boundaries and reachable calls when applicable. Archive filename was not used. This identifies executor code in the inspected archive, not proof that an agent attached, a script ran or cheating occurred.",Severity::Suspicious,hash);
                 const auto logicalName=info.internalName.empty()?name:info.internalName+".class";
                 if(logicalName!=name)summary.notes.push_back("Class internal-name reference recovered in "+path+"!"+name+
                     ". Class bytes are analyzed independently of the resource name; a declaration is not proof of loading.");
@@ -1054,6 +1017,11 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
     }
     for(size_t i=0;i<manifestPending.size()&&!cancel&&i<64;++i){const auto linked=manifestPending[i].first;inspect(linked,false);}
     summary.notes.push_back("Manifest-linked archive review: "+std::to_string(manifestReferences)+" references considered, "+std::to_string(manifestUnavailable)+" unavailable/unsupported/limited. Local relative JAR/ZIP references only; depth two, 64-reference and existing input/decompression limits. Missing or changed files do not establish absence of loading.");
+    summary.notes.push_back("Embedded PNG payload review: "+std::to_string(analyzer.containerImages)+" images, "+std::to_string(analyzer.containerIncomplete)+
+        " incomplete/skipped observations. Separate referenced/ordinary pools each allow 128 images/one second/32 MiB decoded bytes; ordinary work is capped at 16 images per archive. "
+        "Ordinary resources cannot consume reserved class-reference review work. Each input is at most 8 MiB, 1024 chunks and 100 ms. "
+        "Supports IEND trailing bytes, same-type ancillary chunks, strict complete base64 text, compressed PNG text and inflated IDAT streams. "
+        "Does not reconstruct arbitrary separate files, PNG filters/pixel-channel encodings, encryption or truncated/unsupported payloads. Findings describe static structure, not actual injection.");
     summary.notes.push_back("Archive resource-prefix review: "+std::to_string(analyzer.prefixProbes)+
         " otherwise-unclassified resources probed, "+std::to_string(analyzer.referencedProbes)+" prioritized by class string references; "+
         std::to_string(analyzer.referencedSelections)+" reference selections, "+std::to_string(analyzer.prefixUnavailable)+" prefix reads unavailable. "
@@ -1061,6 +1029,10 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
         (analyzer.prefixLimited?std::string(" reached; coverage incomplete"):std::string(""))+
         ". Full class entries are processed first, then exact root/package-relative CONSTANT_String resource candidates receive priority. "
         "References do not prove access or loading. Four-byte magic selects candidates; full bounded extraction/CRC checks precede analysis. Computed/encoded references, changed/deleted/encrypted/oversized resources and exhausted budgets remain gaps.");
+    summary.notes.push_back("Encoded class payload review: "+std::to_string(analyzer.encodedInputs)+" literal/constructed strings inspected, "+std::to_string(analyzer.encodedIncomplete)+
+        " limited observations. Complete strict Base64 and native-file section validation required. Only literal-only typed StringBuilder/StringBuffer chains without internal branch/handler entries are reconstructed. "
+        "Bounds: 16 MiB construction work, 16 MiB separate builder-only bytecode, 32 MiB encoded input, 256 parts/2 MiB per string, 32 strings/4 MiB per method. Native Base64 prefix selects candidates; UTF8 constant references are deduplicated before copying. "
+        "Computed keys, fields/locals, arbitrary arrays, invokedynamic concatenation and encrypted payloads remain gaps. Static content does not establish invocation or injection.");
     summary.notes.push_back("Instruction-based archive review: "+std::to_string(analyzer.codeInspected)+" candidate methods decoded, "+
         std::to_string(analyzer.codeUnavailable)+" unavailable/limited; 32 MiB aggregate code and 128-review limits. Only direct typed invocation sites with normal branch reachability and exception edges from reached protected instructions are considered. Reflection, invokedynamic resolution, data flow and actual execution are not established.");
     summary.notes.push_back("Mod Analyzer: evaluated "+std::to_string(analyzer.archives)+" mod archives, "+std::to_string(analyzer.classes)+" class files, "+std::to_string(analyzer.skipped)+" skipped/unreadable items. Static bytecode decompilation; no mod code executed.");

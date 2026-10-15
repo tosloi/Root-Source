@@ -14,13 +14,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 TESTS = [
     'ScannerTests', 'LocationTests', 'ThreadSnapshotTests', 'RemoteExportTests',
-    'ImageCodeTests', 'ContextTests', 'FilelessTests', 'JournalTests',
+    'ImageCodeTests', 'ContextTests', 'FilelessTests', 'ScriptBlockFragmentTests', 'JournalTests',
     'JournalProgressTests', 'ModTests', 'RuntimeJarTests', 'InjectionTests',
-    'MappingTests', 'NativeLoaderTests', 'JvmReviewTests', 'JvmReviewIntegrationTests',
-    'CallbackRouteTests', 'JvmLaunchInputTests', 'MainImageTests', 'LocalArchiveReadTests',
+    'MappingTests', 'FilelessLayoutTests', 'NativeLoaderTests', 'JvmReviewTests', 'JvmReviewIntegrationTests',
+    'CallbackRouteTests', 'JvmLaunchInputTests', 'MainImageTests', 'ProcessTrustTests', 'MsbuildProjectTests', 'LocalArchiveReadTests',
     'JvmArgumentPolicyTests', 'TelemetryEntryTests', 'ArchiveResourceTests',
-    'JvmBytecodeTests', 'JvmCodeReviewTests', 'DetourEntryTests', 'UsnRecordTests',
-    'JvmCacheSegmentTests', 'DecoderFuzzTests',
+    'JvmBytecodeTests', 'JvmCodeReviewTests', 'JvmLiteralTests', 'DetourEntryTests', 'UsnRecordTests',
+    'JvmCacheSegmentTests', 'DecoderFuzzTests', 'EmbeddedPayloadTests', 'EmbeddedPayloadFuzzTests', 'PePngResourceTests', 'ClrChunkTests', 'PayloadHostTests',
 ]
 
 def sha(path):
@@ -28,11 +28,13 @@ def sha(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 def source_hashes():
-    suffixes = {'.cpp', '.c', '.h', '.hpp', '.inc', '.rc', '.html'}
+    suffixes = {'.cpp', '.c', '.h', '.hpp', '.inc', '.rc', '.html', '.css', '.js'}
     paths = [ROOT / 'CMakeLists.txt']
     paths += [p for p in (ROOT / 'src').rglob('*') if p.is_file() and p.suffix in suffixes]
-    paths += [ROOT / p for p in ('assets/root.ico', 'assets/fonts/Poppins-Regular.ttf',
+    paths += [ROOT / p for p in ('assets/root.ico', 'assets/root-icon.png', 'assets/fonts/Poppins-Regular.ttf',
                'assets/fonts/Poppins-Bold.ttf', 'assets/fonts/Poppins-SemiBold.ttf', 'assets/summer-oak.rgba')]
+    paths += [p for p in (ROOT / 'assets/webui').rglob('*') if p.is_file()]
+    paths += [p for p in (ROOT / 'third_party/webview2').rglob('*') if p.is_file()]
     return {p.relative_to(ROOT).as_posix(): sha(p) for p in sorted(paths)}
 
 def main():
@@ -41,6 +43,7 @@ def main():
     parser.add_argument('--java', required=True)
     parser.add_argument('--live-pid', type=int)
     parser.add_argument('--asan-executable', type=Path)
+    parser.add_argument('--embedded-asan-executable', type=Path)
     args = parser.parse_args()
     build, output = ROOT / 'build-ninja', ROOT / 'release'
     cache_text = (build / 'CMakeCache.txt').read_text(encoding='utf-8')
@@ -83,10 +86,19 @@ def main():
     if args.asan_executable:
         asan = args.asan_executable.resolve()
         dependencies = [ROOT / 'tools/decoder_fuzz_tests.cpp', ROOT / 'src/scanner/JvmBytecode.hpp',
-                        ROOT / 'src/scanner/DetourEntry.hpp', ROOT / 'src/scanner/ArchivePayloadEvidence.hpp']
+                        ROOT / 'src/scanner/DetourEntry.hpp', ROOT / 'src/scanner/ArchivePayloadEvidence.hpp',
+                        ROOT / 'src/scanner/JvmLiteralStrings.hpp', ROOT / 'src/scanner/JvmCodeCapabilities.hpp']
         if not asan.is_file() or asan.stat().st_mtime_ns < max(p.stat().st_mtime_ns for p in dependencies):
             raise RuntimeError('AddressSanitizer decoder executable is missing or stale')
         run('DecoderFuzzAddressSanitizer', [asan])
+    if args.embedded_asan_executable:
+        asan = args.embedded_asan_executable.resolve()
+        dependencies = [ROOT / 'tools/embedded_payload_fuzz_tests.cpp', ROOT / 'tools/embedded_payload_fixtures.hpp']
+        dependencies += [ROOT / 'src/scanner' / name for name in (
+            'EmbeddedPayload.hpp', 'PayloadBase64.hpp', 'PePngResources.hpp', 'ClrPayloadChunks.hpp')]
+        if not asan.is_file() or asan.stat().st_mtime_ns < max(p.stat().st_mtime_ns for p in dependencies):
+            raise RuntimeError('AddressSanitizer embedded parser executable is missing or stale')
+        run('EmbeddedPayloadAddressSanitizer', [asan])
 
     reference = None
     if args.live_pid:

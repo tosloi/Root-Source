@@ -7,7 +7,8 @@
 namespace scanner {
 struct JvmCodeHandler {size_t start{},end{},handler{};};
 struct JvmCodeCall {size_t pc{};uint16_t constant{};uint8_t opcode{};bool reachable{};};
-struct JvmDecodedCode {bool valid{},completeFlow{true};std::string reason;std::vector<JvmCodeCall> calls;size_t instructions{};};
+struct JvmCodeStep {size_t pc{},length{};uint8_t opcode{};bool reachable{},branchEntry{};};
+struct JvmDecodedCode {bool valid{},completeFlow{true};std::string reason;std::vector<JvmCodeCall> calls;size_t instructions{};std::vector<JvmCodeStep> steps;};
 // Instruction/branch decoding only. This is not a JVM verifier, interpreter,
 // data-flow proof, or evidence that the method was loaded or executed.
 inline JvmDecodedCode DecodeJvmCode(std::span<const unsigned char> code,std::span<const JvmCodeHandler> handlers={}){
@@ -101,6 +102,11 @@ inline JvmDecodedCode DecodeJvmCode(std::span<const unsigned char> code,std::spa
         }
     }
     for(auto& call:out.calls)call.reachable=reached[size_t(index[call.pc])];
+    std::vector<bool> entries(instructions.size());entries[0]=true;
+    for(const auto& instruction:instructions)for(auto target:instruction.targets)entries[size_t(index[target])]=true;
+    for(const auto& handler:handlers)entries[size_t(index[handler.handler])]=true;
+    out.steps.reserve(instructions.size());
+    for(size_t i=0;i<instructions.size();++i){const auto& instruction=instructions[i];out.steps.push_back({instruction.pc,instruction.next-instruction.pc,code[instruction.pc],reached[i],entries[i]});}
     out.instructions=instructions.size();out.valid=true;return out;
 }
 }

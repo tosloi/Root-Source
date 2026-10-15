@@ -5,3 +5,10 @@
 301 RCDATA "report/report.html"
 
 302 RCDATA "../assets/summer-oak.rgba"
+
+401 RCDATA "../assets/webui/index.html"
+402 RCDATA "../assets/webui/styles.css"
+403 RCDATA "../assets/webui/native.css"
+404 RCDATA "../assets/webui/app.js"
+
+405 RCDATA "../assets/root-icon.png"

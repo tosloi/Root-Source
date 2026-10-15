@@ -44,3 +44,10 @@ assert.match(paths.querySelector('.path-help').textContent,/Ctrl\+C/);
 for(const path of ['','Event log: PowerShell / record 123','javascript:alert(1)','https://example.com/a','\\\\server\\share\\a.dll','C:/mods/../a.dll','C:/a.dll:stream'])assert.equal(makeReport(path).querySelector('.path-actions'),null);
 assert.equal(makeReport('C:/a.dll').querySelector('.path-actions a').getAttribute('href'),'rootscanner://location/'+ 'a'.repeat(32));
 assert.deepEqual(errors,[]);process.stdout.write('PASS native Explorer links, nested archives, clipboard fallback and unsupported paths\n');
+
+assert.equal(d.querySelector('.intro'),null,'requested report heading removed');
+assert.equal(d.querySelector('.metrics'),null,'requested summary cards removed');
+assert.equal(d.querySelector('.brand strong').textContent,'root');
+assert.equal(d.querySelector('.context #pid').textContent,'6320','PID retained in scan details');
+assert.ok(d.querySelector('link[rel="icon"]').href.startsWith('data:image/png;base64,iVBOR'));
+process.stdout.write('PASS removed overview/cards, retained scan identity, matching wordmark and static PNG icon\n');

@@ -2,6 +2,11 @@
 #include "scanner/StagerIndicators.hpp"
 #include "scanner/ExecutionReview.hpp"
 #include "scanner/SystemForensics.hpp"
+#include "scanner/EmbeddedPayload.hpp"
+#include "scanner/LocalArchiveRead.hpp"
+#include "scanner/PayloadHostChecks.hpp"
+#include "scanner/ProcessTrustChecks.hpp"
+#include "scanner/MsbuildProjectReview.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -42,49 +47,7 @@
 namespace scanner {
 namespace {
 
-FileSignatureState ReviewFileSignature(const std::wstring& path) {
-    WINTRUST_FILE_INFO file{};file.cbStruct=sizeof(file);file.pcwszFilePath=path.c_str();
-    WINTRUST_DATA data{};data.cbStruct=sizeof(data);data.dwUIChoice=WTD_UI_NONE;data.fdwRevocationChecks=WTD_REVOKE_NONE;
-    data.dwUnionChoice=WTD_CHOICE_FILE;data.pFile=&file;data.dwStateAction=WTD_STATEACTION_VERIFY;
-    data.dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL;GUID policy=WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    LONG status=WinVerifyTrust(nullptr,&policy,&data);data.dwStateAction=WTD_STATEACTION_CLOSE;WinVerifyTrust(nullptr,&policy,&data);
-    if(status==ERROR_SUCCESS)return FileSignatureState::Signed;
-    if(status!=TRUST_E_NOSIGNATURE)return FileSignatureState::Invalid;
-    // Windows binaries may be catalog signed without embedded Authenticode.
-    HANDLE handle=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-    if(handle==INVALID_HANDLE_VALUE)return FileSignatureState::Unavailable;
-    LARGE_INTEGER size{};
-    if(!GetFileSizeEx(handle,&size)||size.QuadPart<0||size.QuadPart>64LL*1024*1024){CloseHandle(handle);return FileSignatureState::Unavailable;}
-    bool unavailable=false,foundCatalog=false;
-    for(const auto* algorithm:{BCRYPT_SHA256_ALGORITHM,BCRYPT_SHA1_ALGORITHM}) {
-        HCATADMIN admin{};
-        if(!CryptCATAdminAcquireContext2(&admin,nullptr,algorithm,nullptr,0)){unavailable=true;continue;}
-        DWORD length=0;
-        CryptCATAdminCalcHashFromFileHandle2(admin,handle,&length,nullptr,0);
-        if(!length||length>128){unavailable=true;CryptCATAdminReleaseContext(admin,0);continue;}
-        std::vector<BYTE> hash(length);
-        LARGE_INTEGER zero{};SetFilePointerEx(handle,zero,nullptr,FILE_BEGIN);
-        if(!CryptCATAdminCalcHashFromFileHandle2(admin,handle,&length,hash.data(),0)){unavailable=true;CryptCATAdminReleaseContext(admin,0);continue;}
-        HCATINFO catalog=CryptCATAdminEnumCatalogFromHash(admin,hash.data(),length,0,nullptr);
-        if(catalog){
-            foundCatalog=true;CATALOG_INFO info{};info.cbStruct=sizeof(info);
-            if(CryptCATCatalogInfoFromContext(catalog,&info,0)) {
-                std::wstring tag;const wchar_t* hex=L"0123456789ABCDEF";for(DWORD i=0;i<length;++i){tag+=hex[hash[i]>>4];tag+=hex[hash[i]&15];}
-                WINTRUST_CATALOG_INFO member{};member.cbStruct=sizeof(member);member.pcwszCatalogFilePath=info.wszCatalogFile;
-                member.pcwszMemberTag=tag.c_str();member.pcwszMemberFilePath=path.c_str();member.hMemberFile=handle;member.pbCalculatedFileHash=hash.data();member.cbCalculatedFileHash=length;member.hCatAdmin=admin;
-                WINTRUST_DATA trust{};trust.cbStruct=sizeof(trust);trust.dwUIChoice=WTD_UI_NONE;trust.fdwRevocationChecks=WTD_REVOKE_NONE;
-                trust.dwUnionChoice=WTD_CHOICE_CATALOG;trust.pCatalog=&member;trust.dwStateAction=WTD_STATEACTION_VERIFY;trust.dwProvFlags=WTD_CACHE_ONLY_URL_RETRIEVAL;
-                LONG result=WinVerifyTrust(nullptr,&policy,&trust);trust.dwStateAction=WTD_STATEACTION_CLOSE;WinVerifyTrust(nullptr,&policy,&trust);
-                CryptCATAdminReleaseCatalogContext(admin,catalog,0);CryptCATAdminReleaseContext(admin,0);
-                if(result==ERROR_SUCCESS){CloseHandle(handle);return FileSignatureState::Signed;}continue;
-            }
-            unavailable=true;CryptCATAdminReleaseCatalogContext(admin,catalog,0);
-        }
-        CryptCATAdminReleaseContext(admin,0);
-    }
-    CloseHandle(handle);
-    return foundCatalog?FileSignatureState::Invalid:(unavailable?FileSignatureState::Unavailable:FileSignatureState::Unsigned);
-}
+FileSignatureState ReviewFileSignature(const std::wstring& path) {return ReviewExecutableSignature(path);}
 
 static const char* const kWhitelistedLaunchers[] = {
     "modrinth app.exe", "modrinth.exe", "prism launcher.exe", "prismlauncher.exe",
@@ -129,7 +92,6 @@ const std::vector<std::string> kKnownVulnerableDrivers = {
     "amifldrv64.sys", "pcileech.sys", "mapmem.sys", "winio64.sys", "inpoutx64.sys"
 };
 } // namespace
-FileSignatureState ReviewExecutableSignature(const std::wstring& path) {return ReviewFileSignature(path);}
 
 std::string Sha256FileForEvidence(const std::filesystem::path& path);
 
@@ -300,6 +262,8 @@ EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath
 }
 
 static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+    ReviewRunningPayloadHosts(summary,cancel);
+    ReviewRunningProcessTrust(summary,cancel);
     std::unordered_map<DWORD,uint64_t> liveStagerEvidence;
     std::unordered_set<std::string> reportedMessages;
 
@@ -818,6 +782,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             return Utf8(wide.data(), wide.size());
         };
         std::vector<DWORD> msbuildPids;
+        size_t msbuildProjectReviews=0;
         std::vector<DWORD> candidateStagerPids;
         HANDLE pSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (pSnap != INVALID_HANDLE_VALUE) {
@@ -843,8 +808,10 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         const std::string lowerFullPath = ToLowerStr(fullPath);
                         std::string commandLine;
                         if (procName == "msbuild.exe") {
-                            HANDLE commandProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+                            HANDLE commandProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pe.th32ProcessID);
                             if (commandProcess) {
+                                if(msbuildProjectReviews++<16)ReviewActiveMsbuildProject(commandProcess,summary,cancel);
+                                else summary.notes.push_back("Active MSBuild project inspection reached the 16-process bound; remaining projects not inspected.");
                                 commandLine = queryProcessCommandLine(commandProcess);
                                 CloseHandle(commandProcess);
                             }
@@ -1180,34 +1147,33 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             const auto executableLookback = std::chrono::minutes(5);
             size_t visited = 0, reported = 0;
             size_t containerChecks = 0;
-            auto readRecentContainer = [](const std::filesystem::path& file, std::vector<BYTE>& bytes) {
-                std::error_code sizeEc;
-                const auto fileSize = std::filesystem::file_size(file, sizeEc);
-                if (sizeEc || fileSize == 0 || fileSize > 8ull * 1024ull * 1024ull) return false;
-                std::ifstream input(file, std::ios::binary);
-                if (!input) return false;
-                bytes.resize(static_cast<size_t>(fileSize));
-                input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-                return input.good() || input.eof();
+            auto readRecentContainer = [&](const std::filesystem::path& file, std::vector<BYTE>& bytes) {
+                std::string data,reason;
+                if(!ReadLocalArchive(file,8*1024*1024,data,reason,cancel))return false;
+                bytes.assign(data.begin(),data.end());return !bytes.empty();
             };
-            auto hasEmbeddedPayload = [](const std::vector<BYTE>& bytes, bool pngLike) {
+            size_t pngArtifacts=0,pngArtifactIncomplete=0,pngArtifactBudget=32*1024*1024;
+            std::chrono::steady_clock::duration pngArtifactWork{};
+            auto hasEmbeddedPayload = [&](const std::vector<BYTE>& bytes, bool pngLike) {
                 if (bytes.size() < 16) return std::pair<bool, std::string>{false, {}};
                 const bool validPng = bytes.size() >= 8 &&
                     bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' &&
                     bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A;
+                if(validPng){
+                    if(pngArtifacts>=64||pngArtifactWork>=std::chrono::seconds(1)||!pngArtifactBudget){++pngArtifactIncomplete;return std::pair<bool,std::string>{false,{}};}
+                    ++pngArtifacts;const auto started=std::chrono::steady_clock::now();
+                    const auto reviewed=InspectEmbeddedPayload(std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size()),cancel,std::min<size_t>(pngArtifactBudget,8*1024*1024));
+                    pngArtifactWork+=std::chrono::steady_clock::now()-started;pngArtifactBudget-=std::min(pngArtifactBudget,reviewed.decodedBytes);
+                    if(!reviewed.complete)++pngArtifactIncomplete;
+                    if(reviewed.findings.empty())return std::pair<bool,std::string>{false,{}};
+                    return std::pair<bool,std::string>{true,"bounded native file layout via "+reviewed.findings.front().route};
+                }
+                if(pngLike)return std::pair<bool,std::string>{false,{}};
                 const size_t start = pngLike && validPng ? 8 : 2;
                 bool embeddedPe = false;
                 bool embeddedZip = false;
                 for (size_t i = start; i + 4 <= bytes.size(); ++i) {
-                    if (bytes[i] == 'M' && bytes[i + 1] == 'Z' && i + 0x40 < bytes.size()) {
-                        const size_t peLimit = std::min(bytes.size(), i + 0x400);
-                        for (size_t p = i + 2; p + 4 <= peLimit; ++p) {
-                            if (bytes[p] == 'P' && bytes[p + 1] == 'E' && bytes[p + 2] == 0 && bytes[p + 3] == 0) {
-                                embeddedPe = true;
-                                break;
-                            }
-                        }
-                    }
+                    if(bytes[i]=='M'&&bytes[i+1]=='Z'&&ValidateEmbeddedPe(std::string_view(reinterpret_cast<const char*>(bytes.data()+i),bytes.size()-i)))embeddedPe=true;
                     if (bytes[i] == 'P' && bytes[i + 1] == 'K' && bytes[i + 2] == 3 && bytes[i + 3] == 4) {
                         embeddedZip = true;
                     }
@@ -1360,11 +1326,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         if (readRecentContainer(path, payloadBytes)) {
                             const auto payload = hasEmbeddedPayload(payloadBytes, ext == ".png");
                             if (payload.first) {
-                                const bool attributedStager = effectiveMarkerName;
-                                Emit(attributedStager ? "Wazovski bypass ez embedded payload (review)" : "Embedded payload container (review)",
-                                     attributedStager ? Severity::Detect : Severity::Suspicious,
+                                Emit("Embedded payload container (review)",Severity::Suspicious,
                                      "Recent file '" + path.string() + "' contains an " + payload.second +
-                                     " beyond its normal container header. Its timestamp overlaps the MSBuild/localhost review window; inspect the file and correlate it with the selected Java process.",
+                                     " beyond its normal container header. This is current static content; filesystem timestamps, names, and directories do not prove execution, a stager, injection or a link to the selected Java process. Resources were not executed.",
                                      path.string(), Sha256FileForEvidence(path));
                             }
                         }
@@ -1373,6 +1337,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             }
             summary.notes.push_back("Recent stager artifact review: visited " + std::to_string(visited) +
                 " bounded filesystem entries and reported " + std::to_string(reported) + " marker-named files.");
+            summary.notes.push_back("Recent PNG artifact inspection: "+std::to_string(pngArtifacts)+" images, "+std::to_string(pngArtifactIncomplete)+
+                " incomplete/skipped; 64-image/one-second/32 MiB decoded work bound. Files are opened without reparse traversal and checked for size/time stability. Browser/cache traversal exclusions and timestamp/input limits remain coverage gaps; no process execution inferred.");
         }
     }
 

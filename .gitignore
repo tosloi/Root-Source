@@ -49,3 +49,6 @@ analysis/**
 !analysis/doomsday/
 !analysis/doomsday/*.py
 !analysis/doomsday/ANALYSIS.md
+
+# Bundled Microsoft WebView2 static loader, required for scanner builds.
+!third_party/webview2/x64/WebView2LoaderStatic.lib

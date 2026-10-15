@@ -449,7 +449,10 @@ int main() {
         if (!foundJnic) throw std::runtime_error("Failed to detect Jnic Obfuscator Functions");
         if (!foundCheatT) throw std::runtime_error("Failed to detect Generic Cheat T");
         if (!foundModifications) throw std::runtime_error("Failed to detect Generic Modifications");
-        if (!foundKeyauth) throw std::runtime_error("Failed to detect Keyauth Connection");
+        if (!foundKeyauth) {
+            for(const auto& note:summary.notes)if(note.find("exception")!=std::string::npos||note.starts_with("Running DLL"))std::cerr<<note<<'\n';
+            throw std::runtime_error("Failed to detect Keyauth Connection");
+        }
         if (!foundEauth) throw std::runtime_error("Failed to detect eAuth Connection");
         if (!foundBloom) throw std::runtime_error("Failed to detect Bloom Client Connection");
         if (!foundDragonite) throw std::runtime_error("Failed to detect Dragonite Client Connection");

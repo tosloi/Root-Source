@@ -1,5 +1,6 @@
 #include "scanner/JournalChecks.hpp"
 #include "scanner/JournalRecordEvidence.hpp"
+#include "scanner/JavaExecutorEvidence.hpp"
 #include "scanner/UsnRecordParser.hpp"
 #include <chrono>
 #include <iterator>
@@ -191,7 +192,8 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
     std::unordered_set<uintptr_t> reportedUnbackedPes;
     std::unordered_set<std::string> detectedInjectedJars;
     std::unordered_set<uintptr_t> checkedAllocBases;
-    size_t ordinaryClasses = 0;
+    size_t ordinaryClasses = 0, executorCandidates = 0, executorBytes = 0;
+    bool executorLimited = false;
 
     // 1. Scan memory for unbacked executable PE images (Manual Mapping / Reflective DLL injection)
     while (addr < maxAddr && !cancel.load()) {
@@ -701,6 +703,34 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                     // 2b. Bare in-memory .class file check (0xCAFEBABE) loaded via defineClass() without a JAR container
                     if (i + 10 <= bytesRead &&
                         chunk[i] == 0xCA && chunk[i + 1] == 0xFE && chunk[i + 2] == 0xBA && chunk[i + 3] == 0xBE) {
+                        // The name only routes bounded parsing; findings require the declared
+                        // class, typed entry points or reachable loader calls, and stable bytes.
+                        const size_t candidateSize = (std::min<size_t>)(bytesRead-i, 128*1024);
+                        const std::string candidate(reinterpret_cast<const char*>(chunk.data()+i),candidateSize);
+                        if(candidate.find("com/vora/agent/")!=std::string::npos) {
+                            if(executorCandidates>=64 || candidateSize>4*1024*1024-executorBytes)executorLimited=true;
+                            else {
+                                ++executorCandidates;executorBytes+=candidateSize;
+                                try {
+                                    size_t codeBudget=128*1024,literalBudget=0,builderBudget=0;
+                                    const auto parsed=class_analysis::ParseClass(candidate,codeBudget,literalBudget,builderBudget);
+                                    const auto evidence=VoraClassEvidence(parsed);
+                                    if(!evidence.empty() && parsed.extent && parsed.extent<=candidate.size()) {
+                                        std::vector<unsigned char> stable(parsed.extent);SIZE_T stableRead=0;
+                                        if(ReadProcessMemory(process,reinterpret_cast<const void*>(base+i),stable.data(),stable.size(),&stableRead)&&
+                                           stableRead==stable.size()&&!memcmp(stable.data(),candidate.data(),stable.size())&&
+                                           detectedInjectedJars.insert("vora:"+parsed.internalName).second) {
+                                            Detection d;d.message="Vora executor class bytes observed (review): "+parsed.internalName;
+                                            d.severity=Severity::Suspicious;d.address=base+i;d.baseAddress=base;d.hits=1;
+                                            d.sourceFile="Process memory @ "+HexStr(base+i);
+                                            d.evidence="Two matching reads of a complete class structure: "+evidence+
+                                                ". Class bytes do not prove that the JVM defined or executed this class, attached an agent, or ran a script.";
+                                            summary.detections.push_back(std::move(d));
+                                        }
+                                    }
+                                }catch(const std::exception&){}
+                            }
+                        }
                         uint16_t minorVer = (static_cast<uint16_t>(chunk[i + 4]) << 8) | chunk[i + 5];
                         uint16_t majorVer = (static_cast<uint16_t>(chunk[i + 6]) << 8) | chunk[i + 7];
                         uint16_t cpCount  = (static_cast<uint16_t>(chunk[i + 8]) << 8) | chunk[i + 9];
@@ -798,6 +828,9 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
 
     }
 
+    summary.notes.push_back("Executor class-byte review: "+std::to_string(executorCandidates)+" routed candidates, "+std::to_string(executorBytes)+
+        " bytes parsed; first 64 KiB of readable private regions sized 1 KiB to 32 MiB only. Full class must fit the sampled bytes. " +
+        (executorLimited?std::string("Candidate/work limit reached; coverage incomplete."):std::string("Maximum 64 candidates and 4 MiB parsing work; absence is not proof of no agent.")));
     if (ordinaryClasses)
         summary.notes.push_back("Context only: observed " + std::to_string(ordinaryClasses) +
             " Java class records without a specific cheat marker. Class bytes in private memory are normal JVM activity and are not counted as injected classes.");

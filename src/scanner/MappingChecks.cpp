@@ -19,19 +19,31 @@ bool Sections(HANDLE process,uintptr_t base,uintptr_t allocation,const IMAGE_SEC
         if(!rva||rva%4096||!size||rva<end||rva+size>limit||rva+size>UINTPTR_MAX-base)return false;
         end=rva+size;
         // Validate every region spanned by the section, not only its first page.
+        bool allReadable=true;
         for(uintptr_t cursor=base+rva;cursor<base+rva+size;) {
             MEMORY_BASIC_INFORMATION m{};
             if(VirtualQueryEx(process,reinterpret_cast<void*>(cursor),&m,sizeof(m))!=sizeof(m)||m.State!=MEM_COMMIT||
-               reinterpret_cast<uintptr_t>(m.AllocationBase)!=allocation||!Readable(m.Protect))return false;
-            if((s.Characteristics&IMAGE_SCN_MEM_EXECUTE)&&!Executable(m.Protect))return false;
+               reinterpret_cast<uintptr_t>(m.AllocationBase)!=allocation)return false;
+            if(s.Characteristics&IMAGE_SCN_MEM_EXECUTE){if(!Executable(m.Protect))return false;}
+            else if(!Readable(m.Protect))return false;
+            allReadable&=Readable(m.Protect);
             const auto next=reinterpret_cast<uintptr_t>(m.BaseAddress)+m.RegionSize;
             if(next<=cursor)return false;
             cursor=next;
         }
         if(s.Characteristics&IMAGE_SCN_MEM_EXECUTE)code=true;
-        else if(s.Characteristics&IMAGE_SCN_MEM_READ)data=true;
+        if((s.Characteristics&(IMAGE_SCN_MEM_READ|IMAGE_SCN_MEM_WRITE))&&allReadable)data=true;
     }
     return code&&data;
+}
+bool ReadMetadata(HANDLE process,uintptr_t address,void* destination,size_t length,uintptr_t allocation){
+    if(length>UINTPTR_MAX-address)return false;
+    for(uintptr_t cursor=address;cursor<address+length;){MEMORY_BASIC_INFORMATION page{};
+        if(VirtualQueryEx(process,reinterpret_cast<void*>(cursor),&page,sizeof(page))!=sizeof(page)||page.State!=MEM_COMMIT||
+           reinterpret_cast<uintptr_t>(page.AllocationBase)!=allocation||!Readable(page.Protect))return false;
+        auto next=reinterpret_cast<uintptr_t>(page.BaseAddress)+page.RegionSize;if(next<=cursor)return false;cursor=next;
+    }
+    SIZE_T got{};return ReadProcessMemory(process,reinterpret_cast<void*>(address),destination,length,&got)&&got==length;
 }
 }
 bool InspectMappedImage(HANDLE process,uintptr_t base,MappedImageEvidence& result) {
@@ -43,15 +55,17 @@ bool InspectMappedImage(HANDLE process,uintptr_t base,MappedImageEvidence& resul
     if(!ReadProcessMemory(process,reinterpret_cast<void*>(base),bytes.data(),bytes.size(),&got)||got!=bytes.size())return false;
     IMAGE_DOS_HEADER dos{};memcpy(&dos,bytes.data(),sizeof(dos));
     if(dos.e_magic==IMAGE_DOS_SIGNATURE) {
-        if(dos.e_lfanew<0||size_t(dos.e_lfanew)>bytes.size()-sizeof(IMAGE_NT_HEADERS64))return false;
-        IMAGE_NT_HEADERS64 nt{};memcpy(&nt,bytes.data()+dos.e_lfanew,sizeof(nt));
+        if(dos.e_lfanew<64||size_t(dos.e_lfanew)>65536-sizeof(IMAGE_NT_HEADERS64)||size_t(dos.e_lfanew)>UINTPTR_MAX-base)return false;
+        IMAGE_NT_HEADERS64 nt{};
+        if(!ReadMetadata(process,base+dos.e_lfanew,&nt,sizeof(nt),allocation))return false;
         if(nt.Signature!=IMAGE_NT_SIGNATURE||nt.FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64||
            nt.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC||nt.FileHeader.SizeOfOptionalHeader!=sizeof(IMAGE_OPTIONAL_HEADER64)||
-           nt.FileHeader.NumberOfSections<2||nt.FileHeader.NumberOfSections>96||nt.OptionalHeader.SizeOfImage>256*1024*1024||
+           nt.FileHeader.NumberOfSections<1||nt.FileHeader.NumberOfSections>96||nt.OptionalHeader.SizeOfImage>256*1024*1024||
            !nt.OptionalHeader.SizeOfHeaders||nt.OptionalHeader.SizeOfHeaders>nt.OptionalHeader.SizeOfImage)return false;
         const size_t at=size_t(dos.e_lfanew)+sizeof(nt),count=nt.FileHeader.NumberOfSections;
-        if(count>(bytes.size()-at)/sizeof(IMAGE_SECTION_HEADER))return false;
-        std::vector<IMAGE_SECTION_HEADER> sections(count);memcpy(sections.data(),bytes.data()+at,count*sizeof(IMAGE_SECTION_HEADER));
+        if(at>65536||count>(65536-at)/sizeof(IMAGE_SECTION_HEADER)||at+count*sizeof(IMAGE_SECTION_HEADER)>nt.OptionalHeader.SizeOfHeaders||at>UINTPTR_MAX-base)return false;
+        std::vector<IMAGE_SECTION_HEADER> sections(count);
+        if(!ReadMetadata(process,base+at,sections.data(),count*sizeof(IMAGE_SECTION_HEADER),allocation))return false;
         if(!Sections(process,base,allocation,sections.data(),count,nt.OptionalHeader.SizeOfImage))return false;
         result={base,allocation,nt.OptionalHeader.SizeOfImage,false};return true;
     }
@@ -60,12 +74,9 @@ bool InspectMappedImage(HANDLE process,uintptr_t base,MappedImageEvidence& resul
     if(!std::all_of(bytes.begin(),bytes.begin()+64,[](auto b){return b==0;}))return false;
     for(size_t at=64;at<=1024;at+=4) {
         std::array<IMAGE_SECTION_HEADER,3> sections{};memcpy(sections.data(),bytes.data()+at,sizeof(sections));
-        bool known=true;
-        for(const auto& s:sections) {
-            const std::string name(reinterpret_cast<const char*>(s.Name),strnlen(reinterpret_cast<const char*>(s.Name),8));
-            known &= name==".text"||name==".rdata"||name==".data"||name==".pdata"||name==".reloc";
-        }
-        if(known&&Sections(process,base,allocation,sections.data(),3,256*1024*1024)) {
+        // Names do not establish ownership or validity. Require the complete
+        // ordered section layout and actual allocation/page permissions instead.
+        if(Sections(process,base,allocation,sections.data(),3,256*1024*1024)) {
             result={base,allocation,sections[2].VirtualAddress+sections[2].Misc.VirtualSize,true};return true;
         }
     }
@@ -150,7 +161,7 @@ void ReviewMappedImages(HANDLE process,const MappingSnapshot& before,ScanSummary
         d.severity=Severity::Suspicious;d.hits=1;d.address=image.base;d.baseAddress=image.allocation;
         d.sourceFile="Captured memory @ "+Hex(image.base);
         d.evidence=std::string(early?"Early capture found ":"Final capture found ")+std::string(image.sectionOnly?"a zeroed header prefix and three coherent PE sections":"validated x64 PE headers and section metadata")+
-            " at "+Hex(image.base)+", allocation "+Hex(image.allocation)+". Executable code and readable data section extents matched committed pages in that allocation. A filename or generic JVM code-cache heuristic was not used."+change+
+            " at "+Hex(image.base)+", allocation "+Hex(image.allocation)+". Executable and readable section extents matched committed pages in that allocation; execute-only code pages can qualify by protection metadata without reading their code bytes. A filename, section name or generic JVM code-cache heuristic was not used."+change+
             " No code was executed or modified by this check. Legitimate custom loaders are possible; review required.";
         if(!early)d.evidence+=" This candidate was not recorded in the initial bounded snapshot; its creation time is unknown.";
         summary.detections.push_back(std::move(d));

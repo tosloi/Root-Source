@@ -121,3 +121,23 @@ sleep_method = u2(9)+u2(5)+u2(6)+u2(1)+u2(7)+u4(len(sleep_attribute))+sleep_attr
 sleep_blob = bytes.fromhex('cafebabe00000034')+u2(16)+b''.join(cache_constants)
 sleep_blob += u2(0x21)+u2(2)+u2(4)+u2(0)+u2(0)+u2(1)+sleep_method+u2(0)
 (fixture / 'RootCacheFixture.class').write_bytes(sleep_blob)
+
+# Verify the exact split-literal class used by the native archive tests. The
+# verifier loads the class but never invokes payload(), decodes it, or loads
+# the inert native bytes. This requires only a JRE, not javac or an agent.
+exported = subprocess.run([str(root/'build-ninja/JvmLiteralTests.exe'), '--export-fixture', str(fixture)],
+    capture_output=True, text=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+if exported.returncode:
+    raise RuntimeError('Owned literal fixture export failed')
+literal_constants = [utf('RootLiteralVerifier'), one(7,1), utf('java/lang/Object'), one(7,3),
+    utf('main'), utf('([Ljava/lang/String;)V'), utf('Code'), utf('java/lang/Class'), one(7,8),
+    utf('forName'), utf('(Ljava/lang/String;)Ljava/lang/Class;'), pair(12,10,11), pair(10,9,12),
+    utf('fixture.HiddenBuilderPayload'), one(8,14)]
+literal_code = bytes.fromhex('120fb8000d57b1')
+literal_attribute = u2(1)+u2(1)+u4(len(literal_code))+literal_code+u2(0)+u2(0)
+literal_method = u2(9)+u2(5)+u2(6)+u2(1)+u2(7)+u4(len(literal_attribute))+literal_attribute
+literal_blob = bytes.fromhex('cafebabe00000034')+u2(len(literal_constants)+1)+b''.join(literal_constants)
+literal_blob += u2(0x21)+u2(2)+u2(4)+u2(0)+u2(0)+u2(1)+literal_method+u2(0)
+(fixture/'RootLiteralVerifier.class').write_bytes(literal_blob)
+run(['-Xverify:all','-cp',str(fixture),'RootLiteralVerifier'],'')
+print('PASS actual JVM full verification of owned split-literal helper class; payload method and native bytes never executed')

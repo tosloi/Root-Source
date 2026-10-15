@@ -37,7 +37,14 @@ bool IsBypassDetection(const std::string& message) {
     return false;
 }
 
+bool IsStaticPayloadReview(const std::string& message) {
+    return message.starts_with("Embedded native payload in PNG (review):")||
+       message.starts_with("Embedded encoded native payload in class (review):")||
+       message=="Running executable contains PNG native payload (review)"||
+       message=="Running executable contains encoded native payload (review)"||message=="Embedded payload container (review)";
+}
 bool IsInjectionDetection(const std::string& message, const std::string& sourceFile) {
+    if(IsStaticPayloadReview(message))return false;
     std::string lower = message;
     for (auto& ch : lower) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
     std::string lowerFile = sourceFile;
@@ -86,9 +93,12 @@ std::string Hex(uintptr_t value) {std::ostringstream out;out<<"0x"<<std::hex<<va
 }
 std::string GenerateHtmlReport(const scanner::ScanSummary& summary,const std::string& outPath) {
     using Json=nlohmann::json;
-    std::map<std::tuple<scanner::Severity,std::string,std::string>,scanner::Detection> grouped;
+    std::map<std::tuple<scanner::Severity,std::string,std::string,std::string>,scanner::Detection> grouped;
     for(const auto& detection:summary.detections) {
-        auto key=std::make_tuple(detection.severity,detection.message,detection.sourceFile);
+        // Distinct static constructions/resources in one carrier have distinct
+        // evidence. Keep each explanation instead of retaining only the first.
+        auto key=std::make_tuple(detection.severity,detection.message,detection.sourceFile,
+            IsStaticPayloadReview(detection.message)?detection.evidence:std::string{});
         auto [entry,inserted]=grouped.try_emplace(key,detection);
         if(!inserted) {
             entry->second.hits+=detection.hits;
@@ -114,8 +124,10 @@ std::string GenerateHtmlReport(const scanner::ScanSummary& summary,const std::st
         for (auto& ch : lowerMsg) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
 
         std::string fileLabel;
-        if (lowerFile.ends_with(".png") || lowerMsg.find(".png") != std::string::npos || lowerMsg.find("fileless") != std::string::npos) {
-            fileLabel = "Injected Fileless Payload (.png)";
+        if(IsStaticPayloadReview(d.message)){
+            fileLabel="Container file (review)";
+        } else if (lowerFile.ends_with(".png") || lowerMsg.find(".png") != std::string::npos || lowerMsg.find("fileless") != std::string::npos) {
+            fileLabel = "Payload / Evidence source";
         } else if (isInject) {
             fileLabel = "Module / Evidence source";
         } else if (lowerFile.ends_with(".jar") || lowerMsg.find("mod:") != std::string::npos || lowerMsg.find("mod ") != std::string::npos || lowerMsg.find("class signature") != std::string::npos) {
@@ -158,8 +170,7 @@ std::string GenerateHtmlReport(const scanner::ScanSummary& summary,const std::st
     // A report string cannot terminate the inert JSON script element.
     for(size_t position=0;(position=payload.find('<',position))!=std::string::npos;position+=6)payload.replace(position,1,"\\u003c");
     auto html=Resource(301);
-    Replace(html,"@@FONT@@",Base64(Resource(201)));
-    Replace(html,"@@BOLD@@",Base64(Resource(203)));
+    Replace(html,"@@ICON@@",Base64(Resource(405)));
     Replace(html,"@@DATA@@",payload);
     std::ofstream file(outPath,std::ios::binary|std::ios::trunc);file<<html;file.close();
     if(!file)throw std::runtime_error("Could not save report");

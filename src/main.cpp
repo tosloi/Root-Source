@@ -1,12 +1,12 @@
-#include "gui/App.hpp"
+#include "gui/WebApp.hpp"
 #include "report/LocationHandler.hpp"
 #include <Windows.h>
-int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
     if(report::HandleLocationCommandLine())return 0;
-    gui::JavaApp app;
-    if (!app.Initialize()) {
-        MessageBoxW(nullptr, L"Could not initialize the scanner window or OpenGL.", L"Root - Root Scanner", MB_OK | MB_ICONERROR);
+    gui::WebApp app;
+    if (!app.Initialize(instance)) {
+        app.Shutdown();
         return 1;
     }
-    app.Run(); app.Shutdown(); return 0;
+    const int result=app.Run();app.Shutdown();return result;
 }
