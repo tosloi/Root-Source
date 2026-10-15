@@ -1,5 +1,6 @@
 """Validate launcher syntax against an installed Java using a harmless owned class."""
 import os
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -44,6 +45,56 @@ def run(arguments, expected, extra=None):
     if result.returncode or result.stdout.strip() != expected:
         raise RuntimeError('Owned Java launcher fixture failed; return code ' + str(result.returncode))
 
+# An older, verifier-supported class version needs no StackMapTable. Its main
+# returns immediately; unreachable NOP/ret suffixes must not hide real code
+# from the scanner's control-flow decoder. No loader/API fixture is executed.
+dead_constants = [utf('RootDeadTailFixture'), one(7, 1), utf('java/lang/Object'), one(7, 3),
+                  utf('main'), utf('([Ljava/lang/String;)V'), utf('Code')]
+for dead_code in (b'\xb1\x00', b'\xb1\xa9\x00'):
+    dead_attribute = u2(0)+u2(1)+u4(len(dead_code))+dead_code+u2(0)+u2(0)
+    dead_method = u2(9)+u2(5)+u2(6)+u2(1)+u2(7)+u4(len(dead_attribute))+dead_attribute
+    dead_blob = bytes.fromhex('cafebabe00000031')+u2(8)+b''.join(dead_constants)
+    dead_blob += u2(0x21)+u2(2)+u2(4)+u2(0)+u2(0)+u2(1)+dead_method+u2(0)
+    (fixture / 'RootDeadTailFixture.class').write_bytes(dead_blob)
+    run(['-Xverify:all', '-cp', str(fixture), 'RootDeadTailFixture'], '')
+print('PASS actual Java full verification of owned return-only methods with unreachable NOP/legacy-ret tails')
+
+# A valid handler protects unreachable instructions. Its body must not become
+# reachable in the scanner merely because an exception-table entry exists.
+dead_handler_code = bytes.fromhex('b10057b1')
+dead_handler_attribute = (u2(1)+u2(1)+u4(len(dead_handler_code))+dead_handler_code+
+                          u2(1)+u2(1)+u2(2)+u2(2)+u2(0)+u2(0))
+dead_handler_method = u2(9)+u2(5)+u2(6)+u2(1)+u2(7)+u4(len(dead_handler_attribute))+dead_handler_attribute
+dead_handler_blob = bytes.fromhex('cafebabe00000031')+u2(8)+b''.join(dead_constants)
+dead_handler_blob += u2(0x21)+u2(2)+u2(4)+u2(0)+u2(0)+u2(1)+dead_handler_method+u2(0)
+(fixture / 'RootDeadTailFixture.class').write_bytes(dead_handler_blob)
+run(['-Xverify:all', '-cp', str(fixture), 'RootDeadTailFixture'], '')
+print('PASS actual Java full verification of an owned return-only method with an unreachable protected range/handler')
+
+verification_cases = [
+    ([], False, True),
+    (['-XX:-BytecodeVerificationRemote'], False, False),
+    (['-XX:-BytecodeVerificationLocal'], False, True),
+    (['-noverify', '-XX:+BytecodeVerificationRemote'], False, True),
+    (['-Xverify:all', '-XX:-BytecodeVerificationRemote'], True, True),
+    (['-Xverify:all', '-XX:-BytecodeVerificationRemote', '-XX:-BytecodeVerificationLocal'], False, False),
+    (['-noverify', '-verify'], True, True),
+    (['-noverify', '-verifyremote'], False, True),
+    (['-noverify', '-Xfuture'], True, True),
+    (['-noverify', '-Xverify'], True, True),
+]
+for arguments, local, remote in verification_cases:
+    result = subprocess.run([str(java), '-XX:+UnlockDiagnosticVMOptions', *arguments,
+                             '-XX:+PrintFlagsFinal', '-version'], env=environment,
+                            capture_output=True, text=True, timeout=10,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    flags = dict(re.findall(r'^\s*bool\s+(BytecodeVerification(?:Local|Remote))\s*=\s*(true|false)\b',
+                            result.stdout, re.MULTILINE))
+    expected = {'BytecodeVerificationLocal': str(local).lower(), 'BytecodeVerificationRemote': str(remote).lower()}
+    if result.returncode or flags != expected:
+        raise RuntimeError('Owned HotSpot verification flag probe failed; unsupported runtime or unexpected option ordering')
+print('PASS 10 actual HotSpot verification-selector/default/launcher-alias probes; no application or agent loaded')
+
 run(['@'+str(argument_file)], 'quoted fixture marker')
 run(['@'+str(argument_file), '-Droot.marker=application-tail'], 'quoted fixture marker')
 run(['-cp', str(fixture), 'RootLaunchLexerFixture'], 'environment marker',
@@ -59,7 +110,8 @@ run(['-cp', str(fixture), '-Droot.marker=visible-override', 'RootLaunchLexerFixt
 print('PASS actual Java argument-file, application-tail, environment/prepended-file syntax and option order; owned marker only')
 
 # A separate laboratory target simply sleeps. Native-thread tests use it as
-# an owned disposable JVM; no test payload is resumed or executed in it.
+# an owned disposable JVM. Instruction-position tests separately run a harmless
+# private spin loop; registered-entry fixtures remain suspended.
 cache_constants = [utf('RootCacheFixture'), one(7, 1), utf('java/lang/Object'), one(7, 3),
     utf('main'), utf('([Ljava/lang/String;)V'), utf('Code'), utf('java/lang/Thread'), one(7, 8),
     utf('sleep'), utf('(J)V'), pair(12, 10, 11), pair(10, 9, 12), b'\x05'+struct.pack('>Q', 30000)]

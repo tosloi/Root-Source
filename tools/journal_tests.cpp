@@ -58,13 +58,24 @@ int main() {
         }
 
         // Test Dynamic Attach Background Watcher & Persistent Record Store
+        // Own a named pipe only: no client, attach protocol or agent is involved.
+        const auto fixturePipe=std::wstring(LR"(\\.\pipe\javatool)")+std::to_wstring(GetCurrentProcessId());
+        HANDLE pipeFixture=CreateNamedPipeW(fixturePipe.c_str(),PIPE_ACCESS_INBOUND|FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE|PIPE_READMODE_BYTE|PIPE_WAIT,1,512,512,0,nullptr);
+        if(pipeFixture==INVALID_HANDLE_VALUE)throw std::runtime_error("Owned pipe fixture creation failed");
+        scanner::HasAttachArtifactForPid(GetCurrentProcessId());
+        const auto pipeHistory=scanner::GetAttachHistoryForPid(GetCurrentProcessId());
+        CloseHandle(pipeFixture);
+        bool sawLivePipe=false;
+        for(const auto& note:pipeHistory)if(note.find("LIVE_PIPE")!=std::string::npos)sawLivePipe=true;
+        if(sawLivePipe)throw std::runtime_error("Random Windows pipe suffix incorrectly interpreted as a target PID");
         scanner::StartAttachWatcher();
         scanner::RecordAttachEvent(GetCurrentProcessId(), "TEST_WATCHER", ".attach_pid" + std::to_string(GetCurrentProcessId()));
-        if (!scanner::DidAttachOccurForPid(GetCurrentProcessId())) {
-            throw std::runtime_error("DidAttachOccurForPid failed for recorded PID");
+        if (!scanner::HasAttachArtifactForPid(GetCurrentProcessId())) {
+            throw std::runtime_error("HasAttachArtifactForPid failed for recorded PID");
         }
-        if (scanner::DidAttachOccurForPid(9999999)) {
-            throw std::runtime_error("DidAttachOccurForPid false positive on unattached PID");
+        if (scanner::HasAttachArtifactForPid(9999999)) {
+            throw std::runtime_error("HasAttachArtifactForPid false positive on unattached PID");
         }
 
         // 2. Allocate an unbacked executable PE region in current process
@@ -77,6 +88,26 @@ int main() {
 
         auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<BYTE*>(fakePe) + 128);
         nt->Signature = IMAGE_NT_SIGNATURE; // 'PE\0\0'
+
+        // Inert padded R11 transfer and RIP-indirect entry: read but never called.
+        auto entryFixture=static_cast<unsigned char*>(VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE));
+        if(!entryFixture)throw std::runtime_error("Entry fixture allocation failed");
+        const unsigned char prefix[]={0xf3,0x0f,0x1e,0xfa,0x90,0x49,0xbb};
+        memcpy(entryFixture,prefix,sizeof(prefix));memcpy(entryFixture+7,&fakePe,sizeof(fakePe));
+        const unsigned char jump[]={0x41,0xff,0xe3};memcpy(entryFixture+15,jump,sizeof(jump));
+        DWORD oldProtection{};VirtualProtect(entryFixture,4096,PAGE_EXECUTE_READ,&oldProtection);
+        uintptr_t decodedTarget{};std::string decodedType;bool entryUnavailable{};
+        const bool decodedEntry=scanner::AnalyzeFunctionPrologue(GetCurrentProcess(),reinterpret_cast<uintptr_t>(entryFixture),decodedTarget,decodedType,&entryUnavailable);
+        if(!decodedEntry||entryUnavailable||decodedTarget!=reinterpret_cast<uintptr_t>(fakePe))throw std::runtime_error("Stable padded entry was missed");
+        VirtualProtect(entryFixture,4096,PAGE_READWRITE,&oldProtection);
+        const unsigned char indirectJump[]={0xff,0x25,58,0,0,0};memcpy(entryFixture,indirectJump,sizeof(indirectJump));
+        memcpy(entryFixture+64,&fakePe,sizeof(fakePe));VirtualProtect(entryFixture,4096,PAGE_EXECUTE_READ,&oldProtection);
+        if(!scanner::AnalyzeFunctionPrologue(GetCurrentProcess(),reinterpret_cast<uintptr_t>(entryFixture),decodedTarget,decodedType,&entryUnavailable)||
+           entryUnavailable||decodedTarget!=reinterpret_cast<uintptr_t>(fakePe))throw std::runtime_error("Stable indirect pointer was missed");
+        VirtualProtect(entryFixture,4096,PAGE_READWRITE,&oldProtection);
+        const bool decodedData=scanner::AnalyzeFunctionPrologue(GetCurrentProcess(),reinterpret_cast<uintptr_t>(entryFixture),decodedTarget,decodedType,&entryUnavailable);
+        VirtualFree(entryFixture,0,MEM_RELEASE);
+        if(decodedData||!entryUnavailable||decodedTarget)throw std::runtime_error("Data mapping incorrectly accepted as executable entry");
 
         // 3. Allocate an in-memory JAR archive in private memory (PK\x03\x04 + META-INF/MANIFEST.MF)
         void* fakeJar = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -382,7 +413,7 @@ int main() {
             if (d.message.find("JVM Dynamic Attach Injection Artifact (USN Journal:") != std::string::npos) {
                 foundUsnAttach = true;
             }
-            if (d.message.find("Injected Bare Class:") != std::string::npos) {
+            if (d.message.find("Class bytes with client marker (review):") != std::string::npos) {
                 foundBareClass = true;
             }
             if (d.message.find("Injected Hidden Class Definition via HotSpot Attach API (defineHiddenClass)") != std::string::npos) {
@@ -390,11 +421,24 @@ int main() {
             }
         }
 
+        for (const auto& note : summary.notes) {
+            if (note.find("Deleted .jar file record") != std::string::npos) foundDeletedJar = true;
+            if (note.find("Renamed .dll file record") != std::string::npos) foundRenamedDll = true;
+            if (note.find("Deleted .png file record") != std::string::npos) foundDeletedPng = true;
+            if (note.find("USN attach-request filename reference:") != std::string::npos) foundUsnAttach = true;
+            if (note.find("In-Memory Java Bytecode Mapper API text") != std::string::npos) foundBytecodeMapper = true;
+        }
+        for(const auto& finding:summary.detections)
+            if(finding.message=="JVM Dynamic Attach Injection Artifact (.attach_pid / javatool)")
+                throw std::runtime_error("IPC observer record falsely established agent injection");
+        bool foundAttachContext=false;
+        for(const auto& note:summary.notes)if(note.find("Attach-request-style filename/observer record seen")!=std::string::npos)foundAttachContext=true;
+        if(!foundAttachContext)throw std::runtime_error("Attach observer context lost");
         if (!foundUnbackedPe) throw std::runtime_error("Failed to detect unbacked PE image");
         if (!foundInjectedJar) throw std::runtime_error("Failed to detect in-memory JAR");
         if (!foundDeletedJar) throw std::runtime_error("Failed to process deleted .jar record");
         if (!foundRenamedDll) throw std::runtime_error("Failed to process renamed .dll record");
-        if (!foundCorrelated) throw std::runtime_error("Failed to correlate journal with memory");
+        if (foundCorrelated) throw std::runtime_error("Unrelated journal history falsely correlated with memory");
         if (!foundManualMap) throw std::runtime_error("Failed to detect Generic ManualMap Injection");
         if (!foundVP) throw std::runtime_error("Failed to detect Generic VP Cheat");
         if (!foundRegionHooking) throw std::runtime_error("Failed to detect Generic Region Hooking");
@@ -426,8 +470,8 @@ int main() {
         if (!foundDeletedPng) throw std::runtime_error("Failed to process deleted .png record from USN Journal");
         if (!foundStagerUrl) throw std::runtime_error("Failed to detect Stager / Payload URL in Memory");
         if (!foundUsnAttach) throw std::runtime_error("Failed to detect JVM Dynamic Attach from USN Journal record");
-        if (!foundBareClass) throw std::runtime_error("Failed to detect Injected Bare Class (0xCAFEBABE)");
-        if (!foundHiddenClass) throw std::runtime_error("Failed to detect Injected Hidden Class Definition (defineHiddenClass correlated with attach)");
+        if (!foundBareClass) throw std::runtime_error("Failed to retain class-byte marker review (0xCAFEBABE)");
+        if (foundHiddenClass) throw std::runtime_error("IPC name and class text falsely established hidden-class injection");
 
         scanner::StopAttachWatcher();
 
@@ -512,9 +556,10 @@ int main() {
             throw std::runtime_error("Failed to detect embedded PE / JAR payloads in executable .rsrc and overlay");
         }
 
-        std::cout << "PASS: All detection engines verified (Journal, ManualMap, Header-Stripped PE, Headerless .text Section, Sparse Delimited Strings, Stack-Strings, Region, VA, Shellcode, Render, JNativeHook, JVMTI, Jnic, Cheat T, Modifications, Keyauth, eAuth, Residual DLL Path Context, Disguised PNG DLL, Fileless PNG Payload, Direct Syscalls, Bytecode Mapper, Stager URLs, Attach Watcher, Bare Class 0xCAFEBABE, defineHiddenClass Correlation, Embedded PE/JAR Payload Scanner).\n";
+        std::cout << "PASS independent memory fixtures, class-marker review, contextual journal/IPC history, stable detour reads and signature checks\n";
         return 0;
     } catch (const std::exception& e) {
+        scanner::StopAttachWatcher();
         std::cerr << "EXCEPTION: " << e.what() << "\n";
         return 1;
     }

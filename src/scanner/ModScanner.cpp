@@ -2,6 +2,11 @@
 #include "scanner/JvmLaunchInputs.hpp"
 #include "scanner/ManifestReferences.hpp"
 #include "scanner/LocalArchiveRead.hpp"
+#include "scanner/ArchivePayloadEvidence.hpp"
+#include "scanner/ArchiveResourceReferences.hpp"
+#include <deque>
+#include "scanner/JvmBytecode.hpp"
+#include "scanner/JvmCodeCapabilities.hpp"
 #include "scanner/ModScanner.hpp"
 #include "scanner/RuntimeJars.hpp"
 #include "scanner/KnownClientEvidence.hpp"
@@ -20,6 +25,7 @@
 #include <stdexcept>
 #include <map>
 #include <sstream>
+#include <chrono>
 
 namespace scanner {
 namespace {
@@ -38,9 +44,10 @@ std::string Sha256(const std::string& data) {
     const char* digits="0123456789abcdef";std::string hash;
     for(auto c:digest){hash+=digits[c>>4];hash+=digits[c&15];}return hash;
 }
-struct MethodReference { std::string owner,name,descriptor; };
-struct ClassInfo { std::vector<std::string> strings,names; std::vector<MethodReference> methods; };
-ClassInfo ParseClass(const std::string& bytes) {
+using MethodReference=JvmMethodReference;
+struct ClassInfo { std::vector<std::string> strings,names,literals; std::vector<MethodReference> methods;std::string internalName;
+    std::vector<JvmMethodCodeEvidence> code;size_t codeUnavailable{},codeInspected{}; };
+ClassInfo ParseClass(const std::string& bytes,size_t& codeBudget) {
     size_t offset=0;
     auto read=[&](size_t n)->uint32_t {
         if(n>4||n>bytes.size()-offset)throw std::runtime_error("Truncated class");
@@ -60,7 +67,8 @@ ClassInfo ParseClass(const std::string& bytes) {
             case 3:case 4:case 17:case 18:skip(4);break;
             case 5:case 6:skip(8);++i;break;
             case 7:constants[i].first=read(2);break;
-            case 8:case 16:case 19:case 20:skip(2);break;
+            case 8:constants[i].first=read(2);break;
+            case 16:case 19:case 20:skip(2);break;
             case 15:skip(3);break;
             default:throw std::runtime_error("Unsupported class constant");
         }
@@ -69,22 +77,59 @@ ClassInfo ParseClass(const std::string& bytes) {
         if(!index||index>=count||constants[index].tag!=tag)throw std::runtime_error("Invalid method reference");
         return constants[index];
     };
-    for(const auto& c:constants)if(c.tag==10||c.tag==11) {
+    for(const auto& constant:constants)if(constant.tag==8){entry(constant.first,1);info.literals.push_back(pool[constant.first]);}
+    std::map<uint32_t,MethodReference> methodConstants;bool codeCandidate=false;
+    for(size_t i=1;i<constants.size();++i){const auto& c=constants[i];if(c.tag==10||c.tag==11) {
         const auto& owner=entry(c.first,7);const auto& nt=entry(c.second,12);
         entry(owner.first,1);entry(nt.first,1);entry(nt.second,1);
-        info.methods.push_back({pool[owner.first],pool[nt.first],pool[nt.second]});
-    }
-    skip(6);skip(read(2)*2);
-    auto attributes=[&]{auto n=read(2);while(n--){skip(2);auto length=read(4);skip(length);}};
+        MethodReference reference{pool[owner.first],pool[nt.first],pool[nt.second]};
+        codeCandidate|=JvmInvocationRoles(reference)!=JvmNoRole;
+        info.methods.push_back(reference);methodConstants.emplace(uint32_t(i),std::move(reference));
+    }}
+    read(2);const auto thisClass=read(2);read(2);
+    if(thisClass<count&&constants[thisClass].tag==7&&constants[thisClass].first<count&&constants[constants[thisClass].first].tag==1)
+        info.internalName=pool[constants[thisClass].first];
+    skip(read(2)*2);
+    auto attributes=[&](bool method,const std::string& methodName){auto n=read(2);bool sawCode=false;
+        while(n--){const auto attribute=read(2);const auto length=read(4);if(length>bytes.size()-offset)throw std::runtime_error("Truncated attribute");
+            const auto end=offset+length;
+            if(method&&codeCandidate&&attribute<pool.size()&&pool[attribute]=="Code"){
+                if(sawCode){++info.codeUnavailable;info.code.clear();offset=end;continue;}sawCode=true;
+                try{
+                    if(length<12)throw std::runtime_error("Truncated Code attribute");read(2);read(2);const auto size=read(4);
+                    if(!size||size>65535||size>end-offset||size>codeBudget)throw std::runtime_error("Code extent/budget");
+                    codeBudget-=size;
+                    auto body=std::span(reinterpret_cast<const unsigned char*>(bytes.data()+offset),size);skip(size);
+                    if(end-offset<2)throw std::runtime_error("Missing exception table");const auto entries=read(2);
+                    if(entries>128||size_t(entries)*8>end-offset)throw std::runtime_error("Exception table bound");
+                    std::vector<JvmCodeHandler> handlers;
+                    for(uint32_t i=0;i<entries;++i){const auto start=read(2),finish=read(2),handler=read(2),catchType=read(2);if(catchType)entry(catchType,7);handlers.push_back({start,finish,handler});}
+                    if(end-offset<2)throw std::runtime_error("Missing Code attributes");auto nested=read(2);
+                    while(nested--){if(end-offset<6)throw std::runtime_error("Truncated Code subattribute");read(2);const auto nestedLength=read(4);if(nestedLength>end-offset)throw std::runtime_error("Code subattribute bound");skip(nestedLength);}
+                    if(offset!=end)throw std::runtime_error("Unexpected Code trailing data");
+                    const auto decoded=DecodeJvmCode(body,handlers);if(!decoded.valid||!decoded.completeFlow)throw std::runtime_error("Instruction/control-flow coverage incomplete");
+                    JvmMethodCodeEvidence evidence;evidence.method=methodName.size()<=256?methodName:"[oversized method name omitted]";std::set<uint32_t> seen;
+                    for(const auto& call:decoded.calls){
+                        if(!call.reachable||call.opcode==0xba)continue;
+                        auto found=methodConstants.find(call.constant);if(found==methodConstants.end())throw std::runtime_error("Invalid invocation reference");
+                        const auto tag=constants[call.constant].tag;
+                        if((call.opcode==0xb9&&tag!=11)||(call.opcode==0xb6&&tag!=10))throw std::runtime_error("Invocation constant tag mismatch");
+                        if(!JvmKnownApiInvocationKind(found->second,call.opcode,tag))throw std::runtime_error("Known API invocation kind mismatch");
+                        if(JvmInvocationRoles(found->second)!=JvmNoRole&&seen.insert(call.constant).second)evidence.calls.push_back(found->second);
+                    }
+                    ++info.codeInspected;if(!evidence.calls.empty())info.code.push_back(std::move(evidence));
+                }catch(const std::exception&){++info.codeUnavailable;offset=end;}
+            }else skip(length);
+        }};
     for(int section=0;section<2;++section) {
         auto n=read(2);while(n--) {
             auto flags=read(2),name=read(2);skip(2);
             if(name>=pool.size())throw std::runtime_error("Invalid member name");
             if(!(flags&0x1000) && !pool[name].empty() && pool[name][0]!='<')info.names.push_back(pool[name]);
-            attributes();
+            attributes(section==1,pool[name]);
         }
     }
-    attributes();
+    attributes(false,{});
     return info;
 }
 struct Zip {
@@ -96,6 +141,26 @@ struct Analyzer {
     ScanSummary& summary;const std::atomic<bool>& cancel;
     SignatureMatcher matcher;
     size_t budget=512*1024*1024,inputBudget=256*1024*1024,archives=0,classes=0,skipped=0;
+    size_t codeBudget=32*1024*1024,codeInspected=0,codeUnavailable=0,codeReviews=0;
+    size_t prefixProbes=0,referencedProbes=0,referencedSelections=0,prefixUnavailable=0;bool prefixLimited=false;
+    std::chrono::steady_clock::duration prefixWork{};
+    size_t archivePrefixProbes=0;
+    ArchivePrefixKind Probe(mz_zip_archive* zip,mz_uint index,bool referenced,bool& attempted){
+        attempted=false;
+        if(cancel||prefixProbes>=8192||(!referenced&&archivePrefixProbes>=128)||prefixWork>=std::chrono::seconds(2)){prefixLimited=true;return ArchivePrefixKind::None;}
+        attempted=true;++prefixProbes;if(referenced)++referencedProbes;else ++archivePrefixProbes;
+        const auto started=std::chrono::steady_clock::now();
+        struct Prefix {std::string bytes;const std::atomic<bool>& cancel;};Prefix prefix{{},cancel};
+        // Abort decompression after the first output block. Only four bytes are
+        // retained for candidate selection; the normal bounded/CRC read follows.
+        mz_zip_reader_extract_to_callback(zip,index,[](void* opaque,mz_uint64 offset,const void* data,size_t length)->size_t{
+            auto& p=*static_cast<Prefix*>(opaque);if(p.cancel||offset!=0)return 0;
+            p.bytes.assign(static_cast<const char*>(data),std::min<size_t>(4,length));return 0;
+        },&prefix,0);
+        prefixWork+=std::chrono::steady_clock::now()-started;
+        if(prefix.bytes.size()<2)++prefixUnavailable;
+        return ClassifyArchivePrefix(prefix.bytes);
+    }
     Analyzer(ScanSummary& s,const std::atomic<bool>& c):summary(s),cancel(c) {
         for(size_t i=0;i<UserSignatures.size();++i)matcher.Add(UserSignatures[i],static_cast<int>(i));
         matcher.Build();
@@ -128,6 +193,10 @@ struct Analyzer {
             if(!mod)return;
         }
         ++archives;
+        // Nested calls keep their own archive allowance; total probe work is
+        // shared so one resource-heavy startup archive cannot consume it all.
+        const auto previousProbes=archivePrefixProbes;archivePrefixProbes=0;
+        struct RestoreProbeCount{size_t& value;size_t old;~RestoreProbeCount(){value=old;}}restore{archivePrefixProbes,previousProbes};
         const auto hash=Sha256(data);
         if(IsSuppliedDoomsdayArchive(hash))
             Finding(path,"Supplied Doomsday archive identified (SHA-256)",
@@ -144,26 +213,48 @@ struct Analyzer {
         bool hasEmbeddedMod = false;
         std::string embeddedModName;
         bool hasMapperClass = false;
-        std::string mapperClassEvidence;
         std::map<std::string, std::set<std::string>> packageValues;
         std::set<std::string> triggeredAimAssistPkgs;
         std::set<std::string> triggeredTriggerbotPkgs;
         auto lower=[](std::string value){for(auto& c:value)if(c>='A'&&c<='Z')c+=32;return value;};
-        for(mz_uint i=0;i<total&&!cancel;++i) {
+        // Read complete names: miniz's fixed-size stat filename may be truncated.
+        std::vector<std::string> entryNames(total);std::map<std::string,std::vector<mz_uint>> resourceIndices;
+        std::deque<std::pair<mz_uint,bool>> work;std::vector<bool> visited(total),queuedReference(total);
+        size_t nameBytes=0,selectedReferences=0,nameFailures=0;
+        for(mz_uint i=0;i<total&&!cancel;++i){
+            const auto needed=mz_zip_reader_get_filename(&archive.zip,i,nullptr,0);
+            if(needed<=1||needed>4097||needed>8*1024*1024-nameBytes){++skipped;++nameFailures;continue;}
+            std::string name(needed,'\0');
+            if(mz_zip_reader_get_filename(&archive.zip,i,name.data(),needed)!=needed||name.back()!=0){++skipped;++nameFailures;continue;}
+            name.pop_back();if(name.find('\0')!=name.npos){++skipped;++nameFailures;continue;}
+            nameBytes+=needed;entryNames[i]=name;resourceIndices[name].push_back(i);
+            if(lower(name).ends_with(".class"))work.emplace_back(i,false);
+        }
+        for(mz_uint i=0;i<total;++i)if(!entryNames[i].empty()&&!lower(entryNames[i]).ends_with(".class"))work.emplace_back(i,false);
+        while(!work.empty()&&!cancel){
+            const auto [i,referenced]=work.front();work.pop_front();if(visited[i])continue;
             mz_zip_archive_file_stat stat{};
-            if(!mz_zip_reader_file_stat(&archive.zip,i,&stat)){++skipped;continue;}
-            std::string name=stat.m_filename;
+            if(!mz_zip_reader_file_stat(&archive.zip,i,&stat)){++skipped;visited[i]=true;continue;}
+            const auto& name=entryNames[i];
             std::string lowerName = lower(name);
-            const bool isClass=name.ends_with(".class"),isJar=name.ends_with(".jar");
+            bool isClass=lowerName.ends_with(".class");const bool isJar=lowerName.ends_with(".jar");
             const bool isManifest=lowerName=="meta-inf/manifest.mf";
             const bool isJson=lowerName=="fabric.mod.json"||name.ends_with(".mixins.json")||name.ends_with("mixin.json");
-            const bool isDll=name.ends_with(".dll");
-            const bool isPotentialDisguised = !isClass && !isJar && !isManifest && !isJson &&
+            const bool isDll=lowerName.ends_with(".dll");
+            bool isPotentialDisguised = !isClass && !isJar && !isManifest && !isJson &&
                 (name.ends_with(".bin") || name.ends_with(".dat") || name.ends_with(".so") || name.ends_with(".tmp") ||
                  lowerName.find("native") != std::string::npos || lowerName.find("payload") != std::string::npos ||
                  lowerName.find("mapper") != std::string::npos || lowerName.find("inject") != std::string::npos);
 
-            if(!isClass && !isJar && !isManifest && !isJson && !isDll && !isPotentialDisguised) continue;
+            if(!isClass && !isJar && !isManifest && !isJson && !isDll && !isPotentialDisguised){
+                if(stat.m_is_directory||stat.m_is_encrypted||stat.m_uncomp_size<2)continue;
+                bool attempted{};const auto kind=Probe(&archive.zip,i,referenced,attempted);
+                if(attempted)visited[i]=true;
+                if(kind==ArchivePrefixKind::None)continue;
+                isClass=kind==ArchivePrefixKind::JavaClass;
+                isPotentialDisguised=!isClass;
+            }
+            visited[i]=true;
             const size_t limit=isJar?32*1024*1024:8*1024*1024;
             if(stat.m_uncomp_size>limit||stat.m_uncomp_size>budget||stat.m_is_encrypted){++skipped;continue;}
             budget-=static_cast<size_t>(stat.m_uncomp_size);
@@ -171,78 +262,28 @@ struct Analyzer {
             if(!mz_zip_reader_extract_to_mem(&archive.zip,i,bytes.data(),bytes.size(),0)){++skipped;continue;}
 
             if(isDll || isPotentialDisguised) {
-                bool isPe = false;
-                if (bytes.size() >= 64 && bytes[0] == 'M' && bytes[1] == 'Z') {
-                    uint32_t e_lfanew = *reinterpret_cast<const uint32_t*>(bytes.data() + 0x3C);
-                    if (e_lfanew + 4 <= bytes.size() && bytes[e_lfanew] == 'P' && bytes[e_lfanew + 1] == 'E' &&
-                        bytes[e_lfanew + 2] == '\0' && bytes[e_lfanew + 3] == '\0') {
-                        isPe = true;
-                    }
-                }
+                const bool isPe=HasBoundedPeSignature(bytes);
                 bool isNestedArchive = (bytes.size() >= 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3 && bytes[3] == 4);
 
-                if (isNestedArchive && !isJar && (name.ends_with(".dat") || name.ends_with(".bin") || name.ends_with(".tmp"))) {
-                    Finding(path, "Disguised Mod Archive in Mod: " + name,
-                            "Mod contains nested zip/JAR archive disguised with '" + name + "' extension.", Severity::Detect, hash);
+                if (isNestedArchive && !isJar) {
+                    summary.notes.push_back("Context only: archive content in resource "+path+"!"+name+" is inspected recursively. Resource naming does not prove malicious packaging or loading.");
                     hasEmbeddedMod = true;
                     if (embeddedModName.empty()) embeddedModName = name;
-                    if (depth < 2) Archive(bytes, path + "!" + name, depth + 1, false);
+                    if (depth < 2) Archive(bytes, path + "!" + name, depth + 1, false);else ++skipped;
                     continue;
                 }
 
                 if (isDll || isPe) {
-                    std::string lowerDllName = lower(name);
-                    bool isBenignNative = false;
-                    static const char* const kBenignDllTokens[] = {
-                        "speex", "libspeex", "opus", "libopus", "rnnoise", "soundtouch",
-                        "voicechat", "plasmo", "discord", "sqlite", "jna", "jnidispatch",
-                        "jinput", "lwjgl", "jemalloc", "openal", "glfw", "tritonus",
-                        "webp", "avif", "freetype", "oshi", "jffi", "pty4j", "winpty",
-                        "simplevoicechat", "plasmovoice", "audioplayer", "authlib", "lz4",
-                        "zstd", "snappy", "sqlitejdbc", "lame", "liblame", "lame4j", "liblame4j"
-                    };
-                    for (const auto* ben : kBenignDllTokens) {
-                        if (lowerDllName.find(ben) != std::string::npos) { isBenignNative = true; break; }
-                    }
-                    if (!isBenignNative) {
-                        hasEmbeddedNative = true;
-                        if (embeddedNativeName.empty()) embeddedNativeName = name;
-
-                        std::string lowerDllBytes = lower(bytes);
-                        static const char* const kDllCheatSigs[] = {
-                            "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy",
-                            "kuraclient", "ravenbplus", "doomsday", "autoclicker", "aimassist",
-                            "crystalaura", "silentaim", "killaura", "velocityspoof", "reachadjust",
-                            "agent_onattach", "jni_getcreatedjavavms", "keyauth", "eauth",
-                            "attachcurrentthread", "jvm_defineclass", "freelibraryandexitthread",
-                            "bloom", "bloomclient", "dragonite", "dragoniteclient", "mapper.dll", "javainjector", "pemapper"
-                        };
-                        bool hasCheat = false;
-                        std::string cheatSig;
-                        for (const auto* sig : kDllCheatSigs) {
-                            if (lowerDllBytes.find(sig) != std::string::npos || lowerDllName.find(sig) != std::string::npos) {
-                                hasCheat = true;
-                                cheatSig = sig;
-                                break;
-                            }
-                        }
-
-                        if (!isDll && isPe) {
-                            Finding(path, "Disguised Native PE Binary in Mod: " + name,
-                                    "Mod archive contains embedded native Windows PE executable/DLL disguised as '" + name + "'.",
-                                    Severity::Detect, hash);
-                        }
-
-                        if (hasCheat) {
-                            Finding(path, "Embedded Native Cheat DLL in Mod: " + name,
-                                    "Mod archive contains embedded native DLL '" + name + "' with cheat signature: " + cheatSig,
-                                    Severity::Detect, hash);
-                        } else {
-                            Finding(path, "Embedded Native DLL in Mod (review): " + name,
-                                    "Mod archive contains embedded unverified native DLL '" + name + "' (potential native execution/injection).",
-                                    Severity::Suspicious, hash);
-                        }
-                    }
+                    if(isPe){hasEmbeddedNative=true;if(embeddedNativeName.empty())embeddedNativeName=name;}
+                    const std::string lowerDllBytes=lower(bytes);
+                    static const char* const clientMarkers[]={"driplite","drip_","dreamclient","kuraclient","ravenbplus","doomsday","bloomclient","dragoniteclient","silentaim","killaura","velocityspoof","reachadjust","javainjector","pemapper"};
+                    std::string marker;
+                    for(const auto* value:clientMarkers)if(lowerDllBytes.find(value)!=lowerDllBytes.npos){marker=value;break;}
+                    if(!marker.empty())Finding(path,"Embedded native client indicator (review): "+name,
+                        "Current resource bytes contain static client marker '"+marker+"'. Names and directories did not suppress inspection; text can be unused or coincidental, and loading/injection is unverified.",Severity::Suspicious,hash);
+                    else summary.notes.push_back("Context only: native-candidate resource "+path+"!"+name+
+                        (isPe?" contains bounded MZ/PE signatures":" has a native-library extension but PE structure was not validated")+
+                        ". Native/JNI/agent capabilities alone do not establish a cheat; resources were not executed.");
                     continue;
                 }
                 if (isPotentialDisguised) continue;
@@ -318,31 +359,52 @@ struct Analyzer {
                 continue;
             }
             try {
-                auto info=ParseClass(bytes);++classes;++classCount;
-                auto simple=name.substr(name.find_last_of('/')==std::string::npos?0:name.find_last_of('/')+1);
-                simple.resize(simple.size()-6);
+                auto info=ParseClass(bytes,codeBudget);++classes;++classCount;
+                // Inspect referenced resources before ordinary prefix sampling can
+                // exhaust its per-archive allowance. A literal selects bytes only.
+                for(const auto& literal:info.literals)for(const auto& candidate:ArchiveResourceReferenceCandidates(literal,info.internalName)){
+                    const auto found=resourceIndices.find(candidate);if(found==resourceIndices.end())continue;
+                    for(const auto index:found->second){
+                        if(visited[index]||queuedReference[index]||lower(entryNames[index]).ends_with(".class"))continue;
+                        if(selectedReferences>=64){prefixLimited=true;continue;}
+                        queuedReference[index]=true;++selectedReferences;++referencedSelections;work.emplace_front(index,true);
+                    }
+                }
+                codeInspected+=info.codeInspected;codeUnavailable+=info.codeUnavailable;
+                for(const auto& method:info.code)for(const auto& message:JvmMethodCapabilityReviews(method.calls)){
+                    if(codeReviews>=128){++codeUnavailable;continue;}++codeReviews;
+                    std::string evidence="Class resource "+name+", method "+method.method+" has decoded invocation sites for ";
+                    for(const auto& call:method.calls){if(evidence.size()>1800)break;evidence+=call.owner+"."+call.name+"; ";}
+                    evidence+="normal branch reachability and handlers covering reached instructions were considered; exception types and thrown paths remain conservative. Unused constant-pool references and bytes inside operands do not count. No receiver/data-flow, feasible branch predicate, method invocation, class loading or execution was established. Plugin loaders, instrumentation and mod frameworks can legitimately match.";
+                    Finding(path,message,evidence,Severity::Suspicious,hash);
+                }
+                const auto logicalName=info.internalName.empty()?name:info.internalName+".class";
+                if(logicalName!=name)summary.notes.push_back("Class internal-name reference recovered in "+path+"!"+name+
+                    ". Class bytes are analyzed independently of the resource name; a declaration is not proof of loading.");
+                auto simple=logicalName.substr(logicalName.find_last_of('/')==std::string::npos?0:logicalName.find_last_of('/')+1);
+                if(simple.ends_with(".class"))simple.resize(simple.size()-6);
                 if(simple.size()<=2 && simple!="R") {++shortClasses;if(shortEvidence.size()<400)shortEvidence+=name+"; ";}
                 for(const auto& member:info.names){++memberCount;if(member.size()<=2)++shortMembers;}
 
                 std::string pkg;
-                auto lastSlash = name.find_last_of('/');
-                if (lastSlash != std::string::npos) pkg = name.substr(0, lastSlash);
+                auto lastSlash = logicalName.find_last_of('/');
+                if (lastSlash != std::string::npos) pkg = logicalName.substr(0, lastSlash);
                 for (const auto& s : info.strings) packageValues[pkg].insert(s);
 
                 // 1. Direct ghost client class check
-                if(name.find("com/arctic/yourmod/")!=std::string::npos||simple=="PandoraClientScreen"||
+                if(logicalName.find("com/arctic/yourmod/")!=std::string::npos||simple=="PandoraClientScreen"||
                    simple=="AimAssistHandler"||simple=="TriggerbotHandler"||simple=="HitboxExpanderConfig")
                     Finding(path,"Detected mod ghost client: Arctic","Cheat class found: "+name,Severity::Detect,hash);
-                else if(name.find("com/vladmarica/betterpingdisplay/module/combat/")!=std::string::npos||
+                else if(logicalName.find("com/vladmarica/betterpingdisplay/module/combat/")!=std::string::npos||
                         simple=="ReachAdjust"||simple=="SnapAim"||simple=="SmoothLook"||simple=="TargetTracker"||simple=="HellionScreen")
                     Finding(path,"Detected mod ghost client: ReachAdjust / Combat backdoor","Hidden combat cheat class found: "+name,Severity::Detect,hash);
-                else if(name.find("dev/isxander/debugify/client/modzik/")!=std::string::npos||
+                else if(logicalName.find("dev/isxander/debugify/client/modzik/")!=std::string::npos||
                         simple=="ModzikSubsystem"||simple=="TBot")
                     Finding(path,"Detected mod ghost client: Modzik backdoor","Backdoored cheat subsystem found: "+name,Severity::Detect,hash);
-                else if(name.find("me/foksha/whoami/")!=std::string::npos)
+                else if(logicalName.find("me/foksha/whoami/")!=std::string::npos)
                     Finding(path,"Detected mod ghost client: Whoami","Ghost client class found: "+name,Severity::Detect,hash);
-                else if(name.find("com/desirable/cc/")!=std::string::npos||
-                        name.find("javainjector/")!=std::string::npos||
+                else if(logicalName.find("com/desirable/cc/")!=std::string::npos||
+                        logicalName.find("javainjector/")!=std::string::npos||
                         simple=="GameRendererGhostHandMixin"||simple=="GhostHandHelper"||
                         simple=="GhostHandState"||simple=="TooltipOverlayRender")
                     Finding(path,"Detected mod ghost client: Bloom","Bloom cheat client class found: "+name,Severity::Detect,hash);
@@ -581,34 +643,20 @@ struct Analyzer {
                 bool hasHotSpotAttach = classValues.contains("com/sun/tools/attach/VirtualMachine") ||
                                         (classValues.contains("VirtualMachine") && (classValues.contains("attach") || classValues.contains("loadAgent")));
 
-                static const char* const kBenignMapperPkgs[] = {
-                    "net/fabricmc", "org/spongepowered", "cpw/mods/fml", "net/neoforged",
-                    "net/minecraft", "org/objectweb/asm", "net/bytebuddy", "javassist",
-                    "org/spongepowered/asm", "caffeinemc", "org/jetbrains",
-                    "net/lenni0451", "org/embeddedt", "com/bawnorton", "com/llamalad7/mixinextras",
-                    "me/jellysquid", "ca/spottedleaf", "net/coderbot", "org/sinytra",
-                    "dev/architectury", "com/mojang"
-                };
-                bool isBenignMapperLib = false;
-                for (const auto* pkg : kBenignMapperPkgs) {
-                    if (name.starts_with(pkg)) { isBenignMapperLib = true; break; }
+                if(hasNativeLoading&&hasBytecodeInjection){
+                    hasMapperClass=true;
+                    if(capabilityFindings<128){++capabilityFindings;
+                        summary.notes.push_back("Context only: class "+name+" in "+path+
+                            " references native-loading and class-definition APIs. Constant-pool co-occurrence does not establish calls, connected mapping behavior or injection; decoded method sites are reviewed separately.");}
                 }
-
-                if (!isBenignMapperLib) {
-                    if (hasNativeLoading && hasBytecodeInjection) {
-                        hasMapperClass = true;
-                        mapperClassEvidence = "Class " + name + " combines native library loading with in-memory bytecode class definition (Unsafe/Lookup/defineAnonymousClass mapper pattern).";
-                        Finding(path, "Detected Java Bytecode Mapper / Class Injection Routine", mapperClassEvidence, Severity::Detect, hash);
-                    }
-                    if (hasHotSpotAttach) {
-                        Finding(path, "Detected Dynamic JVM Attach Routine in Mod", "Class " + name + " invokes HotSpot Attach API (VirtualMachine.attach) to dynamically inject code into running Minecraft JVM.", Severity::Detect, hash);
-                    }
-                    bool hasLogWipe = (classValues.contains("latest.log") || classValues.contains("debug.log")) &&
-                                      (classValues.contains("delete") || classValues.contains("deleteOnExit") || classValues.contains("deleteIfExists"));
-                    if (hasLogWipe) {
-                        Finding(path, "Detected Anti-Forensics Log Tampering in Mod", "Class " + name + " contains logic targeting Minecraft log files (latest.log/debug.log) for deletion or scrubbing.", Severity::Detect, hash);
-                    }
-                }
+                if(hasHotSpotAttach&&capabilityFindings<128){++capabilityFindings;
+                    summary.notes.push_back("Context only: class "+name+" in "+path+
+                        " contains attach API text/references. A reference alone does not establish an attach request, target PID, agent loading or successful injection.");}
+                const bool hasLogWipe=(classValues.contains("latest.log")||classValues.contains("debug.log"))&&
+                    (classValues.contains("delete")||classValues.contains("deleteOnExit")||classValues.contains("deleteIfExists"));
+                if(hasLogWipe&&capabilityFindings<128){++capabilityFindings;
+                    summary.notes.push_back("Context only: class "+name+" in "+path+
+                        " contains log-name and file-deletion references. Their presence does not establish that a log was deleted, which path was passed, or deliberate cleanup.");}
 
                 unsigned combat=0,replacement=0,destruction=0;
                 for(auto token:{"field_1692","method_2918","method_6104","class_1829","class_1743","method_7261"})if(classValues.contains(token))++combat;
@@ -632,6 +680,8 @@ struct Analyzer {
             } catch(const std::exception&) {++skipped;}
         }
 
+        if(nameFailures)summary.notes.push_back("Archive resource-name inspection incomplete in "+path+": "+std::to_string(nameFailures)+
+            " unavailable/invalid names. Four-KiB name and eight-MiB name-table limits; truncated stat names were not substituted.");
         // 9. Cross-class capability evaluation (#9 remediation)
         for (const auto& [pkg, pVals] : packageValues) {
             if (pkg.empty()) continue;
@@ -702,11 +752,8 @@ struct Analyzer {
             }
         }
         if (hasEmbeddedNative && (hasEmbeddedMod || hasMapperClass)) {
-            Finding(path, "Embedded Bytecode Mapper / Native Mod Injector in Archive",
-                    "Mod archive '" + path + "' combines an embedded native binary ('" + embeddedNativeName +
-                    "') with an embedded mod/class bundle ('" + (embeddedModName.empty() ? "embedded classes" : embeddedModName) +
-                    "') designed to map and inject bytecode into Minecraft via native bytes.",
-                    Severity::Detect, hash);
+            summary.notes.push_back("Context only: native bytes and a secondary archive/class-loading reference coexist in "+path+
+                ". Bundled native libraries and nested dependencies can be legitimate; no connected mapping/injection behavior was established.");
         }
         static const std::set<std::string> kDefiniteCheatSignatures = {
             "AimAssist", "TriggerBot", "AutoTotem", "AnchorTweaks", "AutoCrystal",
@@ -1007,6 +1054,15 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
     }
     for(size_t i=0;i<manifestPending.size()&&!cancel&&i<64;++i){const auto linked=manifestPending[i].first;inspect(linked,false);}
     summary.notes.push_back("Manifest-linked archive review: "+std::to_string(manifestReferences)+" references considered, "+std::to_string(manifestUnavailable)+" unavailable/unsupported/limited. Local relative JAR/ZIP references only; depth two, 64-reference and existing input/decompression limits. Missing or changed files do not establish absence of loading.");
+    summary.notes.push_back("Archive resource-prefix review: "+std::to_string(analyzer.prefixProbes)+
+        " otherwise-unclassified resources probed, "+std::to_string(analyzer.referencedProbes)+" prioritized by class string references; "+
+        std::to_string(analyzer.referencedSelections)+" reference selections, "+std::to_string(analyzer.prefixUnavailable)+" prefix reads unavailable. "
+        "8192-total/128-ordinary-per-archive/64-reference-per-archive/two-second accumulated probe-work bounds"+
+        (analyzer.prefixLimited?std::string(" reached; coverage incomplete"):std::string(""))+
+        ". Full class entries are processed first, then exact root/package-relative CONSTANT_String resource candidates receive priority. "
+        "References do not prove access or loading. Four-byte magic selects candidates; full bounded extraction/CRC checks precede analysis. Computed/encoded references, changed/deleted/encrypted/oversized resources and exhausted budgets remain gaps.");
+    summary.notes.push_back("Instruction-based archive review: "+std::to_string(analyzer.codeInspected)+" candidate methods decoded, "+
+        std::to_string(analyzer.codeUnavailable)+" unavailable/limited; 32 MiB aggregate code and 128-review limits. Only direct typed invocation sites with normal branch reachability and exception edges from reached protected instructions are considered. Reflection, invokedynamic resolution, data flow and actual execution are not established.");
     summary.notes.push_back("Mod Analyzer: evaluated "+std::to_string(analyzer.archives)+" mod archives, "+std::to_string(analyzer.classes)+" class files, "+std::to_string(analyzer.skipped)+" skipped/unreadable items. Static bytecode decompilation; no mod code executed.");
 }
 }

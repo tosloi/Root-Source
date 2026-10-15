@@ -51,6 +51,8 @@ int main(int argc,char** argv){
         expect(mz_zip_writer_finalize_archive(&zip)!=0,"linked archive finalized");mz_zip_writer_end(&zip);
         {std::ofstream out(argsFile,std::ios::binary);out<<"# inert fixture\n-javaagent:argAgent.jar=PrivateCanary\n-cp extra.jar;library.zip\nMain\n-javaagent:ignored.jar\n";}
         std::wstring environment=L"JAVA_TOOL_OPTIONS=-javaagent:envAgent.jar=PrivateCanary";environment+=L'\0';
+        environment+=L"JAVA_OPTS=-javaagent:wrapper-not-active.jar=PrivateCanary";environment+=L'\0';
+        environment+=L"_JAVA_OPTIONS=-Xverify:none";environment+=L'\0';
         environment+=L"PRIVATE_FIXTURE=PrivateCanary";environment+=L'\0';environment+=L'\0';
         auto readyName=L"Local\\RootLaunchInputReady-"+std::to_wstring(GetCurrentProcessId());
         HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,readyName.c_str());expect(ready!=nullptr,"fixture readiness event");
@@ -63,6 +65,10 @@ int main(int argc,char** argv){
         bool env=false,argfile=false;for(const auto& path:result.archives){env|=path.filename()==L"envAgent.jar";argfile|=path.filename()==L"argAgent.jar";expect(path.filename()!=L"ignored.jar","application tail not collected");}
         if(!env||!argfile)for(const auto& note:result.notes)std::cerr<<note<<'\n';
         expect(env,"target environment archive recovered");expect(argfile,"argument-file archive recovered");
+        bool wrapperGap=false;for(const auto& note:result.notes)wrapperGap|=note.find("wrapper convention")!=std::string::npos;
+        expect(wrapperGap,"wrapper variable kept distinct from actual JVM option variables");
+        for(const auto& path:result.archives)expect(path.filename()!=L"wrapper-not-active.jar","wrapper-only agent not attributed to startup");
+        expect(result.findings.size()==1&&result.findings[0].severity==Severity::Warning&&result.findings[0].message.find("verification")!=std::string::npos,"selected target environment policy reaches structured review");
         bool classpath=false,zipPath=false;for(const auto& path:result.archives){classpath|=path.filename()==L"extra.jar";zipPath|=path.filename()==L"library.zip";}
         expect(classpath&&zipPath,"argument-file classpath archive references recovered");
         for(const auto& note:result.notes)expect(note.find("PrivateCanary")==note.npos&&note.find("PRIVATE_FIXTURE")==note.npos,"unrelated variable/secret omitted");

@@ -6,11 +6,18 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "scanner/JavaOptionSyntax.hpp"
 namespace scanner {
 struct StartupAgent { std::wstring kind,path; bool file{}; };
 inline std::vector<StartupAgent> StartupAgents(const std::vector<std::wstring>& args) {
     std::vector<StartupAgent> out;
-    for(const auto& arg:args) {
+    for(size_t i=0;i<args.size();++i){const auto& arg=args[i];
+        if(arg==L"-jar"||arg==L"-m"||arg==L"--module"||arg==L"--"||arg.starts_with(L"--module="))break;
+        if(JavaOptionTakesValue(arg)){if(i+1<args.size())++i;continue;}
+        if(arg.starts_with(L"-Xrun")&&arg.size()>5){
+            auto value=arg.substr(5);value.resize(value.find_first_of(L":=")==value.npos?value.size():value.find_first_of(L":="));
+            if(!value.empty())out.push_back({L"xrun",value,false});
+        }
         for(const auto& prefix:{L"-javaagent:",L"-agentpath:",L"-agentlib:"}) {
             std::wstring p(prefix);
             if(!arg.starts_with(p))continue;

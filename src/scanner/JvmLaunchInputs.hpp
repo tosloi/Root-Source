@@ -1,5 +1,6 @@
 #pragma once
 #include "scanner/JvmReviewEvidence.hpp"
+#include "scanner/JvmArgumentPolicy.hpp"
 #include "scanner/LocalArchiveRead.hpp"
 #include <Windows.h>
 #include <shellapi.h>
@@ -35,10 +36,7 @@ inline JavaOptionTokens TokenizeJavaOptions(std::wstring_view value,bool argumen
     }
     if(quote)out.valid=false;if(out.valid)flush();if(!out.valid)out.args.clear();return out;
 }
-struct JvmLaunchInputs {std::vector<StartupAgent> agents;std::vector<std::filesystem::path> archives;std::vector<std::string> notes;};
-inline bool JavaOptionTakesValue(const std::wstring& arg){
-    return arg==L"-cp"||arg==L"-classpath"||arg==L"--class-path"||arg==L"-p"||arg==L"--module-path"||arg==L"--upgrade-module-path"||arg==L"--add-modules"||arg==L"--limit-modules"||arg==L"--add-exports"||arg==L"--add-opens"||arg==L"--add-reads"||arg==L"--patch-module"||arg==L"--enable-native-access"||arg==L"--source";
-}
+struct JvmLaunchInputs {std::vector<StartupAgent> agents;std::vector<std::filesystem::path> archives;std::vector<std::string> notes;std::vector<Detection> findings;};
 inline std::vector<std::wstring> JavaLauncherPrefix(const std::vector<std::wstring>& args,bool executable){
     std::vector<std::wstring> out;if(executable&&!args.empty())out.push_back(args[0]);
     for(size_t i=executable?1:0;i<args.size();++i){const auto& arg=args[i];
@@ -110,9 +108,13 @@ inline JvmLaunchInputs CollectJvmLaunchInputs(HANDLE process,const std::string& 
             size_t pos=0,count=0;
             while(pos<block.size()&&block[pos]){auto end=block.find(L'\0',pos);if(end==block.npos)break;auto entry=block.substr(pos,end-pos);pos=end+1;
                 auto equal=entry.find(L'=');if(equal==entry.npos)continue;auto key=entry.substr(0,equal);for(auto& c:key)if(c>=L'a'&&c<=L'z')c-=32;
-                if(key!=L"JAVA_TOOL_OPTIONS"&&key!=L"_JAVA_OPTIONS"&&key!=L"JDK_JAVA_OPTIONS")continue;
+                if(key!=L"JAVA_TOOL_OPTIONS"&&key!=L"_JAVA_OPTIONS"&&key!=L"JDK_JAVA_OPTIONS"&&key!=L"JAVA_OPTS")continue;
                 auto tokens=TokenizeJavaOptions(entry.substr(equal+1),false);
                 if(!tokens.valid){result.notes.push_back("Target Java environment option quoting invalid; skipped.");continue;}
+                if(key==L"JAVA_OPTS"){
+                    if(!StartupAgents(tokens.args).empty())result.notes.push_back("Context only: selected process JAVA_OPTS contains agent-style references. This is a wrapper convention, not an automatically consumed JVM option variable; launcher use is unknown and these are not attributed as active startup agents. Values/options omitted.");
+                    continue;
+                }
                 auto label=LaunchUtf8(key);sources.push_back({label,std::move(tokens.args)});++count;
             }
             result.notes.push_back("Target Java environment: "+std::to_string(count)+" relevant option variables collected. Values omitted; snapshot may differ from launch-time values. Unrelated variables are not retained.");
@@ -128,6 +130,12 @@ inline JvmLaunchInputs CollectJvmLaunchInputs(HANDLE process,const std::string& 
         if(seenArchives.insert(spelling).second){result.archives.push_back(path);result.notes.push_back("Archive inspection reference from "+source+": "+LaunchUtf8(spelling)+". Reference presence is not proof of loading.");}
     };
     auto add=[&](const std::vector<std::wstring>& args,const std::string& source){
+        auto policy=ReviewJavaArgumentPolicy(args,source,source!="JAVA_TOOL_OPTIONS"&&source!="_JAVA_OPTIONS");
+        result.notes.insert(result.notes.end(),policy.notes.begin(),policy.notes.end());
+        for(auto& item:policy.findings){
+            auto old=std::find_if(result.findings.begin(),result.findings.end(),[&](const auto& d){return d.message==item.message;});
+            if(old==result.findings.end())result.findings.push_back(std::move(item));else old->evidence+=" Also referenced in "+source+".";
+        }
         for(auto agent:StartupAgents(args)){
             if(agent.path.size()>32766){result.notes.push_back("Oversized Java agent reference skipped.");continue;}
             if(agent.file){std::filesystem::path path(agent.path);if(path.is_relative()&&!cwd.empty())path=cwd/path;agent.path=path.wstring();}

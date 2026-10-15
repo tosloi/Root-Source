@@ -29,6 +29,7 @@ __pycache__/
 *.py
 *.pyc
 !tools/test_java_launch_inputs.py
+!tools/package_scanner.py
 
 # Blender auto-backups
 *.blend1
@@ -39,6 +40,9 @@ PRIVATE_SESSION*.json
 
 # The Discord bot is separate from this scanner repository.
 root-discord/
+
+# Local scan findings, validation narrative and account-usage checkpoints.
+docs/EVASION-COVERAGE-*.md
 
 # Local sample material, disassembly, captures and analysis dependencies.
 analysis/**

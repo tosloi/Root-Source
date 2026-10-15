@@ -43,11 +43,11 @@ struct InjectionEvent {
     uint32_t id{}, pid{}, sourcePid{}, targetPid{};
     uint64_t time{}, record{}, access{};
     std::string guid, parentGuid, sourceGuid, targetGuid, image, sourceImage, targetImage;
-    std::string sourceIp, destinationIp, destinationPort, startAddress, startModule, tamperType;
+    std::string sourceIp, destinationIp, destinationPort, startAddress, startModule, tamperType, pipeName;
 };
 struct InjectionChain {
-    InjectionEvent action, network, builder;
-    bool hasNetwork{}, hasBuilder{};
+    InjectionEvent action, network, builder, pipeCreated, pipeConnected;
+    bool hasNetwork{}, hasBuilder{}, hasPipe{};
 };
 inline bool CorrelatedLiveStager(uint32_t selectedPid,uint32_t sourcePid,uint64_t observedCreated,
         uint64_t currentCreated,uint64_t access,bool sameTargetObject) {
@@ -110,9 +110,27 @@ inline std::vector<InjectionChain> CorrelateInjectionEvents(const std::vector<In
                EvidenceLower(created->second->image)!=EvidenceLower(network.image)) continue;
             chain.network=network; chain.hasNetwork=true; break;
         }
+        // Named pipes have arbitrary/random suffixes. Attribute recorded endpoint
+        // activity by process GUID, never by parsing a PID out of the name.
+        std::map<std::string,const InjectionEvent*> pipeCreators;
+        for(const auto& event:events){
+            if(event.id!=17||!event.record||event.pid!=action.sourcePid||event.time>action.time||
+               event.time<creates.at(EvidenceLower(action.sourceGuid))->time||action.time-event.time>120ULL*10000000||
+               EvidenceLower(event.guid)!=EvidenceLower(action.sourceGuid)||EvidenceLower(event.image)!=EvidenceLower(action.sourceImage)||
+               event.pipeName.empty()||event.pipeName.size()>512)continue;
+            const auto key=EvidenceLower(event.pipeName);
+            if(!pipeCreators.contains(key)||pipeCreators[key]->time<event.time)pipeCreators[key]=&event;
+        }
+        for(const auto& event:events){
+            if(event.id!=18||!event.record||event.pid!=pid||event.time<action.time||event.time>now||
+               event.time-action.time>120ULL*10000000||EvidenceLower(event.guid)!=targetGuid||
+               EvidenceLower(event.image)!=EvidenceLower(image)||event.pipeName.empty()||event.pipeName.size()>512)continue;
+            const auto created=pipeCreators.find(EvidenceLower(event.pipeName));if(created==pipeCreators.end())continue;
+            chain.pipeCreated=*created->second;chain.pipeConnected=event;chain.hasPipe=true;break;
+        }
         // An access right is capability, not proof of a write/APC/hijack.
         // Require a build + network chain for access-only observations.
-        if(action.id==10 && !(chain.hasBuilder&&chain.hasNetwork)) continue;
+        if(action.id==10 && !(chain.hasBuilder&&chain.hasNetwork)&&!chain.hasPipe) continue;
         // Event 8 records cross-process thread creation independently of how
         // a payload was obtained. Source creation identity is required above.
         if(emitted.insert(EvidenceLower(action.sourceGuid)+":"+std::to_string(action.id)).second) result.push_back(chain);

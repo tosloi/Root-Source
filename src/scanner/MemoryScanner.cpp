@@ -14,6 +14,7 @@
 #include "scanner/KnownClientEvidence.hpp"
 #include "scanner/NativeLoaderEvidence.hpp"
 #include "scanner/JvmReview.hpp"
+#include "scanner/ContextObservations.hpp"
 #include "scanner/CallbackRouteChecks.hpp"
 #include "scanner/JvmLaunchInputs.hpp"
 #include "scanner/MainImageChecks.hpp"
@@ -848,6 +849,7 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
         ReviewJvmRuntime(process,cmdLine,finalSummary,m_cancel);
         const auto launchInputs=CollectJvmLaunchInputs(process,cmdLine,m_cancel);
         finalSummary.notes.insert(finalSummary.notes.end(),launchInputs.notes.begin(),launchInputs.notes.end());
+        finalSummary.detections.insert(finalSummary.detections.end(),launchInputs.findings.begin(),launchInputs.findings.end());
         if(!m_cancel.load()) {
             m_progress.store(.87f);
             m_stage.store(Stage::Mods);
@@ -923,6 +925,11 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
     for(auto& detection:finalSummary.detections)RetainKnownClientMemoryObservation(detection);
     std::set<std::string> genericMatches;
     std::erase_if(finalSummary.detections,[&](const Detection& detection) {
+        if(SparseMemoryTextOnly(detection)){
+            RecordContextObservation(finalSummary,detection.message+" at "+std::to_string(detection.address)+
+                "; "+std::to_string(detection.hits)+" memory byte matches. Delimited/encoded text alone does not validate a loaded class, active feature or injection");
+            return true;
+        }
         if(detection.sourceFile.empty() && kYellowLookup.contains(detection.message)) {
             genericMatches.insert(detection.message);return true;
         }

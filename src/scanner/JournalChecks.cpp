@@ -1,4 +1,8 @@
 #include "scanner/JournalChecks.hpp"
+#include "scanner/JournalRecordEvidence.hpp"
+#include "scanner/UsnRecordParser.hpp"
+#include <chrono>
+#include <iterator>
 #include "scanner/ContextObservations.hpp"
 #include "scanner/DllForensics.hpp"
 #include "scanner/AdvancedDetections.hpp"
@@ -66,157 +70,111 @@ std::string HexStr(uintptr_t val) {
 
 } // namespace
 
-UsnJournalResult ScanUsnJournal(const std::string& processStartTime, const std::atomic<bool>& cancel) {
-    (void)processStartTime;
-    UsnJournalResult result;
-
-    const wchar_t* volumePath = L"\\\\.\\C:";
-    HANDLE hVol = CreateFileW(volumePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-    if (hVol == INVALID_HANDLE_VALUE) {
-        DWORD err = GetLastError();
-        if (err == ERROR_ACCESS_DENIED) {
-            result.notes.push_back("NTFS USN Change Journal inspection requires administrator privileges; journal check incomplete.");
-        } else {
-            result.notes.push_back("Unable to open volume C: for USN Journal inspection (error " + std::to_string(err) + ").");
-        }
-        return result;
+static UsnJournalResult ScanUsnVolume(const std::wstring& root,
+        std::chrono::steady_clock::time_point deadline, const std::atomic<bool>& cancel) {
+    UsnJournalResult result;result.journalActive=false;
+    const std::string label(1,static_cast<char>(root[0]));
+    const std::string volume=label+":";
+    const std::wstring device=L"\\\\.\\"+root.substr(0,2);
+    HANDLE hVol=CreateFileW(device.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,
+        nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(hVol==INVALID_HANDLE_VALUE){
+        result.notes.push_back("USN journal "+volume+" unavailable (Windows error "+std::to_string(GetLastError())+"); administrator rights may be required.");return result;
     }
-
-    USN_JOURNAL_DATA_V0 journalData{};
-    DWORD bytesReturned = 0;
-    BOOL queryOk = DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0,
-                                   &journalData, sizeof(journalData), &bytesReturned, nullptr);
-
-    if (!queryOk) {
-        DWORD err = GetLastError();
-        CloseHandle(hVol);
-        if (err == ERROR_JOURNAL_NOT_ACTIVE || err == ERROR_JOURNAL_DELETE_IN_PROGRESS) {
-            result.journalTampered = true;
-            result.journalActive = false;
-            result.notes.push_back("USN Change Journal is inactive or being deleted (anti-forensic tampering indicator).");
-        } else {
-            result.notes.push_back("Querying USN Change Journal failed (error " + std::to_string(err) + ").");
-        }
-        return result;
+    USN_JOURNAL_DATA_V0 journal{};DWORD returned{};
+    if(!DeviceIoControl(hVol,FSCTL_QUERY_USN_JOURNAL,nullptr,0,&journal,sizeof(journal),&returned,nullptr)||returned<sizeof(journal)){
+        const auto error=GetLastError();CloseHandle(hVol);
+        result.journalTampered=error==ERROR_JOURNAL_NOT_ACTIVE||error==ERROR_JOURNAL_DELETE_IN_PROGRESS;
+        result.notes.push_back("USN journal "+volume+" query unavailable (Windows error "+std::to_string(error)+"); inactive/deleting state does not prove deliberate tampering.");return result;
     }
-
-    result.available = true;
-
-    if (journalData.LowestValidUsn == 0 && journalData.NextUsn < 2 * 1024 * 1024) {
-        result.journalTampered = true;
-        result.notes.push_back("USN Change Journal has a near-zero size; journal may have been recently reset (fsutil usn deletejournal).");
+    result.available=true;result.journalActive=true;
+    const USN first=(std::max)(journal.FirstUsn,journal.LowestValidUsn);
+    if(first<0||journal.NextUsn<first){
+        result.notes.push_back("USN journal "+volume+" has inconsistent retained bounds; inspection unavailable.");CloseHandle(hVol);return result;
     }
-
-    READ_USN_JOURNAL_DATA_V0 readData{};
-    const USN lookback = 40 * 1024 * 1024;
-    readData.StartUsn = (journalData.NextUsn > lookback) ? (journalData.NextUsn - lookback) : journalData.LowestValidUsn;
-    readData.ReasonMask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE |
-                          USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME |
-                          USN_REASON_DATA_OVERWRITE | USN_REASON_CLOSE;
-    readData.ReturnOnlyOnClose = 0;
-    readData.Timeout = 0;
-    readData.BytesToWaitFor = 0;
-    readData.UsnJournalID = journalData.UsnJournalID;
-
-    std::vector<BYTE> buffer(64 * 1024);
-    size_t recordsExamined = 0;
-    size_t targetRecordsFound = 0;
-
-    while (!cancel.load() && targetRecordsFound < 500) {
-        DWORD bytesRead = 0;
-        BOOL readOk = DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, &readData, sizeof(readData),
-                                      buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead, nullptr);
-
-        if (!readOk || bytesRead <= sizeof(USN)) {
-            break;
+    READ_USN_JOURNAL_DATA_V1 request{};
+    constexpr USN lookback=40*1024*1024;
+    request.StartUsn=(std::max)(first,journal.NextUsn>lookback?journal.NextUsn-lookback:first);
+    request.ReasonMask=USN_REASON_FILE_CREATE|USN_REASON_FILE_DELETE|USN_REASON_RENAME_OLD_NAME|
+        USN_REASON_RENAME_NEW_NAME|USN_REASON_DATA_OVERWRITE|USN_REASON_CLOSE;
+    request.UsnJournalID=journal.UsnJournalID;request.MinMajorVersion=2;request.MaxMajorVersion=3;
+    std::vector<unsigned char> buffer(64*1024);
+    size_t examined{},unsupported{},invalid{},readBytes{};bool incomplete=false;
+    while(request.StartUsn<journal.NextUsn&&!cancel.load()){
+        if(result.records.size()>=500||readBytes>=size_t(lookback)||std::chrono::steady_clock::now()>=deadline){incomplete=true;break;}
+        DWORD bytesRead{};
+        if(!DeviceIoControl(hVol,FSCTL_READ_USN_JOURNAL,&request,sizeof(request),buffer.data(),
+                static_cast<DWORD>(buffer.size()),&bytesRead,nullptr)){
+            result.notes.push_back("USN journal "+volume+" read failed (Windows error "+std::to_string(GetLastError())+"); history incomplete.");incomplete=true;break;
         }
-
-        USN nextUsn = *reinterpret_cast<USN*>(buffer.data());
-        readData.StartUsn = nextUsn;
-
-        BYTE* ptr = buffer.data() + sizeof(USN);
-        BYTE* end = buffer.data() + bytesRead;
-
-        while (ptr < end && !cancel.load() && targetRecordsFound < 500) {
-            if (static_cast<size_t>(end - ptr) < sizeof(USN_RECORD_COMMON_HEADER)) break;
-            auto* commonHeader = reinterpret_cast<USN_RECORD_COMMON_HEADER*>(ptr);
-            const DWORD recordLength = commonHeader->RecordLength;
-            if (recordLength < sizeof(USN_RECORD_COMMON_HEADER) ||
-                recordLength > static_cast<DWORD>(end - ptr)) break;
-
-            if (commonHeader->MajorVersion == 2) {
-                if (recordLength < sizeof(USN_RECORD_V2)) {
-                    ptr += recordLength;
-                    continue;
-                }
-                auto* record = reinterpret_cast<USN_RECORD_V2*>(ptr);
-                recordsExamined++;
-
-                const size_t nameOffset = record->FileNameOffset;
-                const size_t nameLength = record->FileNameLength;
-                if (nameLength > 0 && nameLength % sizeof(wchar_t) == 0 &&
-                    nameOffset >= sizeof(USN_RECORD_COMMON_HEADER) &&
-                    nameOffset <= recordLength && nameLength <= recordLength - nameOffset) {
-                    const wchar_t* wName = reinterpret_cast<const wchar_t*>(
-                        reinterpret_cast<const BYTE*>(record) + nameOffset);
-                    size_t wLen = nameLength / sizeof(wchar_t);
-
-                    std::string rawName = Utf8FromWChar(wName, wLen);
-                    std::string lowerName = ToLowerStr(rawName);
-
-                    bool isDll = lowerName.ends_with(".dll");
-                    bool isJar = lowerName.ends_with(".jar");
-                    bool isPng = lowerName.ends_with(".png");
-                    bool isExe = lowerName.ends_with(".exe");
-                    bool isXml = lowerName.ends_with(".xml");
-                    bool isAttachPid = lowerName.starts_with(".attach_pid");
-                    bool isStagerNamed = lowerName.find("elypvp") != std::string::npos ||
-                                         lowerName.find("wazovski") != std::string::npos ||
-                                         lowerName.find("bypass") != std::string::npos ||
-                                         lowerName.find("gen_jar") != std::string::npos ||
-                                         lowerName.find("make_dll") != std::string::npos ||
-                                         lowerName.find("notifyicongenerated") != std::string::npos ||
-                                         lowerName.find("client.proxy") != std::string::npos;
-
-                    if (isDll || isJar || isPng || isExe || isAttachPid || (isXml && isStagerNamed)) {
-                        bool isDeleted = (record->Reason & USN_REASON_FILE_DELETE) != 0;
-                        bool isRenamed = (record->Reason & (USN_REASON_RENAME_OLD_NAME | USN_REASON_RENAME_NEW_NAME)) != 0;
-                        bool isCreated = (record->Reason & USN_REASON_FILE_CREATE) != 0;
-
-                        if (isDeleted || isRenamed || (isAttachPid && isCreated)) {
-                            UsnJournalRecord rec;
-                            rec.fileName = rawName;
-                            if (isDll) rec.extension = ".dll";
-                            else if (isJar) rec.extension = ".jar";
-                            else if (isPng) rec.extension = ".png";
-                            else if (isExe) rec.extension = ".exe";
-                            else if (isXml) rec.extension = ".xml";
-                            else if (isAttachPid) rec.extension = ".attach_pid";
-                            rec.reason = record->Reason;
-                            rec.timestamp = static_cast<uint64_t>(record->TimeStamp.QuadPart);
-                            rec.timestampStr = FormatTimestamp(rec.timestamp);
-                            rec.isDeleted = isDeleted;
-                            rec.isRenamed = isRenamed;
-
-                            result.records.push_back(std::move(rec));
-                            targetRecordsFound++;
-                        }
-                    }
-                }
-            }
-
-            ptr += commonHeader->RecordLength;
+        if(bytesRead<sizeof(USN)||bytesRead>buffer.size()){incomplete=true;break;}
+        USN next{};std::memcpy(&next,buffer.data(),sizeof(next));
+        if(next<=request.StartUsn){incomplete=true;break;}
+        readBytes+=bytesRead;
+        size_t offset=sizeof(USN);
+        while(offset<bytesRead&&result.records.size()<500&&!cancel.load()){
+            const auto record=ParseUsnRecord(std::span<const unsigned char>(buffer.data()+offset,bytesRead-offset));
+            if(record.status==UsnParseStatus::Invalid){++invalid;incomplete=true;break;}
+            offset+=record.length;
+            if(record.status==UsnParseStatus::Unsupported){++unsupported;continue;}
+            ++examined;
+            const auto rawName=Utf8FromWChar(record.name.data(),record.name.size());
+            const auto name=ToLowerStr(rawName);
+            std::string extension;
+            for(const auto* candidate:{".dll",".jar",".png",".exe",".xml"})if(name.ends_with(candidate)){extension=candidate;break;}
+            const bool attach=name.starts_with(".attach_pid");
+            if(attach)extension=".attach_pid";
+            const bool stagerNamed=name.find("elypvp")!=std::string::npos||name.find("wazovski")!=std::string::npos||
+                name.find("bypass")!=std::string::npos||name.find("gen_jar")!=std::string::npos||name.find("make_dll")!=std::string::npos||
+                name.find("notifyicongenerated")!=std::string::npos||name.find("client.proxy")!=std::string::npos;
+            if(extension.empty()||(extension==".xml"&&!stagerNamed))continue;
+            const bool deleted=(record.reason&USN_REASON_FILE_DELETE)!=0;
+            const bool renamed=(record.reason&(USN_REASON_RENAME_OLD_NAME|USN_REASON_RENAME_NEW_NAME))!=0;
+            if(!deleted&&!renamed&&!(attach&&(record.reason&USN_REASON_FILE_CREATE)))continue;
+            UsnJournalRecord stored;stored.volume=volume;stored.fileName=rawName;stored.extension=extension;
+            stored.reason=record.reason;stored.timestamp=record.timestamp;stored.timestampStr=FormatTimestamp(record.timestamp);
+            stored.isDeleted=deleted;stored.isRenamed=renamed;result.records.push_back(std::move(stored));
         }
-
-        if (nextUsn >= journalData.NextUsn) break;
+        if(invalid)break;
+        if(offset<bytesRead){incomplete=true;break;}
+        request.StartUsn=next;
     }
-
+    if(cancel.load())incomplete=true;
     CloseHandle(hVol);
-    result.notes.push_back("USN Change Journal inspection: evaluated " + std::to_string(recordsExamined) +
-                          " records; identified " + std::to_string(result.records.size()) +
-                          " deleted/renamed payload and stager events in recent journal logs.");
+    result.notes.push_back("USN journal "+volume+": "+std::to_string(examined)+" records examined, "+
+        std::to_string(result.records.size())+" basename-only history references; "+std::to_string(unsupported)+
+        " unsupported and "+std::to_string(invalid)+" invalid records. Version 2/3; 40 MiB/500-reference/two-second scheduling limits per volume"+
+        (incomplete?" reached/unavailable; coverage incomplete.":"; retained-window review completed.")+
+        " No five-deletions-per-second exclusion is applied. Older/pruned history remains unavailable.");
+    return result;
+}
+
+UsnJournalResult ScanUsnJournal(const std::string& processStartTime,const std::atomic<bool>& cancel){
+    (void)processStartTime; // Human-readable launch time cannot safely establish a record identity link.
+    UsnJournalResult result;result.journalActive=false;
+    const auto overallDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
+    const DWORD drives=GetLogicalDrives();size_t considered{},unsupported{};
+    if(!drives){result.notes.push_back("USN local drive inventory unavailable (Windows error "+std::to_string(GetLastError())+").");return result;}
+    bool limited=false;
+    for(unsigned index=0;index<26;++index){
+        if(!(drives&(1u<<index)))continue;
+        std::wstring root=L"A:\\";root[0]=wchar_t(L'A'+index);
+        if(GetDriveTypeW(root.c_str())!=DRIVE_FIXED)continue;
+        if(cancel.load()||considered>=8||std::chrono::steady_clock::now()>=overallDeadline){limited=true;break;}
+        wchar_t filesystem[32]{};
+        if(!GetVolumeInformationW(root.c_str(),nullptr,0,nullptr,nullptr,nullptr,filesystem,32)){
+            ++unsupported;result.notes.push_back("USN filesystem inventory unavailable for "+std::string(1,char('A'+index))+":.");continue;
+        }
+        if(std::wstring_view(filesystem)!=L"NTFS"&&std::wstring_view(filesystem)!=L"ReFS"){++unsupported;continue;}
+        ++considered;
+        auto volume=ScanUsnVolume(root,(std::min)(overallDeadline,std::chrono::steady_clock::now()+std::chrono::seconds(2)),cancel);
+        result.available|=volume.available;result.journalActive|=volume.journalActive;result.journalTampered|=volume.journalTampered;
+        result.records.insert(result.records.end(),std::make_move_iterator(volume.records.begin()),std::make_move_iterator(volume.records.end()));
+        result.notes.insert(result.notes.end(),std::make_move_iterator(volume.notes.begin()),std::make_move_iterator(volume.notes.end()));
+    }
+    result.notes.push_back("USN coverage: "+std::to_string(considered)+" supported local fixed drive letters considered; "+
+        std::to_string(unsupported)+" unsupported/unavailable filesystems; eight-volume/six-second scheduling bound"+
+        (limited?" reached; coverage incomplete.":".")+" Network, removable, unlettered mount points and older/pruned records are outside this inventory. History is context, not execution or injection proof.");
     return result;
 }
 
@@ -812,26 +770,6 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                 if (lowerClass.starts_with(pfx)) { isBenignClass = true; break; }
                             }
 
-                            bool attachOccurred = scanner::DidAttachOccurForPid(pid);
-
-                            // Flag defineHiddenClass usage ONLY when an external attach happened in the same session
-                            if (hasHiddenClassRef && attachOccurred) {
-                                std::string hiddenKey = "hidden@" + detectedClassName + "@" + HexStr(base + i);
-                                if (detectedInjectedJars.insert(hiddenKey).second) {
-                                    Detection d;
-                                    d.message = "Injected Hidden Class Definition via HotSpot Attach API (defineHiddenClass)";
-                                    d.severity = Severity::Detect;
-                                    d.address = base + i;
-                                    d.baseAddress = base;
-                                    d.sourceFile = "Hidden Class @ " + HexStr(base + i) + " (" + detectedClassName + ")";
-                                    d.hits = 1;
-                                    d.evidence = "External process performed HotSpot dynamic attach on PID " + std::to_string(pid) +
-                                                 " followed by dynamic hidden class definition (defineHiddenClass) in private memory at " +
-                                                 HexStr(base + i) + " [Class: " + detectedClassName +
-                                                 "]. Classes defined via defineHiddenClass bypass standard classloader enumeration.";
-                                    summary.detections.push_back(std::move(d));
-                                }
-                            }
 
                             if (!hasCheatToken) ++ordinaryClasses;
                             // Class bytes and runtime-generated lambdas are normal JVM data.
@@ -840,26 +778,15 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                 std::string key = detectedClassName + "@" + HexStr(base + i);
                                 if (detectedInjectedJars.insert(key).second) {
                                     Detection d;
-                                    if (hasCheatToken) {
-                                        d.message = "Injected Bare Class: Runtime-defined cheat class (" + detectedClassName + ")";
-                                        d.severity = Severity::Detect;
-                                    } else if (attachOccurred) {
-                                        d.message = "Injected Bare Class: Class injected via HotSpot Attach API (" + detectedClassName + ")";
-                                        d.severity = Severity::Detect;
-                                    } else {
-                                        d.message = "Injected Bare Class: Unbacked runtime-defined class (" + detectedClassName + ")";
-                                        d.severity = Severity::Suspicious;
-                                    }
+                                    d.message="Class bytes with client marker (review): "+detectedClassName;
+                                    d.severity=Severity::Suspicious;
                                     d.address = base + i;
                                     d.baseAddress = base;
                                     d.sourceFile = "In-Memory Class @ " + HexStr(base + i) + " (" + detectedClassName + ")";
                                     d.hits = 1;
-                                    d.evidence = "Runtime-defined bare class file (0xCAFEBABE, Java v" + std::to_string(majorVer) +
-                                                 ", " + std::to_string(cpCount) + " CP entries) detected in private memory at " +
-                                                 HexStr(base + i) + " [Class: " + detectedClassName + "]" +
-                                                 (hasCheatToken ? (" matching cheat signature: " + matchedCheat) :
-                                                  attachOccurred ? (" correlated with external HotSpot Attach API activity on PID " + std::to_string(pid)) :
-                                                  " without backing JAR/disk image.");
+                                    d.evidence="Class-like bytes (0xCAFEBABE, Java v"+std::to_string(majorVer)+", "+std::to_string(cpCount)+
+                                        " constant-pool entries) at "+HexStr(base+i)+" contain marker "+matchedCheat+
+                                        ". This does not establish that the bytes were defined, executed, injected, or lacked a backing archive.";
                                     summary.detections.push_back(std::move(d));
                                 }
                             }
@@ -905,87 +832,17 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
         CloseHandle(snap);
     }
 
-    // 4. Report deleted and renamed records from the USN Journal
-    for (const auto& rec : journalRecords) {
-        if (rec.extension == ".attach_pid" || rec.fileName.starts_with(".attach_pid")) {
-            uint32_t attachedPid = 0;
-            try {
-                std::string numPart = rec.fileName.substr(11);
-                if (!numPart.empty() && std::isdigit(static_cast<unsigned char>(numPart[0]))) {
-                    attachedPid = static_cast<uint32_t>(std::stoul(numPart));
-                }
-            } catch (...) {}
+    // Preserve journal history without manufacturing an identity link to memory findings.
+    for (const auto& rec : journalRecords) RecordJournalContext(summary, pid, rec);
 
-            if (attachedPid != 0 && (pid == 0 || attachedPid == pid)) {
-                scanner::RecordAttachEvent(attachedPid, "USN_JOURNAL", rec.fileName);
-                Detection d;
-                d.message = "JVM Dynamic Attach Injection Artifact (USN Journal: " + rec.fileName + ")";
-                d.severity = Severity::Detect;
-                d.sourceFile = rec.fileName;
-                d.hits = 1;
-                d.evidence = "HotSpot JVM dynamic attach IPC indicator file '" + rec.fileName +
-                             "' creation/deletion was logged in NTFS USN Change Journal at " + rec.timestampStr +
-                             " (USN Reason: " + HexStr(rec.reason) + "). Confirms an external process attached an agent to target PID " +
-                             std::to_string(attachedPid) + " via Attach API prior to cleanup.";
-                summary.detections.push_back(std::move(d));
-            }
-            continue;
-        }
-
-        if (rec.isDeleted) {
-            Detection d;
-            d.message = "USN Journal: Deleted " + rec.extension + " file record: " + rec.fileName;
-            d.severity = Severity::Suspicious;
-            d.sourceFile = rec.fileName;
-            d.hits = 1;
-            d.evidence = "Deletion of " + rec.extension + " file logged in NTFS USN Change Journal at " +
-                         rec.timestampStr + " (USN Reason: " + HexStr(rec.reason) + "). " +
-                         (rec.extension == ".png" ?
-                          "Fileless / polyglot cheat payloads disguised as PNG images are frequently downloaded and deleted immediately after in-memory injection." :
-                          rec.extension == ".exe" ?
-                          "External stager / injector executables launched via Win+R or scripts are commonly deleted after injection." :
-                          "Fileless / injected cheats are commonly deleted from disk immediately after launch.");
-            summary.detections.push_back(std::move(d));
-        } else if (rec.isRenamed) {
-            Detection d;
-            d.message = "USN Journal: Renamed " + rec.extension + " file record: " + rec.fileName;
-            d.severity = Severity::Suspicious;
-            d.sourceFile = rec.fileName;
-            d.hits = 1;
-            d.evidence = "Rename of " + rec.extension + " file logged in NTFS USN Change Journal at " +
-                         rec.timestampStr + " (USN Reason: " + HexStr(rec.reason) + "). " +
-                         "Extension disguising/renaming is commonly used prior to injection.";
-            summary.detections.push_back(std::move(d));
-        }
-
-        // Correlate journal deleted/renamed file with active in-memory injection
-        if (!reportedUnbackedPes.empty() || !detectedInjectedJars.empty()) {
-            Detection d;
-            d.message = "Journal-correlated injection: Deleted/renamed " + rec.extension +
-                        " record (" + rec.fileName + ") matches active in-memory injection";
-            d.severity = Severity::Detect;
-            d.sourceFile = rec.fileName;
-            d.hits = 1;
-            d.evidence = "NTFS USN Change Journal recorded activity for " + rec.fileName + " at " +
-                         rec.timestampStr + ", correlated with unbacked executable PE / in-memory JAR / fileless PNG payload artifacts detected in process memory.";
-            summary.detections.push_back(std::move(d));
-        }
-    }
 }
 
 void CheckJournalAndInjections(HANDLE process, uint32_t pid, const std::string& processStartTime,
                                ScanSummary& summary, const std::atomic<bool>& cancel) {
     UsnJournalResult journalResult = ScanUsnJournal(processStartTime, cancel);
 
-    if (journalResult.journalTampered) {
-        Detection d;
-        d.message = "USN Change Journal deleted or disabled (system tampering)";
-        d.severity = Severity::Suspicious;
-        d.hits = 1;
-        d.evidence = "The NTFS USN Change Journal is disabled, in deletion progress, or was recently wiped. "
-                     "Tampering with the journal via 'fsutil usn deletejournal' is an anti-forensics evasion technique.";
-        summary.detections.push_back(std::move(d));
-    }
+    if (journalResult.journalTampered)
+        RecordContextObservation(summary, "USN journal is inactive, being deleted or has a small retained range. Its state alone does not establish deliberate tampering or identify the actor");
 
     for (const auto& note : journalResult.notes) {
         summary.notes.push_back(note);

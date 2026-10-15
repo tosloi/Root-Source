@@ -33,26 +33,36 @@ bool OutsideDeclaredCodeCache(uintptr_t a,const JvmCodeCacheBounds& c){return c.
 JvmCodeCacheBounds ReadJvmCodeCacheBounds(HANDLE p,const std::atomic<bool>& cancel){
     JvmCodeCacheBounds out;if(cancel.load()){out.reason="cancelled";return out;}BOOL wow{};
     if(!IsWow64Process(p,&wow)||wow){out.reason="target architecture unavailable/unsupported";return out;}
+    out.pid=GetProcessId(p);out.processBirth=Birth(p);
+    if(!out.pid||!out.processBirth){out.reason="target identity unavailable";return out;}
     HANDLE modules=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,GetProcessId(p));MODULEENTRY32W module{};module.dwSize=sizeof(module);uintptr_t base{};size_t extent{};
     if(modules!=INVALID_HANDLE_VALUE){if(Module32FirstW(modules,&module))do{if(_wcsicmp(module.szModule,L"jvm.dll")==0){base=reinterpret_cast<uintptr_t>(module.modBaseAddr);extent=module.modBaseSize;break;}}while(Module32NextW(modules,&module));CloseHandle(modules);}
     if(!base||extent>UINTPTR_MAX-base){out.reason="selected JVM module unavailable";return out;}
     const auto exports=DataExports(p,base,extent);
     auto exported=[&](const char* name,uint64_t& value){auto entry=exports.find(name);return entry!=exports.end()&&Read(p,entry->second,&value,8);};
-    uint64_t table{},stride{},typeAt{},fieldAt{},staticAt{},addressAt{};
+    uint64_t table{},stride{},typeAt{},fieldAt{},staticAt{},addressAt{},offsetAt{};
+    const bool haveOffsets=exported("gHotSpotVMStructEntryOffsetOffset",offsetAt);
     if(!exported("gHotSpotVMStructs",table)||!exported("gHotSpotVMStructEntryArrayStride",stride)||
        !exported("gHotSpotVMStructEntryTypeNameOffset",typeAt)||!exported("gHotSpotVMStructEntryFieldNameOffset",fieldAt)||
        !exported("gHotSpotVMStructEntryIsStaticOffset",staticAt)||!exported("gHotSpotVMStructEntryAddressOffset",addressAt)||
        stride<8||stride>256||typeAt>stride-8||fieldAt>stride-8||addressAt>stride-8||staticAt>stride-4||table<base||table>=base+extent){out.reason="HotSpot exported schema unavailable or invalid";return out;}
     auto text=[&](uintptr_t pointer){std::array<char,64> value{};if(pointer<base||pointer>=base+extent)return std::string{};size_t count=std::min<size_t>(63,base+extent-pointer);if(!Read(p,pointer,value.data(),count)||!memchr(value.data(),0,count))return std::string{};return std::string(value.data());};
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);bool ended=false;
+    std::map<std::string,size_t> offsets;
     for(size_t i=0;i<4096&&!cancel.load()&&std::chrono::steady_clock::now()<deadline;++i){
         if(i*stride>extent||table-base>extent-i*stride||stride>extent-(table-base+i*stride))break;
         std::array<unsigned char,256> entry{};if(!Read(p,table+i*stride,entry.data(),size_t(stride)))break;
         uintptr_t type{},field{},address{};DWORD isStatic{};memcpy(&type,entry.data()+typeAt,8);memcpy(&field,entry.data()+fieldAt,8);memcpy(&address,entry.data()+addressAt,8);memcpy(&isStatic,entry.data()+staticAt,4);
         if(!type){ended=true;break;}
-        if(isStatic!=1||text(type)!="CodeCache")continue;auto name=text(field);
+        const auto owner=text(type),name=text(field);
+        if(isStatic==0&&haveOffsets&&offsetAt<=stride-8&&
+           (owner=="CodeHeap"||owner=="VirtualSpace"||owner=="GrowableArrayBase"||owner=="GrowableArray<int>")){
+            uint64_t offset{};memcpy(&offset,entry.data()+offsetAt,8);
+            if(offset<=4096)offsets[owner+"::"+name]=size_t(offset);
+        }
+        if(isStatic!=1||owner!="CodeCache")continue;
         if(address<base||address-base>extent||8>extent-(address-base))continue;
-        if(name=="_low_bound")out.lowSlot=address;else if(name=="_high_bound")out.highSlot=address;
+        if(name=="_low_bound")out.lowSlot=address;else if(name=="_high_bound")out.highSlot=address;else if(name=="_heaps")out.layout.heapsSlot=address;
     }
     uintptr_t againLow{},againHigh{};
     if(!ended||!out.lowSlot||!out.highSlot||!Read(p,out.lowSlot,&out.low,8)||!Read(p,out.highSlot,&out.high,8)||
@@ -62,8 +72,99 @@ JvmCodeCacheBounds ReadJvmCodeCacheBounds(HANDLE p,const std::atomic<bool>& canc
     if(VirtualQueryEx(p,reinterpret_cast<void*>(out.low),&first,sizeof(first))!=sizeof(first)||
        VirtualQueryEx(p,reinterpret_cast<void*>(out.high-1),&last,sizeof(last))!=sizeof(last)||first.Type!=MEM_PRIVATE||last.Type!=MEM_PRIVATE||
        (first.State!=MEM_COMMIT&&first.State!=MEM_RESERVE)||(last.State!=MEM_COMMIT&&last.State!=MEM_RESERVE)||first.AllocationBase!=last.AllocationBase){out.reason="CodeCache reservation not corroborated by memory mappings";return out;}
+    if(Birth(p)!=out.processBirth){out.reason="target identity changed";return out;}
+    auto field=[&](const char* name,size_t& destination){const auto found=offsets.find(name);if(found==offsets.end())return false;destination=found->second;return true;};
+    auto& layout=out.layout;
+    layout.valid=layout.heapsSlot&&field("GrowableArrayBase::_len",layout.arrayLength)&&field("GrowableArrayBase::_capacity",layout.arrayCapacity)&&
+        field("GrowableArray<int>::_data",layout.arrayData)&&field("CodeHeap::_memory",layout.heapMemory)&&field("CodeHeap::_segmap",layout.heapMap)&&
+        field("CodeHeap::_log2_segment_size",layout.heapLog2)&&field("VirtualSpace::_low",layout.spaceLow)&&field("VirtualSpace::_high",layout.spaceHigh);
     out.valid=true;out.reason="stable HotSpot CodeCache globals and private reservation";return out;
 }
+JvmCacheSegmentState ReadJvmCacheSegment(HANDLE p,uintptr_t address,const JvmCodeCacheBounds& cache,std::string* reason){
+    using State=JvmCacheSegmentState;
+    if(reason)reason->clear();
+    auto unavailable=[&](const char* value){if(reason)*reason=value;return State::Unavailable;};
+    if(!cache.valid||!cache.pid||GetProcessId(p)!=cache.pid||Birth(p)!=cache.processBirth)return unavailable("selected process identity unavailable");
+    if(OutsideDeclaredCodeCache(address,cache))return State::Outside;
+    if(!address||!cache.layout.valid)return unavailable("address or heap schema unavailable");
+    const auto& layout=cache.layout;
+    auto readOffset=[&](uintptr_t base,size_t offset,auto& value){return base>=65536&&offset<=UINTPTR_MAX-base&&
+        sizeof(value)<=UINTPTR_MAX-base-offset&&Read(p,base+offset,&value,sizeof(value));};
+    uintptr_t heaps{},data{},low{},high{};int32_t length{},capacity{};
+    if(!Read(p,cache.lowSlot,&low,8)||!Read(p,cache.highSlot,&high,8)||low!=cache.low||high!=cache.high||
+       !Read(p,layout.heapsSlot,&heaps,8)||!readOffset(heaps,layout.arrayLength,length)||!readOffset(heaps,layout.arrayCapacity,capacity)||
+       !readOffset(heaps,layout.arrayData,data)||length<1||length>8||capacity<length||capacity>16||data%8)return unavailable("heap array unavailable or implausible");
+    std::array<uintptr_t,8> pointers{},againPointers{};
+    if(!Read(p,data,pointers.data(),size_t(length)*8))return unavailable("heap pointer inventory unavailable");
+    struct HeapView {uintptr_t heap{},low{},high{},mapLow{},mapHigh{};int32_t log2{};};
+    std::array<HeapView,8> views{};int chosen=-1;
+    auto view=[&](uintptr_t heap,HeapView& out){
+        out.heap=heap;
+        return layout.heapMemory<=UINTPTR_MAX-heap&&layout.heapMap<=UINTPTR_MAX-heap&&
+            readOffset(heap+layout.heapMemory,layout.spaceLow,out.low)&&readOffset(heap+layout.heapMemory,layout.spaceHigh,out.high)&&
+            readOffset(heap+layout.heapMap,layout.spaceLow,out.mapLow)&&readOffset(heap+layout.heapMap,layout.spaceHigh,out.mapHigh)&&
+            readOffset(heap,layout.heapLog2,out.log2)&&out.low>=cache.low&&out.low<=out.high&&out.high<=cache.high&&
+            out.log2>=3&&out.log2<=20&&out.mapLow>=65536&&out.mapHigh>=out.mapLow&&
+            out.mapHigh-out.mapLow<=512ULL*1024*1024&&((out.high-out.low)>>out.log2)<=out.mapHigh-out.mapLow;
+    };
+    for(int i=0;i<length;++i){
+        if(!view(pointers[i],views[i]))return unavailable("heap view unavailable or inconsistent");
+        if(address>=views[i].low&&address<views[i].high){if(chosen>=0)return unavailable("overlapping heap views");chosen=i;}
+    }
+    if(chosen<0)return unavailable("address outside declared committed heaps");
+    const auto& found=views[size_t(chosen)];const auto index=(address-found.low)>>found.log2;
+    if(index>=found.mapHigh-found.mapLow)return unavailable("segment index outside map");
+    const auto slot=found.mapLow+index;
+    MEMORY_BASIC_INFORMATION page{},againPage{};unsigned char segment{},againSegment{};
+    if(VirtualQueryEx(p,reinterpret_cast<void*>(slot),&page,sizeof(page))!=sizeof(page)||page.State!=MEM_COMMIT||page.Type!=MEM_PRIVATE||
+       page.Protect&(PAGE_GUARD|PAGE_NOACCESS)||!Read(p,slot,&segment,1))return unavailable("segment byte unavailable");
+    // Heap metadata is mutable. Recheck every range and the pointer inventory,
+    // not only the byte that happens to look like an unused sentinel.
+    uintptr_t againHeaps{},againData{};int32_t againLength{},againCapacity{};
+    if(!Read(p,layout.heapsSlot,&againHeaps,8)||againHeaps!=heaps||!readOffset(heaps,layout.arrayLength,againLength)||againLength!=length||
+       !readOffset(heaps,layout.arrayCapacity,againCapacity)||againCapacity!=capacity||!readOffset(heaps,layout.arrayData,againData)||againData!=data||
+       !Read(p,data,againPointers.data(),size_t(length)*8)||pointers!=againPointers)return unavailable("heap inventory changed");
+    for(int i=0;i<length;++i){HeapView again;if(!view(pointers[i],again)||again.low!=views[i].low||again.high!=views[i].high||
+        again.mapLow!=views[i].mapLow||again.mapHigh!=views[i].mapHigh||again.log2!=views[i].log2)return unavailable("heap view changed");}
+    if(!Read(p,slot,&againSegment,1)||againSegment!=segment||
+       VirtualQueryEx(p,reinterpret_cast<void*>(slot),&againPage,sizeof(againPage))!=sizeof(againPage)||
+       page.BaseAddress!=againPage.BaseAddress||page.AllocationBase!=againPage.AllocationBase||page.RegionSize!=againPage.RegionSize||
+       page.State!=againPage.State||page.Type!=againPage.Type||page.Protect!=againPage.Protect||
+       !Read(p,cache.lowSlot,&low,8)||!Read(p,cache.highSlot,&high,8)||low!=cache.low||high!=cache.high||Birth(p)!=cache.processBirth)return unavailable("segment or mapping changed");
+    // 255 means never allocated in HotSpot's segment map. Non-255 does not
+    // prove a live CodeBlob: freed blocks retain their map entries.
+    return segment==255?State::UnusedSegment:State::TrackedSegment;
+}
+
+NativeInstructionResult RecordNativeInstruction(HANDLE p,HANDLE thread,uint64_t threadBorn,uintptr_t instruction,const JvmCodeCacheBounds& cache,ScanSummary& s){
+    if(!cache.valid)return NativeInstructionResult::Unavailable;
+    FILETIME created{},exit{},kernel{},user{};
+    if(!threadBorn||!cache.pid||GetProcessId(p)!=cache.pid||Birth(p)!=cache.processBirth||GetProcessIdOfThread(thread)!=cache.pid||
+       !GetThreadTimes(thread,&created,&exit,&kernel,&user)||((uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime)!=threadBorn||
+       WaitForSingleObject(thread,0)!=WAIT_TIMEOUT)return NativeInstructionResult::Unavailable;
+    MEMORY_BASIC_INFORMATION page{},again{};uintptr_t low{},high{};
+    if(VirtualQueryEx(p,reinterpret_cast<void*>(instruction),&page,sizeof(page))!=sizeof(page))return NativeInstructionResult::Unavailable;
+    if(page.State!=MEM_COMMIT||!Exec(page.Protect)||(page.Type!=MEM_PRIVATE&&page.Type!=MEM_MAPPED))return NativeInstructionResult::Ignored;
+    const bool inside=!OutsideDeclaredCodeCache(instruction,cache);
+    const auto segment=inside?ReadJvmCacheSegment(p,instruction,cache):JvmCacheSegmentState::Outside;
+    if(inside&&segment==JvmCacheSegmentState::Unavailable)return NativeInstructionResult::Unavailable;
+    if(inside&&segment!=JvmCacheSegmentState::UnusedSegment)return NativeInstructionResult::Ignored;
+    if(!Read(p,cache.lowSlot,&low,8)||!Read(p,cache.highSlot,&high,8)||low!=cache.low||high!=cache.high||
+       VirtualQueryEx(p,reinterpret_cast<void*>(instruction),&again,sizeof(again))!=sizeof(again)||page.BaseAddress!=again.BaseAddress||
+       page.RegionSize!=again.RegionSize||page.AllocationBase!=again.AllocationBase||page.State!=again.State||page.Type!=again.Type||page.Protect!=again.Protect||
+       (inside&&ReadJvmCacheSegment(p,instruction,cache)!=JvmCacheSegmentState::UnusedSegment))return NativeInstructionResult::Unavailable;
+    Detection d;d.message=inside?"Sampled Java instruction in declared unused code-cache segment (review)":"Sampled Java instruction outside declared code cache (review)";
+    d.severity=Severity::Suspicious;d.hits=1;d.address=instruction;d.baseAddress=reinterpret_cast<uintptr_t>(page.AllocationBase);
+    d.evidence="A captured control-context sample for selected Java TID "+std::to_string(GetThreadId(thread))+
+        " records instruction pointer "+Hex(instruction)+" in committed executable "+(page.Type==MEM_PRIVATE?std::string("private"):std::string("mapped"))+
+        (inside?" memory whose current HotSpot segment-map byte is the never-allocated sentinel (255)":" memory outside HotSpot's declared CodeCache")+
+        "; cache bounds "+Hex(cache.low)+".."+Hex(cache.high)+
+        ". The thread was resumed before analysis; process/thread creation times, liveness, cache globals and the destination mapping were rechecked. "+
+        (inside?"Heap pointer inventory, committed heap/map ranges, segment sizes and map byte were reread. Metadata describes the later inspection, not necessarily the instant of the captured sample; allocation races can mimic this observation. ":"")+
+        "No new thread-start address, PE header or plaintext cheat string is required. This is review evidence, not proof of an external writer, a hijack or a cheat. Custom runtimes may differ; target-controlled cache metadata is not attested.";
+    s.detections.push_back(std::move(d));return NativeInstructionResult::Recorded;
+}
+
 void ReviewNativeThreadEntries(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
     if(cancel.load())return;auto cache=ReadJvmCodeCacheBounds(p,cancel);
     if(!cache.valid){s.notes.push_back("Headerless native-thread entry review unavailable: "+cache.reason+". No heuristic fallback or clean verdict.");return;}
@@ -78,20 +179,31 @@ void ReviewNativeThreadEntries(HANDLE p,ScanSummary& s,const std::atomic<bool>& 
         uintptr_t start{},again{},low{},high{};
         FILETIME c{},e{},k{},u{},repeatCreated{};bool haveBirth=GetThreadTimes(handle,&c,&e,&k,&u)!=FALSE;
         if(!haveBirth||GetProcessIdOfThread(handle)!=pid||query(handle,9,&start,8,nullptr)<0||!start){++unavailable;CloseHandle(handle);continue;}
-        if(!OutsideDeclaredCodeCache(start,cache)){CloseHandle(handle);continue;}
+        const bool inside=!OutsideDeclaredCodeCache(start,cache);
+        if(inside){const auto state=ReadJvmCacheSegment(p,start,cache);
+            if(state!=JvmCacheSegmentState::UnusedSegment){if(state==JvmCacheSegmentState::Unavailable)++unavailable;CloseHandle(handle);continue;}}
+
         MEMORY_BASIC_INFORMATION page{},repeat{};
         if(VirtualQueryEx(p,reinterpret_cast<void*>(start),&page,sizeof(page))!=sizeof(page)){++unavailable;CloseHandle(handle);continue;}
         const bool candidate=page.State==MEM_COMMIT&&
             (page.Type==MEM_PRIVATE||page.Type==MEM_MAPPED)&&Exec(page.Protect);
-        const bool stable=candidate&&haveBirth&&WaitForSingleObject(handle,0)==WAIT_TIMEOUT&&GetThreadTimes(handle,&repeatCreated,&e,&k,&u)&&CompareFileTime(&c,&repeatCreated)==0&&
+        bool stable=candidate&&haveBirth&&WaitForSingleObject(handle,0)==WAIT_TIMEOUT&&GetThreadTimes(handle,&repeatCreated,&e,&k,&u)&&CompareFileTime(&c,&repeatCreated)==0&&
             query(handle,9,&again,8,nullptr)>=0&&again==start&&Birth(p)==processBorn&&Read(p,cache.lowSlot,&low,8)&&Read(p,cache.highSlot,&high,8)&&low==cache.low&&high==cache.high&&
             VirtualQueryEx(p,reinterpret_cast<void*>(start),&repeat,sizeof(repeat))==sizeof(repeat)&&page.AllocationBase==repeat.AllocationBase&&page.Type==repeat.Type&&page.State==repeat.State&&page.Protect==repeat.Protect;
-        if(stable){Detection d;d.message="Native thread entry outside declared JVM code cache (review)";d.severity=Severity::Suspicious;d.hits=1;d.address=start;d.baseAddress=reinterpret_cast<uintptr_t>(page.AllocationBase);
-            d.evidence="Selected Java TID "+std::to_string(thread.th32ThreadID)+" has a stable registered Win32 entry "+Hex(start)+" in committed executable "+(page.Type==MEM_PRIVATE?std::string("private"):std::string("mapped"))+" memory outside HotSpot's declared CodeCache reservation "+Hex(cache.low)+".."+Hex(cache.high)+". Thread/process lifetime, entry, cache globals and destination mapping were rechecked. No PE header or cheat strings are required. A registered entry does not prove it ran, identify its creator or prove cheating; custom native runtimes may produce similar entries.";s.detections.push_back(std::move(d));}
+        if(stable&&inside)stable=ReadJvmCacheSegment(p,start,cache)==JvmCacheSegmentState::UnusedSegment;
+        if(stable){Detection d;d.message=inside?"Native thread entry in declared unused JVM cache segment (review)":"Native thread entry outside declared JVM code cache (review)";d.severity=Severity::Suspicious;d.hits=1;d.address=start;d.baseAddress=reinterpret_cast<uintptr_t>(page.AllocationBase);
+            d.evidence="Selected Java TID "+std::to_string(thread.th32ThreadID)+" has a stable registered Win32 entry "+Hex(start)+
+                " in committed executable "+(page.Type==MEM_PRIVATE?std::string("private"):std::string("mapped"))+
+                (inside?" memory currently marked never allocated by HotSpot's segment map":" memory outside HotSpot's declared CodeCache")+
+                "; cache bounds "+Hex(cache.low)+".."+Hex(cache.high)+
+                ". Thread/process lifetime, entry, cache globals and destination mapping were rechecked. "+
+                (inside?"Heap inventory, ranges, segment size and sentinel byte were reread. Concurrent allocation/deallocation or custom runtimes may produce similar observations. ":"")+
+                "No PE header or cheat strings are required. A registered entry does not prove it ran or identify its creator; target-controlled metadata is not attested. Review this observation alongside independent evidence.";
+            s.detections.push_back(std::move(d));}
         else if(candidate)++unavailable;
         CloseHandle(handle);
     }while(Thread32Next(threads,&thread));
     else ++unavailable;
-    CloseHandle(threads);s.notes.push_back("Headerless native-thread entry review: "+std::to_string(checked)+" threads, "+std::to_string(unavailable)+" unavailable/unstable; declared CodeCache "+Hex(cache.low)+".."+Hex(cache.high)+(limited?"; limit/cancellation reached":"")+". 256-thread/one-second bound; no thread suspension. Target-controlled JVM metadata is not attested. Exited threads, entries inside code cache and unsupported JVMs remain gaps.");
+    CloseHandle(threads);s.notes.push_back("Headerless native-thread entry review: "+std::to_string(checked)+" threads, "+std::to_string(unavailable)+" unavailable/unstable; declared CodeCache "+Hex(cache.low)+".."+Hex(cache.high)+(limited?"; limit/cancellation reached":"")+". 256-thread/one-second bound; no thread suspension. Target-controlled JVM metadata is not attested. Exited threads, tracked/freed code-cache blocks and unsupported JVMs remain gaps. Unused-segment schema "+(cache.layout.valid?std::string("available"):std::string("unavailable"))+".");
 }
 }

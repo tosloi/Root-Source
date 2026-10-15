@@ -1,9 +1,13 @@
 #include "scanner/ContextObservations.hpp"
+#include "scanner/AttachArtifactEvidence.hpp"
+#include "scanner/DetourEntry.hpp"
 #include "scanner/AdvancedDetections.hpp"
 #include "scanner/DllForensics.hpp"
 #include "scanner/RemoteExports.hpp"
 #include "scanner/ThreadSnapshot.hpp"
 #include "scanner/MappingChecks.hpp"
+#include "scanner/TelemetryEntryEvidence.hpp"
+#include "scanner/NativeThreadEntries.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -71,7 +75,7 @@ namespace {
 
 struct AttachRecord {
     uint32_t pid{0};
-    uint64_t timestamp{0};
+    uint64_t creationIdentity{0};
     std::string timestampStr;
     std::string source;
     std::string detail;
@@ -79,10 +83,8 @@ struct AttachRecord {
 
 std::mutex g_attachMutex;
 std::unordered_map<uint32_t, std::vector<AttachRecord>> g_attachEvents;
-std::unordered_set<std::string> g_loggedSignatures;
 std::atomic<bool> g_watcherRunning{false};
 std::thread g_watcherThread;
-std::atomic<bool> g_historyLoaded{false};
 
 std::filesystem::path GetAttachLogPath() {
     std::error_code ec;
@@ -108,44 +110,19 @@ std::string FormatSystemTimeIso(uint64_t filetime = 0) {
     return std::string(buf);
 }
 
-void LoadAttachHistoryFromDisk() {
-    if (g_historyLoaded.exchange(true)) return;
-    std::lock_guard<std::mutex> lock(g_attachMutex);
-    std::filesystem::path logPath = GetAttachLogPath();
-    std::error_code ec;
-    if (!std::filesystem::exists(logPath, ec)) return;
-
-    std::ifstream file(logPath);
-    if (!file.is_open()) return;
-
-    std::string line;
-    while (std::getline(file, line)) {
-        if (line.empty()) continue;
-        std::stringstream ss(line);
-        std::string ts, pidStr, src, det;
-        if (std::getline(ss, ts, '|') &&
-            std::getline(ss, pidStr, '|') &&
-            std::getline(ss, src, '|') &&
-            std::getline(ss, det)) {
-            try {
-                uint32_t pid = static_cast<uint32_t>(std::stoul(pidStr));
-                AttachRecord rec;
-                rec.pid = pid;
-                rec.timestampStr = ts;
-                rec.source = src;
-                rec.detail = det;
-                std::string sig = std::to_string(pid) + "|" + src + "|" + det;
-                if (g_loggedSignatures.insert(sig).second) {
-                    g_attachEvents[pid].push_back(std::move(rec));
-                }
-            } catch (...) {}
-        }
-    }
+uint64_t AttachProcessBirth(uint32_t pid) {
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
+    if(!process)return 0;
+    FILETIME born{},ended{},kernel{},user{};
+    const bool valid=WaitForSingleObject(process,0)==WAIT_TIMEOUT&&GetProcessTimes(process,&born,&ended,&kernel,&user);
+    CloseHandle(process);
+    return valid?((uint64_t(born.dwHighDateTime)<<32)|born.dwLowDateTime):0;
 }
 
 void AttachWatcherWorker() {
     wchar_t tempDir[MAX_PATH] = {0};
-    if (!GetTempPathW(MAX_PATH, tempDir)) return;
+    const auto tempLength=GetTempPathW(MAX_PATH,tempDir);
+    if(!tempLength||tempLength>=MAX_PATH)return;
 
     HANDLE hChange = FindFirstChangeNotificationW(tempDir, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME);
 
@@ -155,40 +132,18 @@ void AttachWatcherWorker() {
         WIN32_FIND_DATAW fd{};
         HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
         if (hFind != INVALID_HANDLE_VALUE) {
+            size_t observedFiles=0;
             do {
                 std::wstring fname = fd.cFileName;
-                if (fname.starts_with(L".attach_pid")) {
-                    try {
-                        std::wstring pidPart = fname.substr(11);
-                        if (!pidPart.empty() && iswdigit(pidPart[0])) {
-                            uint32_t pid = static_cast<uint32_t>(std::stoul(pidPart));
-                            RecordAttachEvent(pid, "WATCHER_FILE", Utf8FromWChar(fname.c_str(), fname.size()));
-                        }
-                    } catch (...) {}
+                if(!(fd.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))) {
+                    const auto namedPid=ParseAttachArtifactPid(fname,L".attach_pid");
+                    if(namedPid)RecordAttachEvent(namedPid,"WATCHER_FILE",Utf8FromWChar(fname.c_str(),fname.size()));
                 }
-            } while (FindNextFileW(hFind, &fd));
+            } while (++observedFiles<256&&g_watcherRunning.load()&&FindNextFileW(hFind, &fd));
             FindClose(hFind);
         }
 
-        // 2. Scan \\.\pipe\javatool* named pipes
-        WIN32_FIND_DATAW pipeFd{};
-        HANDLE hPipe = FindFirstFileW(L"\\\\.\\pipe\\javatool*", &pipeFd);
-        if (hPipe != INVALID_HANDLE_VALUE) {
-            do {
-                std::wstring pipeName = pipeFd.cFileName;
-                if (pipeName.starts_with(L"javatool")) {
-                    try {
-                        std::wstring pidPart = pipeName.substr(8);
-                        if (!pidPart.empty() && iswdigit(pidPart[0])) {
-                            uint32_t pid = static_cast<uint32_t>(std::stoul(pidPart));
-                            RecordAttachEvent(pid, "WATCHER_PIPE", Utf8FromWChar(pipeName.c_str(), pipeName.size()));
-                        }
-                    } catch (...) {}
-                }
-            } while (FindNextFileW(hPipe, &pipeFd));
-            FindClose(hPipe);
-        }
-
+        // Windows javatool suffixes are random, not target PIDs. Do not infer ownership from them.
         // 3. Wait for directory change notification or 75ms poll timeout
         if (hChange != INVALID_HANDLE_VALUE) {
             DWORD waitRes = WaitForSingleObject(hChange, 75);
@@ -207,85 +162,57 @@ void AttachWatcherWorker() {
 
 } // namespace
 
-void RecordAttachEvent(uint32_t pid, const std::string& source, const std::string& detail) {
-    if (pid == 0) return;
-    LoadAttachHistoryFromDisk();
-
-    std::string sig = std::to_string(pid) + "|" + source + "|" + detail;
-    std::string timeStr = FormatSystemTimeIso(0);
-
+void RecordAttachEvent(uint32_t pid,const std::string& source,const std::string& detail){
+    if(!pid)return;
+    const auto born=AttachProcessBirth(pid);if(!born)return;
+    const auto time=FormatSystemTimeIso();
+    auto bounded=detail.substr(0,512);
+    for(auto& c:bounded)if(static_cast<unsigned char>(c)<32||c=='|')c=' ';
     {
         std::lock_guard<std::mutex> lock(g_attachMutex);
-        if (!g_loggedSignatures.insert(sig).second) {
-            return; // already recorded
-        }
-        AttachRecord rec;
-        rec.pid = pid;
-        rec.timestampStr = timeStr;
-        rec.source = source;
-        rec.detail = detail;
-        g_attachEvents[pid].push_back(std::move(rec));
+        if(!g_attachEvents.contains(pid)&&g_attachEvents.size()>=256)g_attachEvents.erase(g_attachEvents.begin());
+        auto& records=g_attachEvents[pid];
+        for(const auto& record:records)if(AttachLifetimeMatches(born,record.creationIdentity)&&record.source==source&&record.detail==bounded)return;
+        if(records.size()>=32)records.erase(records.begin());
+        AttachRecord record;record.pid=pid;record.creationIdentity=born;record.timestampStr=time;record.source=source;record.detail=bounded;
+        records.push_back(std::move(record));
     }
-
-    try {
-        std::filesystem::path logPath = GetAttachLogPath();
-        std::ofstream logFile(logPath, std::ios::app);
-        if (logFile.is_open()) {
-            logFile << timeStr << "|" << pid << "|" << source << "|" << detail << "\n";
-            logFile.flush();
-        }
-    } catch (...) {}
+    // Human-readable observer log only. Never replay it as current-process evidence.
+    try{
+        const auto path=GetAttachLogPath();std::error_code error;
+        if(std::filesystem::exists(path,error)&&std::filesystem::file_size(path,error)>=1024*1024)return;
+        std::ofstream log(path,std::ios::app);
+        if(log)log<<time<<"|"<<pid<<"|"<<born<<"|"<<source<<"|"<<bounded<<"\n";
+    }catch(...){}
 }
 
-bool DidAttachOccurForPid(uint32_t pid) {
-    if (pid == 0) return false;
-    LoadAttachHistoryFromDisk();
-
-    // Check live artifacts in %TEMP%
-    wchar_t tempDir[MAX_PATH] = {0};
-    if (GetTempPathW(MAX_PATH, tempDir)) {
-        std::filesystem::path attachFile = std::filesystem::path(tempDir) / (L".attach_pid" + std::to_wstring(pid));
-        std::error_code ec;
-        if (std::filesystem::exists(attachFile, ec)) {
-            RecordAttachEvent(pid, "LIVE_FILE", ".attach_pid" + std::to_string(pid));
-            return true;
-        }
+bool HasAttachArtifactForPid(uint32_t pid){
+    if(!pid||!AttachProcessBirth(pid))return false;
+    wchar_t temp[MAX_PATH]{};
+    const auto length=GetTempPathW(MAX_PATH,temp);
+    if(length&&length<MAX_PATH){
+        const auto file=std::filesystem::path(temp)/(L".attach_pid"+std::to_wstring(pid));
+        const auto attributes=GetFileAttributesW(file.c_str());
+        if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))
+            RecordAttachEvent(pid,"LIVE_FILE",".attach_pid"+std::to_string(pid));
     }
-
-    // Check live javatool named pipe
-    std::wstring pipeName = L"\\\\.\\pipe\\javatool" + std::to_wstring(pid);
-    if (WaitNamedPipeW(pipeName.c_str(), 0)) {
-        RecordAttachEvent(pid, "LIVE_PIPE", "\\\\.\\pipe\\javatool" + std::to_string(pid));
-        return true;
-    } else {
-        DWORD err = GetLastError();
-        if (err == ERROR_SEM_TIMEOUT || err == ERROR_PIPE_BUSY || err == ERROR_ACCESS_DENIED) {
-            RecordAttachEvent(pid, "LIVE_PIPE", "\\\\.\\pipe\\javatool" + std::to_string(pid));
-            return true;
-        }
-    }
-
+    const auto born=AttachProcessBirth(pid);if(!born)return false;
     std::lock_guard<std::mutex> lock(g_attachMutex);
-    auto it = g_attachEvents.find(pid);
-    return (it != g_attachEvents.end() && !it->second.empty());
+    const auto found=g_attachEvents.find(pid);if(found==g_attachEvents.end())return false;
+    return std::any_of(found->second.begin(),found->second.end(),[&](const auto& record){return AttachLifetimeMatches(born,record.creationIdentity);});
 }
 
-std::vector<std::string> GetAttachHistoryForPid(uint32_t pid) {
-    LoadAttachHistoryFromDisk();
-    std::lock_guard<std::mutex> lock(g_attachMutex);
-    std::vector<std::string> res;
-    auto it = g_attachEvents.find(pid);
-    if (it != g_attachEvents.end()) {
-        for (const auto& ev : it->second) {
-            res.push_back("[" + ev.timestampStr + "] (" + ev.source + ") " + ev.detail);
-        }
-    }
-    return res;
+std::vector<std::string> GetAttachHistoryForPid(uint32_t pid){
+    const auto born=AttachProcessBirth(pid);if(!born)return {};
+    std::lock_guard<std::mutex> lock(g_attachMutex);std::vector<std::string> history;
+    const auto found=g_attachEvents.find(pid);
+    if(found!=g_attachEvents.end())for(const auto& record:found->second)
+        if(AttachLifetimeMatches(born,record.creationIdentity))history.push_back("["+record.timestampStr+"] ("+record.source+") "+record.detail);
+    return history;
 }
 
 void StartAttachWatcher() {
     if (g_watcherRunning.exchange(true)) return;
-    LoadAttachHistoryFromDisk();
     g_watcherThread = std::thread(AttachWatcherWorker);
 }
 
@@ -461,98 +388,34 @@ bool IsAddressInAnyModule(uintptr_t addr, const std::vector<ModuleExtent>& modul
 
 } // namespace
 
-// Inspect export prologue for detour patterns (E9, EB, FF 25, 48 B8...FF E0, 48 B8...50 C3, 49 BA...41 FF E2, 48 B9...FF E1, 68...C3, CC, 0F 0B)
-bool AnalyzeFunctionPrologue(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType) {
-    BYTE code[16] = {0};
-    SIZE_T br = 0;
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(funcAddr), code, sizeof(code), &br) || br < 5) {
-        return false;
+// Decode only stable executable entry bytes and stable indirect pointer values.
+bool AnalyzeFunctionPrologue(HANDLE process,uintptr_t address,uintptr_t& destination,std::string& type,bool* unavailable){
+    destination=0;type.clear();if(unavailable)*unavailable=false;
+    auto failed=[&]{if(unavailable)*unavailable=true;return false;};
+    MEMORY_BASIC_INFORMATION before{},after{};
+    if(!address||VirtualQueryEx(process,reinterpret_cast<void*>(address),&before,sizeof(before))!=sizeof(before))return failed();
+    auto executable=[](const MEMORY_BASIC_INFORMATION& page){const auto protection=page.Protect&0xff;
+        return page.State==MEM_COMMIT&&!(page.Protect&PAGE_GUARD)&&(protection==PAGE_EXECUTE||protection==PAGE_EXECUTE_READ||
+            protection==PAGE_EXECUTE_READWRITE||protection==PAGE_EXECUTE_WRITECOPY);};
+    const auto base=reinterpret_cast<uintptr_t>(before.BaseAddress);
+    if(!executable(before)||address<base||address-base>=before.RegionSize)return failed();
+    const auto length=std::min<size_t>(32,before.RegionSize-(address-base));
+    std::array<unsigned char,32> bytes{},again{};SIZE_T read{};
+    if(!ReadProcessMemory(process,reinterpret_cast<void*>(address),bytes.data(),length,&read)||read!=length||
+       !ReadProcessMemory(process,reinterpret_cast<void*>(address),again.data(),length,&read)||read!=length||bytes!=again||
+       VirtualQueryEx(process,reinterpret_cast<void*>(address),&after,sizeof(after))!=sizeof(after)||
+       before.BaseAddress!=after.BaseAddress||before.AllocationBase!=after.AllocationBase||before.RegionSize!=after.RegionSize||
+       before.State!=after.State||before.Protect!=after.Protect||before.Type!=after.Type)return failed();
+    const auto decoded=DecodeDetourEntry(std::span<const unsigned char>(bytes.data(),length),address);
+    if(decoded.kind==DetourEntryKind::None)return false;
+    auto target=decoded.destination;
+    if(decoded.kind==DetourEntryKind::Indirect){
+        uintptr_t repeated{};
+        if(!ReadProcessMemory(process,reinterpret_cast<void*>(decoded.pointerSlot),&target,sizeof(target),&read)||read!=sizeof(target)||
+           !ReadProcessMemory(process,reinterpret_cast<void*>(decoded.pointerSlot),&repeated,sizeof(repeated),&read)||read!=sizeof(repeated)||target!=repeated)return failed();
     }
-
-    // 1. JMP rel32 (0xE9 disp32)
-    if (code[0] == 0xE9 && br >= 5) {
-        int32_t disp = *reinterpret_cast<const int32_t*>(&code[1]);
-        destAddr = funcAddr + 5 + disp;
-        hookType = "JMP rel32 (0xE9)";
-        return true;
-    }
-
-    // 2. JMP rel8 (0xEB disp8)
-    if (code[0] == 0xEB && br >= 2) {
-        int8_t disp = *reinterpret_cast<const int8_t*>(&code[1]);
-        destAddr = funcAddr + 2 + disp;
-        hookType = "JMP rel8 (0xEB)";
-        return true;
-    }
-
-    // 3. JMP [RIP + disp32] (0xFF, 0x25)
-    if (code[0] == 0xFF && code[1] == 0x25 && br >= 6) {
-        int32_t disp = *reinterpret_cast<const int32_t*>(&code[2]);
-        uintptr_t ptrAddr = funcAddr + 6 + disp;
-        uintptr_t target = 0;
-        SIZE_T readTarget = 0;
-        if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(ptrAddr), &target, sizeof(target), &readTarget) && target != 0) {
-            destAddr = target;
-            hookType = "JMP [RIP+disp32] (0xFF 0x25)";
-            return true;
-        }
-    }
-
-    // 4. MOV RAX, imm64; JMP RAX (0x48, 0xB8 ... 0xFF, 0xE0) or PUSH RAX; RET (0x48, 0xB8 ... 0x50, 0xC3)
-    if (code[0] == 0x48 && code[1] == 0xB8 && br >= 12) {
-        uintptr_t imm = *reinterpret_cast<const uintptr_t*>(&code[2]);
-        if (code[10] == 0xFF && code[11] == 0xE0) {
-            destAddr = imm;
-            hookType = "MOV RAX, imm64 / JMP RAX";
-            return true;
-        }
-        if (code[10] == 0x50 && code[11] == 0xC3) { // PUSH RAX; RET
-            destAddr = imm;
-            hookType = "MOV RAX, imm64 / PUSH RAX / RET";
-            return true;
-        }
-    }
-
-    // 5. MOV R10, imm64; JMP R10 (0x49, 0xBA ... 0x41, 0xFF, 0xE2)
-    if (code[0] == 0x49 && code[1] == 0xBA && br >= 13) {
-        if (code[10] == 0x41 && code[11] == 0xFF && code[12] == 0xE2) {
-            destAddr = *reinterpret_cast<const uintptr_t*>(&code[2]);
-            hookType = "MOV R10, imm64 / JMP R10";
-            return true;
-        }
-    }
-
-    // 6. MOV RCX, imm64; JMP RCX (0x48, 0xB9 ... 0xFF, 0xE1)
-    if (code[0] == 0x48 && code[1] == 0xB9 && br >= 12) {
-        if (code[10] == 0xFF && code[11] == 0xE1) {
-            destAddr = *reinterpret_cast<const uintptr_t*>(&code[2]);
-            hookType = "MOV RCX, imm64 / JMP RCX";
-            return true;
-        }
-    }
-
-    // 7. PUSH imm32 (0x68); RET (0xC3)
-    if (code[0] == 0x68 && br >= 6 && code[5] == 0xC3) {
-        destAddr = static_cast<uintptr_t>(*reinterpret_cast<const uint32_t*>(&code[1]));
-        hookType = "PUSH imm32 / RET (0x68..0xC3)";
-        return true;
-    }
-
-    // 8. INT3 software breakpoint (0xCC)
-    if (code[0] == 0xCC) {
-        destAddr = funcAddr;
-        hookType = "INT3 Breakpoint (0xCC)";
-        return true;
-    }
-
-    // 9. UD2 undefined instruction (0x0F 0x0B)
-    if (code[0] == 0x0F && code[1] == 0x0B) {
-        destAddr = funcAddr;
-        hookType = "UD2 Trap (0x0F 0x0B)";
-        return true;
-    }
-
-    return false;
+    if(!target)return false;
+    destination=target;type=decoded.description;return true;
 }
 
 void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
@@ -590,90 +453,36 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     //    - Generic Render Hooking
     //    - Generic Detour Hooking
     // =========================================================================
-    for (const auto& target : kHookTargets) {
-        if (cancel.load()) break;
-
-        const uintptr_t funcAddr=targetExport(target.moduleName,target.functionName);
-        if(!funcAddr)continue;
-        uintptr_t destAddr = 0;
-        std::string hookType;
-
-        if (AnalyzeFunctionPrologue(process, funcAddr, destAddr, hookType)) {
-            // Check if destination points into unbacked memory or outside legitimate source module
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(destAddr), &mbi, sizeof(mbi)) == sizeof(mbi)) {
-                bool isUnbacked = (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED);
-                bool inModule = IsAddressInAnyModule(destAddr, modules);
-
-                // Check if trampoline chains into a loaded module (e.g. Discord, OBS, RTSS, GPU driver)
-                bool chainsToModule = false;
-                uintptr_t curr = destAddr;
-                for (int hop = 0; hop < 5; ++hop) {
-                    if (IsAddressInAnyModule(curr, modules)) {
-                        chainsToModule = true; break;
-                    }
-                    uintptr_t nextDest = 0;
-                    std::string nextType;
-                    if (AnalyzeFunctionPrologue(process, curr, nextDest, nextType) && nextDest != 0 && nextDest != curr) {
-                        curr = nextDest;
-                    } else {
-                        break;
-                    }
-                }
-
-                // Legitimate overlay and graphics driver trampolines chain into mapped modules (Discord, OBS, GPU driver)
-                if (inModule || chainsToModule) {
-                    continue;
-                }
-
-                if (isUnbacked) {
-                    std::string evidence = "Function '" + std::string(target.functionName) + "' in " + target.moduleName +
-                                           " is detoured via " + hookType + " redirecting execution to unbacked memory at " + HexStr(destAddr) +
-                                           " (MEM_PRIVATE).";
-                    std::string hookTarget = std::string(target.moduleName) + "!" + target.functionName + " -> " + HexStr(destAddr);
-
-                    if (std::string(target.category) == "render") {
-                        EmitDetection("OpenGL / Win32 Render Detour Hook", Severity::Detect,
-                                      "Graphics/render pipeline function '" + std::string(target.functionName) + "' in " + target.moduleName +
-                                      " is hooked via " + hookType + " redirecting execution to unbacked memory at " + HexStr(destAddr) +
-                                      " (MEM_PRIVATE). Active in-process cheat overlay / render loop hook detected.", funcAddr, hookTarget);
-                        EmitDetection("Generic Render Hooking", Severity::Detect, evidence, funcAddr, hookTarget);
-                        EmitDetection("Generic Cheat Render", Severity::Detect,
-                                      "Detour on " + std::string(target.functionName) + " pointing to unbacked memory at " + HexStr(destAddr), funcAddr, hookTarget);
-                    } else if (std::string(target.category) == "network") {
-                        EmitDetection("Generic Network Hooking", Severity::Detect, evidence, funcAddr, hookTarget);
-                    } else if (std::string(target.category) == "input") {
-                        EmitDetection("Generic Input Hooking", Severity::Detect, evidence, funcAddr, hookTarget);
-                    } else if (std::string(target.category) == "memory") {
-                        EmitDetection("Generic Memory Hooking", Severity::Detect, evidence, funcAddr, hookTarget);
-                    } else if (std::string(target.category) == "thread") {
-                        EmitDetection("Generic Thread Hooking", Severity::Detect, evidence, funcAddr, hookTarget);
-                    } else {
-                        EmitDetection("Generic Detour Hooking", Severity::Detect, evidence, funcAddr, hookTarget);
-                    }
-                }
-            }
-        } else {
-            // Dormancy & Restored Hook Detection via Working Set Copy-on-Write inspection:
-            // When an in-process hook is restored to normal bytes before the scan,
-            // Windows Copy-on-Write semantics prevent the private physical page from re-merging with the file cache.
-            PSAPI_WORKING_SET_EX_INFORMATION wsInfo{};
-            wsInfo.VirtualAddress = reinterpret_cast<PVOID>(funcAddr);
-            if (QueryWorkingSetEx(process, &wsInfo, sizeof(wsInfo)) && wsInfo.VirtualAttributes.Valid) {
-                if (!wsInfo.VirtualAttributes.Shared) {
-                    MEMORY_BASIC_INFORMATION pageMbi{};
-                    if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(funcAddr), &pageMbi, sizeof(pageMbi)) == sizeof(pageMbi)) {
-                        if (pageMbi.Type == MEM_PRIVATE || (pageMbi.Protect & (PAGE_EXECUTE_READWRITE | PAGE_READWRITE))) {
-                            std::string hookTarget = std::string(target.moduleName) + "!" + target.functionName;
-                            RecordContextObservation(summary,"Function page "+hookTarget+" at "+HexStr(funcAddr)+
-                                " is private in the working set with protection "+HexStr(pageMbi.Protect)+
-                                ". This does not establish a previous hook, restoration, or an external writer");
-                        }
-                    }
-                }
-            }
-        }
+    size_t unavailableEntries=0,reviewedEntries=0;
+    for(const auto& target:kHookTargets){
+        if(cancel.load())break;
+        const auto source=targetExport(target.moduleName,target.functionName);if(!source)continue;
+        uintptr_t destination{};std::string transfer;bool unavailable{};
+        const bool decoded=AnalyzeFunctionPrologue(process,source,destination,transfer,&unavailable);
+        if(unavailable){++unavailableEntries;continue;}++reviewedEntries;
+        if(!decoded)continue;
+        MEMORY_BASIC_INFORMATION before{},after{};
+        if(VirtualQueryEx(process,reinterpret_cast<void*>(destination),&before,sizeof(before))!=sizeof(before)){++unavailableEntries;continue;}
+        const auto protection=before.Protect&0xff;
+        const bool executable=before.State==MEM_COMMIT&&!(before.Protect&PAGE_GUARD)&&
+            (protection==PAGE_EXECUTE||protection==PAGE_EXECUTE_READ||protection==PAGE_EXECUTE_READWRITE||protection==PAGE_EXECUTE_WRITECOPY);
+        if(!executable||(before.Type!=MEM_PRIVATE&&before.Type!=MEM_MAPPED))continue;
+        uintptr_t repeated{};std::string repeatedType;
+        if(targetExport(target.moduleName,target.functionName)!=source||
+           !AnalyzeFunctionPrologue(process,source,repeated,repeatedType,&unavailable)||repeated!=destination||repeatedType!=transfer||
+           VirtualQueryEx(process,reinterpret_cast<void*>(destination),&after,sizeof(after))!=sizeof(after)||
+           before.BaseAddress!=after.BaseAddress||before.AllocationBase!=after.AllocationBase||before.RegionSize!=after.RegionSize||
+           before.State!=after.State||before.Protect!=after.Protect||before.Type!=after.Type){++unavailableEntries;continue;}
+        const auto route=std::string(target.moduleName)+"!"+target.functionName;
+        EmitDetection("Native export redirects to private/mapped executable memory (review)",Severity::Suspicious,
+            "Selected-process export "+route+" at "+HexStr(source)+" has stable "+transfer+" entry bytes routing to "+HexStr(destination)+
+            ", allocation "+HexStr(reinterpret_cast<uintptr_t>(before.AllocationBase))+
+            ". Entry bytes, indirect pointer when applicable, export resolution and destination mapping were reread. Names or plaintext cheat strings were not needed. "
+            "Instrumentation, overlays and runtime trampolines may also produce this route; no external writer, prior patch, actual execution or cheating is established. "
+            "Only the first transfer is decoded; subsequent routing and image-backed destinations are outside this rule.",source,route);
     }
+    summary.notes.push_back("Native export entry review: "+std::to_string(reviewedEntries)+" stable entries, "+std::to_string(unavailableEntries)+
+        " unavailable/unstable reads. Bounded x64 transfers, optional ENDBR64 and up to eight NOP bytes; no arbitrary instruction decoding or execution history. Absent exports and other encodings remain gaps.");
 
     // =========================================================================
     // 1b. Telemetry Suppression & Patch Checks: EtwEventWrite, AmsiScanBuffer
@@ -695,40 +504,24 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
         { "amsi.dll", "AmsiOpenSession", "AMSI Bypass (AmsiOpenSession Patch)" }
     };
 
+    size_t telemetryChecked=0,telemetryUnavailable=0;
     for (const auto& tt : kTelemetryTargets) {
         if (cancel.load()) break;
         const uintptr_t funcAddr=targetExport(tt.moduleName,tt.functionName);
         if(!funcAddr)continue;
-        BYTE code[8] = {0};
-        SIZE_T br = 0;
-        if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(funcAddr), code, sizeof(code), &br) && br >= 4) {
-            bool isPatched = false;
-            std::string patchDesc;
-
-            if (code[0] == 0xC3 || code[0] == 0xC2) {
-                isPatched = true;
-                patchDesc = "Function prologue starts with immediate RET (0x" + HexStr(code[0]) + ")";
-            } else if (code[0] == 0x48 && code[1] == 0x31 && code[2] == 0xC0 && code[3] == 0xC3) {
-                isPatched = true;
-                patchDesc = "Function prologue starts with XOR RAX, RAX ; RET (48 31 C0 C3)";
-            } else if ((code[0] == 0x31 || code[0] == 0x33) && code[1] == 0xC0 && code[2] == 0xC3) {
-                isPatched = true;
-                patchDesc = "Function prologue starts with XOR EAX, EAX ; RET (31 C0 C3)";
-            } else if (code[0] == 0xB8 && br >= 6 && code[5] == 0xC3) {
-                uint32_t val = *reinterpret_cast<uint32_t*>(&code[1]);
-                isPatched = true;
-                patchDesc = "Function prologue starts with MOV EAX, 0x" + HexStr(val) + " ; RET";
-            }
-
-            if (isPatched) {
-                EmitDetection(tt.detectionName, Severity::Detect,
-                              std::string(tt.moduleName) + "!" + tt.functionName + " at " + HexStr(funcAddr) +
-                              " has been patched in process memory: " + patchDesc +
-                              ". Used by fileless injectors and loaders to suppress ETW telemetry and AMSI scanning.",
-                              funcAddr);
-            }
-        }
+        const auto entry=ReadStableTelemetryEntry(process,funcAddr);
+        if(!entry.available){++telemetryUnavailable;continue;}
+        ++telemetryChecked;
+        if(entry.shape.empty())continue;
+        if(targetExport(tt.moduleName,tt.functionName)!=funcAddr){++telemetryUnavailable;continue;}
+        EmitDetection(std::string(tt.detectionName)+" (review)",Severity::Suspicious,
+                      std::string(tt.moduleName)+"!"+tt.functionName+" at "+HexStr(funcAddr)+
+                      " has a stable early-return entry shape: "+entry.shape+
+                      ". Entry bytes, executable mapping and export address were rechecked; optional entry padding is recognized. "
+                      "This is a live function-entry observation, not a PowerShell/string match. No baseline byte comparison established who changed it; legitimate instrumentation or a native short stub may need review. It does not prove a cheat or that telemetry was suppressed.",funcAddr);
     }
+    summary.notes.push_back("Telemetry function-entry review: "+std::to_string(telemetryChecked)+
+        " stable entries, "+std::to_string(telemetryUnavailable)+" unreadable/unstable. Selected process only; absent modules, restored patches, other processes and kernel telemetry remain gaps.");
 
     // =========================================================================
     // Missing, forwarded, or unreadable exports must not look like clean checks.
@@ -740,9 +533,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     PROCESS_MITIGATION_BINARY_SIGNATURE_POLICY sigPolicy{};
     if (GetProcessMitigationPolicy(process, ProcessSignaturePolicy, &sigPolicy, sizeof(sigPolicy))) {
         if (sigPolicy.MicrosoftSignedOnly) {
-            EmitDetection("Process Mitigation Tampering (BlockDLLs / Signature Policy)", Severity::Detect,
-                          "Game process has MicrosoftSignedOnly (BlockDLLs) mitigation policy enabled. Legitimate Minecraft requires third-party OpenGL and LWJGL native libraries; this policy is weaponized to prevent security tools and recording hooks from loading.",
-                          0);
+            RecordContextObservation(summary,"Selected Java process has MicrosoftSignedOnly binary-signature mitigation enabled. This can restrict future DLL loading; policy alone does not establish tampering, parent spoofing, injection or cheating");
         }
     }
 
@@ -924,6 +715,9 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     };
 
     if(NtQIT&&!cancel.load()){
+        const auto declaredCache=ReadJvmCodeCacheBounds(process,cancel);
+        if(!declaredCache.valid)summary.notes.push_back("Native instruction sampling unavailable: "+declaredCache.reason+"; no heuristic code-cache substitution.");
+        size_t nativeSamples=0,nativeUnavailable=0,cacheSamples=0;
         const auto threadMappings=CaptureMappedImages(process,cancel);
         for(const auto& note:threadMappings.notes)summary.notes.push_back("Thread correlation: "+note);
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(3);
@@ -935,15 +729,22 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 if(cancel.load()||inspected>=256||std::chrono::steady_clock::now()>=deadline){limited=true;break;}
                 if(te.th32OwnerProcessID!=pid)continue;
                 ++inspected;
-                HANDLE thread=OpenThread(THREAD_QUERY_INFORMATION|THREAD_GET_CONTEXT|THREAD_SUSPEND_RESUME,FALSE,te.th32ThreadID);
-                if(!thread)thread=OpenThread(THREAD_QUERY_INFORMATION,FALSE,te.th32ThreadID);
+                HANDLE thread=OpenThread(THREAD_QUERY_INFORMATION|THREAD_GET_CONTEXT|THREAD_SUSPEND_RESUME|SYNCHRONIZE,FALSE,te.th32ThreadID);
+                if(!thread)thread=OpenThread(THREAD_QUERY_INFORMATION|SYNCHRONIZE,FALSE,te.th32ThreadID);
                 if(!thread){++unavailable;continue;}
                 if(GetProcessIdOfThread(thread)!=pid){CloseHandle(thread);++unavailable;continue;}
                 PVOID start{};
                 if(NtQIT(thread,9,&start,sizeof(start),nullptr)>=0&&start)
                     RecordThreadMemoryObservation(process,te.th32ThreadID,reinterpret_cast<uintptr_t>(start),ThreadObservationKind::Start,threadMappings,summary);
                 CONTEXT context{};context.ContextFlags=CONTEXT_CONTROL|CONTEXT_DEBUG_REGISTERS;
+                FILETIME created{},exited{},kernel{},user{};
+                const uint64_t threadBorn=GetThreadTimes(thread,&created,&exited,&kernel,&user)?(uint64_t(created.dwHighDateTime)<<32)|created.dwLowDateTime:0;
                 const auto capture=CaptureThreadSnapshot(thread,pid,context);
+                if(capture==ContextCapture::Success&&declaredCache.valid){
+                    const auto result=RecordNativeInstruction(process,thread,threadBorn,context.Rip,declaredCache,summary);
+                    ++nativeSamples;if(!OutsideDeclaredCodeCache(context.Rip,declaredCache))++cacheSamples;
+                    if(result==NativeInstructionResult::Unavailable)++nativeUnavailable;
+                }
                 CloseHandle(thread);
                 if(capture==ContextCapture::ResumeFailed){summary.notes.push_back("Thread snapshot resume failed; stopping further thread sampling. TID "+std::to_string(te.th32ThreadID));limited=true;break;}
                 if(capture!=ContextCapture::Success){++unavailable;continue;}
@@ -957,6 +758,11 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
         }else{++unavailable;}
         summary.notes.push_back("Thread correlation inspected "+std::to_string(inspected)+" threads; "+std::to_string(unavailable)+" context captures unavailable. Raw stack words are context only, not unwound frames.");
         if(limited)summary.notes.push_back("Thread correlation reached its time/count limit or stopped early; coverage incomplete.");
+        if(declaredCache.valid)summary.notes.push_back("Native instruction-position review: "+std::to_string(nativeSamples)+" existing control-context samples, "+std::to_string(nativeUnavailable)+
+            " unavailable/unstable; "+std::to_string(cacheSamples)+" samples inside declared cache. Unused-segment schema "+
+            (declaredCache.layout.valid?std::string("available"):std::string("unavailable"))+
+            ". Uses the existing bounded capture pass; no additional suspension. Never-allocated segment metadata is reviewed when available; non-255 map entries do not attest live CodeBlobs. "
+            "Short-lived execution, protected code, unsupported JVMs and code in tracked/freed cache blocks remain gaps. Metadata is target-controlled and later than the sample.");
     }
 
     // 3e. JVM Attach API IPC Sockets & Pipes (.java_pid<pid> / javatool)
@@ -1571,34 +1377,21 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                                                 lowerClass.find("cpw/mods/fml") != std::string::npos ||
                                                 lowerClass.find("net/neoforged") != std::string::npos);
 
-                            bool attachHappened = DidAttachOccurForPid(pid);
+                            bool attachHappened = HasAttachArtifactForPid(pid);
                             bool hasHiddenClass = (lowerClass.find("definehiddenclass") != std::string::npos);
 
-                            if (hasHiddenClass && attachHappened && !isBenignPkg) {
-                                EmitDetection("Injected Hidden Class Definition via HotSpot Attach API (defineHiddenClass)", Severity::Detect,
-                                              "Private memory region at " + HexStr(base + i) +
-                                              " defines dynamic hidden classes via defineHiddenClass following an external HotSpot dynamic attach on PID " +
-                                              std::to_string(pid) + ". Hidden classes evade normal classloader listings.",
-                                              base + i);
-                                EmitDetection("Generic Cheat Injection", Severity::Detect,
-                                              "In-memory dynamic hidden class definition detected via Attach API: " + HexStr(base + i),
-                                              base + i);
-                            }
+                            if(hasHiddenClass&&attachHappened&&!isBenignPkg)
+                                RecordContextObservation(summary,"Hidden-class API text and attach-related IPC names observed for PID "+std::to_string(pid)+
+                                    " near "+HexStr(base+i)+". These independent observations do not establish a call, ordering or a shared payload");
 
                             bool isMapperRoutine = !isBenignPkg &&
                                 ((lowerClass.find("unsafe") != std::string::npos && (lowerClass.find("defineanonymousclass") != std::string::npos || (hasHiddenClass && attachHappened))) ||
                                  (lowerClass.find("jvm_defineclass") != std::string::npos) ||
                                  (lowerClass.find("virtualmachine") != std::string::npos && (lowerClass.find("loadagent") != std::string::npos || lowerClass.find("attach") != std::string::npos)));
 
-                            if (isMapperRoutine) {
-                                EmitDetection("In-Memory Java Bytecode Mapper (Dynamic Class Injection)", Severity::Detect,
-                                              "Private memory region at " + HexStr(base + i) +
-                                              " contains bytecode mapper class defining dynamic classes via Unsafe/Lookup/JVM_DefineClass.",
-                                              base + i);
-                                EmitDetection("Generic Cheat Injection", Severity::Detect,
-                                              "In-memory dynamic class mapper detected: " + HexStr(base + i),
-                                              base + i);
-                            }
+                            if(isMapperRoutine)
+                                RecordContextObservation(summary,"In-Memory Java Bytecode Mapper API text at "+HexStr(base+i)+
+                                    ". API text alone does not establish invocation, a defined class, an external writer or cheating");
                         }
                     }
                 }
@@ -1836,27 +1629,12 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
         }
     }
 
-    // 5b. HotSpot Dynamic Attach IPC Artifacts (.attach_pid<PID> and Named Pipe javatool)
-    if (!cancel.load()) {
-        bool attachDetected = DidAttachOccurForPid(pid);
-        auto history = GetAttachHistoryForPid(pid);
-        if (attachDetected || !history.empty()) {
-            std::string historyDetail;
-            for (const auto& h : history) {
-                if (!historyDetail.empty()) historyDetail += "; ";
-                historyDetail += h;
-            }
-            EmitDetection("JVM Dynamic Attach Injection Artifact (.attach_pid / javatool)", Severity::Detect,
-                          "HotSpot JVM dynamic attach IPC indicator recorded for target PID " + std::to_string(pid) +
-                          (historyDetail.empty() ? "" : (" [Evidence: " + historyDetail + "]")) +
-                          ". Confirms an external process dynamically attached an agent or native DLL to the running Minecraft instance via the HotSpot Attach API.",
-                          0);
-            EmitDetection("Generic JVM/JVMTI Injection", Severity::Detect,
-                          "JVM Dynamic Attach artifact present for PID: " + std::to_string(pid), 0);
-            EmitDetection("Generic Cheat Injection", Severity::Detect,
-                          "External loader dynamically attached to running JVM instance via HotSpot Attach API.", 0);
-        }
+    // IPC names are context; they do not attest agent loading or payload identity.
+    if(!cancel.load()){
+        HasAttachArtifactForPid(pid);
+        RecordAttachArtifactContext(summary,pid,GetAttachHistoryForPid(pid));
     }
+
 }
 
 } // namespace scanner

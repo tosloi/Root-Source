@@ -1,4 +1,6 @@
 #include "scanner/ContextObservations.hpp"
+#include "scanner/AttachArtifactEvidence.hpp"
+#include "scanner/JournalRecordEvidence.hpp"
 #include "scanner/ExecutionReview.hpp"
 #include "scanner/ModuleIndicators.hpp"
 #include "scanner/KnownClientEvidence.hpp"
@@ -7,6 +9,37 @@
 #include <iostream>
 int main() {
     auto expect=[](bool ok){if(!ok)throw std::runtime_error("Context attribution regression");};
+    expect(scanner::ParseAttachArtifactPid(L".attach_pid42",L".attach_pid")==42);
+    expect(scanner::ParseAttachArtifactPid(L".attach_pid4294967295",L".attach_pid")==0xffffffff);
+    for(const auto* name:{L".attach_pid42junk",L".attach_pid4294967296",L".attach_pid",L".attach_pid-42",L".attach_pid0",L".ATTACH_PID42"})
+        expect(!scanner::ParseAttachArtifactPid(name,L".attach_pid"));
+    expect(scanner::AttachLifetimeMatches(100,100));
+    expect(!scanner::AttachLifetimeMatches(100,101)&&!scanner::AttachLifetimeMatches(0,0)&&!scanner::AttachLifetimeMatches(100,0));
+    scanner::ScanSummary attachContext;
+    scanner::RecordAttachArtifactContext(attachContext,42,{"live request filename"});
+    expect(attachContext.detections.empty()&&attachContext.notes.size()==1);
+    scanner::RecordAttachArtifactContext(attachContext,0,{"live request filename"});
+    scanner::RecordAttachArtifactContext(attachContext,42,{});expect(attachContext.notes.size()==1);
+    {
+    scanner::ScanSummary journal;
+    scanner::UsnJournalRecord record;
+    record.fileName="ordinary-update.dll";record.extension=".dll";record.isDeleted=true;
+    // Even a simultaneous memory finding cannot supply a missing file identity link.
+    scanner::Detection memory;memory.message="Unbacked executable PE image";journal.detections.push_back(memory);
+    scanner::RecordJournalContext(journal,42,record);
+    expect(journal.notes.size()==1&&journal.detections.size()==1);
+    record.extension=".attach_pid";record.fileName=".attach_pid42";
+    scanner::RecordJournalContext(journal,42,record);expect(journal.notes.size()==2&&journal.detections.size()==1);
+    for(const auto* name:{".attach_pid42suffix",".attach_pid4294967338",".attach_pid", ".attach_pid-42", ".attach_pid43"}) {
+        record.fileName=name;scanner::RecordJournalContext(journal,42,record);
+    }
+    expect(journal.notes.size()==2&&journal.detections.size()==1);
+    record.fileName=".attach_pid42";scanner::RecordJournalContext(journal,0,record);expect(journal.notes.size()==2);
+    }
+    scanner::Detection sparse;sparse.message="Obfuscated cheat string (delimited / sparse): scaffold";sparse.address=0x1234;
+    expect(scanner::SparseMemoryTextOnly(sparse));sparse.evidence="independently validated evidence";expect(!scanner::SparseMemoryTextOnly(sparse));
+    scanner::ScanSummary history;scanner::RecordRunHistoryText(history,"C:\\Users\\bloom\\RootScanner\\1");
+    scanner::RecordRunHistoryText(history,"C:\\Fixture\\missing.exe",true);expect(history.detections.empty()&&history.notes.size()==2);
     scanner::Detection clientMarker;clientMarker.message="doomsdayclient";clientMarker.address=0x1234;clientMarker.hits=2;
     expect(scanner::RetainKnownClientMemoryObservation(clientMarker));
     expect(clientMarker.severity==scanner::Severity::Suspicious&&clientMarker.address==0x1234&&clientMarker.hits==2);

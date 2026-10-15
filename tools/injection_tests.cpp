@@ -18,6 +18,45 @@ int main(int argc,char**) {
     InjectionEvent a; a.id=8;a.time=born+4*second;a.sourcePid=30;a.sourceGuid=child;a.sourceImage=c.image;a.targetPid=10;a.targetGuid=java;a.targetImage=image;a.record=5;a.startAddress="0x12340000";
     std::vector<InjectionEvent> fixture{j,b,c,n,a};
     auto run=[&](const auto& events){return CorrelateInjectionEvents(events,10,image,born,now);};
+    InjectionEvent pipeCreate;pipeCreate.id=17;pipeCreate.pid=c.pid;pipeCreate.guid=c.guid;pipeCreate.image=c.image;
+    pipeCreate.time=born+3*second;pipeCreate.record=71;pipeCreate.pipeName="\\javatool-173440281";
+    InjectionEvent pipeConnect;pipeConnect.id=18;pipeConnect.pid=j.pid;pipeConnect.guid=j.guid;pipeConnect.image=j.image;
+    pipeConnect.time=born+5*second;pipeConnect.record=72;pipeConnect.pipeName=pipeCreate.pipeName;
+    std::vector<InjectionEvent> pipeFixture{j,c,a,pipeCreate,pipeConnect};
+    expect(run(pipeFixture).size()==1&&run(pipeFixture)[0].hasPipe,"random signed suffix joins by source/target process GUID");
+    auto arbitraryPipe=pipeFixture;arbitraryPipe[3].pipeName=arbitraryPipe[4].pipeName="\\opaque-random-channel";
+    expect(run(arbitraryPipe)[0].hasPipe,"no vendor pipe-name whitelist required");
+    for(unsigned variation=0;variation<19;++variation){
+        auto changed=pipeFixture;auto& created=changed[3];auto& connected=changed[4];
+        switch(variation){
+            case 0:created.pid=31;break;
+            case 1:created.guid=other;break;
+            case 2:created.image="C:\\other.exe";break;
+            case 3:created.time=a.time+1;break;
+            case 4:created.record=0;break;
+            case 5:created.pipeName+="suffix";break;
+            case 6:connected.pid=11;break;
+            case 7:connected.guid=other;break;
+            case 8:connected.image="C:\\other-java.exe";break;
+            case 9:connected.time=a.time-1;break;
+            case 10:connected.time=now+1;break;
+            case 11:connected.time=a.time+121*second;break;
+            case 12:connected.record=0;break;
+            case 13:connected.pipeName.clear();break;
+            case 14:created.pipeName=connected.pipeName=std::string(513,'x');break;
+            case 15:created.time=c.time-1;break;
+            case 16:created.id=18;break;
+            case 17:connected.id=17;break;
+            case 18:created.guid.clear();break;
+        }
+        const auto result=run(changed);
+        expect(result.size()==1&&!result[0].hasPipe,"unattributed/unordered/mismatched pipe history cannot strengthen a thread event");
+    }
+    auto pipeAccess=pipeFixture;pipeAccess[2].id=10;pipeAccess[2].access=0x28;
+    expect(run(pipeAccess).size()==1&&run(pipeAccess)[0].hasPipe,"write-capability and attributed pipe history independent of MSBuild");
+    pipeAccess[2].access=0x10;expect(run(pipeAccess).empty(),"pipe history plus read-only access is not an injection review");
+    auto noAction=pipeFixture;noAction.erase(noAction.begin()+2);
+    expect(run(noAction).empty(),"pipe traffic alone is ordinary IPC");
     expect(run(fixture).size()==1,"MSBuild child network and remote thread");
     expect(run(fixture)[0].hasBuilder&&run(fixture)[0].hasNetwork,"chain captures both evidence groups");
     auto f=fixture;f.back().id=10;f.back().access=0x28;expect(run(f).size()==1,"write capability chain");

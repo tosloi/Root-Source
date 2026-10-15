@@ -1894,12 +1894,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                  "Windows Run dialog (Win + R) history records execution of download stager command: '" + cmd +
                                  "'. Stager fetches fileless payload (.png / .dll) from local or remote server.", cmd);
                         } else if (hasCheatKw) {
-                            Emit("Win+R RunMRU Forensics: Cheat Executable Launched", Severity::Detect,
-                                 "Windows Run dialog (Win + R) history records launch of cheat binary or script: '" + cmd + "'.", cmd);
+                            RecordRunHistoryText(summary,cmd);
                         } else if (isDeleted && (isSuspiciousLocation || hasStagerToken)) {
-                            Emit("Win+R RunMRU Forensics: Deleted Stager Executable Launched", Severity::Detect,
-                                 "Windows Run dialog (Win + R) records execution of temporary/stager executable that was subsequently deleted from disk: '" +
-                                 cmd + "'. Anti-forensic self-destruct pattern.", cmd);
+                            RecordRunHistoryText(summary,cmd,true);
                         } else if (hasDownloadTool && lowerCmd.find("http") != std::string::npos) {
                             Emit("Win+R RunMRU Forensics: Network Payload Download Command", Severity::Suspicious,
                                  "Windows Run dialog (Win + R) history records download utility executing network request: '" + cmd + "'.", cmd);

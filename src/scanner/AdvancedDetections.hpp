@@ -33,12 +33,13 @@ namespace scanner {
 bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase);
 
 // Decodes detour hooks and breakpoints in function prologues
-bool AnalyzeFunctionPrologue(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType);
+bool AnalyzeFunctionPrologue(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType, bool* unavailable = nullptr);
 
-// HotSpot Dynamic Attach Background Watcher & Persistent Forensics
+// Bounded in-session attach-name observations tied to process creation identity.
 void StartAttachWatcher();
 void StopAttachWatcher();
-bool DidAttachOccurForPid(uint32_t pid);
+// Artifact presence only; never attests an accepted attach or agent load.
+bool HasAttachArtifactForPid(uint32_t pid);
 void RecordAttachEvent(uint32_t pid, const std::string& source, const std::string& detail);
 std::vector<std::string> GetAttachHistoryForPid(uint32_t pid);
 

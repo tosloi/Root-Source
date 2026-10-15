@@ -3,9 +3,11 @@
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
-int main(int argc,char** argv) {
-    std::string fixtureDir = (argc >= 2) ? argv[1] : (std::filesystem::exists("build/mod-fixture") ? "build/mod-fixture" : "");
-    if(fixtureDir.empty())return 2;
+#include "mod_fixtures.hpp"
+int main(int argc,char** argv) {try{
+    mod_fixture::Owned ownedFixtures;
+    std::string fixtureDir;
+    if(argc>=2)fixtureDir=argv[1];else {ownedFixtures.Create();fixtureDir=ownedFixtures.root.string();}
     if(fixtureDir=="--inspect" && argc==3) {
         scanner::ScanSummary actual;std::atomic<bool> cancel=false;
         scanner::ScanMods("javaw.exe --gameDir \""+std::string(argv[2])+"\"",actual,cancel);
@@ -35,6 +37,7 @@ int main(int argc,char** argv) {
         if(d.fileHash.size()!=64)throw std::runtime_error("Missing SHA256");
     }
     for(const auto& n:summary.notes) {
+        if(n.find("filename-only.jar")!=std::string::npos&&n.find("dense short-name pattern")!=std::string::npos)throw std::runtime_error("Misleading short filenames counted as obfuscated class names");
         if(n.find("Possible obfuscation: dense short-name pattern")!=std::string::npos)obf=true;
         if(n.find("Java agent capability in manifest")!=std::string::npos)manifest=true;
         if(n.find("Unreadable mod archive")!=std::string::npos)bad=true;
@@ -42,7 +45,7 @@ int main(int argc,char** argv) {
         if(n.find("!inside.jar")!=std::string::npos)nested=true;
     }
     if(!scanner::DiscoverModPaths("javaw.exe -cp C:\\launcher\\fabric-loader.jar").empty())throw std::runtime_error("Classpath incorrectly treated as mod source");
-    if(!obf||!match||!nested||!bad||!manifest||!capability||!marker)throw std::runtime_error("Missing expected result");
+    if(!obf||!match||!nested||!bad||!manifest||!capability||!marker)throw std::runtime_error("Missing expected result: obf="+std::to_string(obf)+", match="+std::to_string(match)+", nested="+std::to_string(nested)+", bad="+std::to_string(bad)+", manifest="+std::to_string(manifest)+", capability="+std::to_string(capability)+", marker="+std::to_string(marker));
 
     // Modrinth & Hiding DLLs Test Fixture
     {
@@ -150,8 +153,12 @@ int main(int argc,char** argv) {
         bool foundMapperArchive = false;
         bool foundEmbeddedNative = false;
         for (const auto& d : mapperSummary.detections) {
-            if (d.message.find("Embedded Bytecode Mapper / Native Mod Injector in Archive") != std::string::npos) foundMapperArchive = true;
-            if (d.message.find("Embedded Native Cheat DLL in Mod: natives/loader.dll") != std::string::npos) foundEmbeddedNative = true;
+            if (d.message.find("Embedded Bytecode Mapper / Native Mod Injector in Archive") != std::string::npos ||
+                d.message.find("Embedded Native Cheat DLL") != std::string::npos)throw std::runtime_error("Native/JNI capabilities falsely promoted to cheats");
+        }
+        for(const auto& note:mapperSummary.notes){
+            foundMapperArchive|=note.find("native bytes and a secondary archive/class-loading")!=std::string::npos;
+            foundEmbeddedNative|=note.find("native-candidate resource")!=std::string::npos&&note.find("natives/loader.dll")!=std::string::npos;
         }
 
         std::filesystem::remove_all(mockMapperMod);
@@ -241,4 +248,4 @@ int main(int argc,char** argv) {
     }
 
     std::cout<<"PASS: path discovery, supplied rule, short-name heuristic, clean fixture, nested JAR, malformed archive, Modrinth disguised PE & natives DLL, mapper archive, waverly triggerbot & mojang mappings, evidence.\n";
-}
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

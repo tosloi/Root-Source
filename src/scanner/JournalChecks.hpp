@@ -10,6 +10,7 @@
 namespace scanner {
 
 struct UsnJournalRecord {
+    std::string volume;
     std::string fileName;
     std::string extension;
     uint32_t reason{0};
@@ -27,7 +28,7 @@ struct UsnJournalResult {
     std::vector<std::string> notes;
 };
 
-// Inspects NTFS USN Change Journal purely for deleted or renamed .jar and .dll files
+// Bounded, read-only journal history on supported local fixed drive letters.
 UsnJournalResult ScanUsnJournal(const std::string& processStartTime, const std::atomic<bool>& cancel);
 
 // Inspects process memory for unbacked executable PE/DLL images and in-memory injected JAR archives

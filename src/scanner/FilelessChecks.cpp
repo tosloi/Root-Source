@@ -21,7 +21,7 @@ void CheckFilelessEvents(ScanSummary& summary,const std::atomic<bool>& cancel) {
     size_t examined=0,skipped=0;
     for(const auto* channel:{L"Microsoft-Windows-PowerShell/Operational",L"Windows PowerShell"}) {
         if(cancel.load())break;
-        const wchar_t* query=L"*[System[TimeCreated[timediff(@SystemTime) <= 86400000] and (EventID=4104 or EventID=400 or EventID=800)]]";
+        const wchar_t* query=L"*[System[TimeCreated[timediff(@SystemTime) <= 86400000] and (EventID=4103 or EventID=4104 or EventID=400 or EventID=800)]]";
         EventHandle events{EvtQuery(nullptr,channel,query,EvtQueryChannelPath|EvtQueryReverseDirection)};
         if(!events.h){summary.notes.push_back("Fileless check: "+Utf8(channel)+" unavailable (Windows error "+std::to_string(GetLastError())+"); no clean verdict.");continue;}
         size_t count=0;
