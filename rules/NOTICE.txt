@@ -1,4 +1,0 @@
-Selected hash metadata derived from LOLDrivers (Apache-2.0).
-Copyright LOLDrivers contributors.
-Root Offline changes: selected families, removed binary/command/certificate metadata, added scope and severity explanations.
-Pinned upstream commit: f1ba732915876d7c3ea4bc81150e070f84528cea
