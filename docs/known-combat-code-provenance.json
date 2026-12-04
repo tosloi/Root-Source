@@ -1,0 +1,145 @@
+{
+  "version": "2026-11-08",
+  "entries": [
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/AntiCope/meteor-rejects/releases/download/latest-1.21.11/meteor-rejects-addon-0.3.jar",
+      "release": "https://github.com/AntiCope/meteor-rejects/releases/tag/latest-1.21.11",
+      "asset_sha256": "7aa5e6c22664eeea6f2927727c82c67206c29495eebbb2e3c29e8c134278d94f",
+      "class_name": "anticope/rejects/modules/AimAssist.class",
+      "class_bytes": 10329,
+      "class_sha256": "5815633802ebd7ad4369d0c409cacacc904d7626aa4f82606fa689164c7aab41",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/Cocolots/Aoba-Client/releases/download/build-26.3-10102026/Aoba-26.3-10102026.jar",
+      "release": "https://github.com/Cocolots/Aoba-Client/releases/tag/build-26.3-10102026",
+      "asset_sha256": "4865675435b6435fc9a6b59becaee7ac4caf0a5daff4b3376e300b31fe078e54",
+      "class_name": "net/aoba/module/modules/combat/Aimbot.class",
+      "class_bytes": 15258,
+      "class_sha256": "b2253de8a947e2c959f92249c01a5fd5371b8a550d47761c66254b7ce338cc14",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/Cocolots/Aoba-Client/releases/download/build-26.3-10102026/Aoba-26.3-10102026.jar",
+      "release": "https://github.com/Cocolots/Aoba-Client/releases/tag/build-26.3-10102026",
+      "asset_sha256": "4865675435b6435fc9a6b59becaee7ac4caf0a5daff4b3376e300b31fe078e54",
+      "class_name": "net/aoba/module/modules/combat/BowAimbot.class",
+      "class_bytes": 14159,
+      "class_sha256": "a0664f37f84cf02e7dc7314c2672323e36a3ea0a4ea97bec14606b43ee6e74db",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/etianl/Trouser-Streak/releases/download/v1.6.9/1trouser-streak-1.6.9-26.2.jar",
+      "release": "https://github.com/etianl/Trouser-Streak/releases/tag/v1.6.9",
+      "asset_sha256": "25f18e82b809b224a959df94277d3de216c853586cb9e981121811979b992775",
+      "class_name": "pwn/noobs/trouserstreak/modules/AimBot.class",
+      "class_bytes": 10356,
+      "class_sha256": "bd4307f65a0880fceedfa8062d7ebf9d03d1879f66faeeebce5cdf5c027a5050",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/fr1kin/ForgeHax/releases/download/2.9.0/forgehax-1.12.2-2.9.0.jar",
+      "release": "https://github.com/fr1kin/ForgeHax/releases/tag/2.9.0",
+      "asset_sha256": "969492419683e8d68971cfe20b19d6b05055416df772f1a619931fdae0728cfa",
+      "class_name": "com/matt/forgehax/mods/Aimbot.class",
+      "class_bytes": 17966,
+      "class_sha256": "e528929c6e3b890bd3af5f76e713b5362884c8d8c65bd575a70d4ecd4a7b55bc",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/Pan4ur/ThunderHack-Recode/releases/download/latest/thunderhack-1.7.jar",
+      "release": "https://github.com/Pan4ur/ThunderHack-Recode/releases/tag/latest",
+      "asset_sha256": "027e6416484838a69da359714ba6e99ade5c06153cc4e5b55901ce7fa20c6e11",
+      "class_name": "thunder/hack/features/modules/combat/AimBot.class",
+      "class_bytes": 18400,
+      "class_sha256": "ca23767330afdfee859e073cdefeaf21752d26ac6169791ae2e61a32eb86879f",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/SkidderMC/FDPClient/releases/download/b17/FDPClient-b17.jar",
+      "release": "https://github.com/SkidderMC/FDPClient/releases/tag/b17",
+      "asset_sha256": "c5039ce1e3c7d4545dba2683324c48e2168ac8be925e729def0755b55e630a4c",
+      "class_name": "net/ccbluex/liquidbounce/features/module/modules/combat/ProjectileAimbot.class",
+      "class_bytes": 28998,
+      "class_sha256": "f95c91dc52f3017f9331c17253f79d77e009374b0d5aa555c4d0719c71547d55",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/SkidderMC/FDPClient/releases/download/b17/FDPClient-b17.jar",
+      "release": "https://github.com/SkidderMC/FDPClient/releases/tag/b17",
+      "asset_sha256": "c5039ce1e3c7d4545dba2683324c48e2168ac8be925e729def0755b55e630a4c",
+      "class_name": "net/ccbluex/liquidbounce/features/module/modules/combat/Aimbot.class",
+      "class_bytes": 34933,
+      "class_sha256": "bf24bb13c4e5b22142d1c27ffccd326bf1bb02a3f537a5aba8e7e27efef896af",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/Wurst-Imperium/Wurst-MCX2/releases/download/v7.56.1/Wurst-Client-v7.56.1-MC1.21.11.jar",
+      "release": "https://github.com/Wurst-Imperium/Wurst-MCX2/releases/tag/v7.56.1",
+      "asset_sha256": "454868f5356ce8b9b2a2a07db99292d0af4fc1be1bc2e52f6228e33d5dd29d10",
+      "class_name": "net/wurstclient/hacks/AimAssistHack.class",
+      "class_bytes": 14138,
+      "class_sha256": "e844c8c980365df96aadf0e51fb5b97458df003296bccc11f640c82ef99c326d",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "aim",
+      "source_asset": "https://github.com/Wurst-Imperium/Wurst-MCX2/releases/download/v7.56.1/Wurst-Client-v7.56.1-MC1.21.11.jar",
+      "release": "https://github.com/Wurst-Imperium/Wurst-MCX2/releases/tag/v7.56.1",
+      "asset_sha256": "454868f5356ce8b9b2a2a07db99292d0af4fc1be1bc2e52f6228e33d5dd29d10",
+      "class_name": "net/wurstclient/hacks/BowAimbotHack.class",
+      "class_bytes": 10892,
+      "class_sha256": "a4bdafc370e6a8a30a23abe09b0058e34d593ed6e473ccce1af5ad52ec8f2bfb",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "trigger",
+      "source_asset": "https://github.com/Cocolots/Aoba-Client/releases/download/build-26.3-10102026/Aoba-26.3-10102026.jar",
+      "release": "https://github.com/Cocolots/Aoba-Client/releases/tag/build-26.3-10102026",
+      "asset_sha256": "4865675435b6435fc9a6b59becaee7ac4caf0a5daff4b3376e300b31fe078e54",
+      "class_name": "net/aoba/module/modules/combat/TriggerBot.class",
+      "class_bytes": 11842,
+      "class_sha256": "a24b2eeca21ce39b47085204cd0ed199d0d9bfad5a7910b6355a907dc95aaacb",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "trigger",
+      "source_asset": "https://github.com/Pan4ur/ThunderHack-Recode/releases/download/latest/thunderhack-1.7.jar",
+      "release": "https://github.com/Pan4ur/ThunderHack-Recode/releases/tag/latest",
+      "asset_sha256": "027e6416484838a69da359714ba6e99ade5c06153cc4e5b55901ce7fa20c6e11",
+      "class_name": "thunder/hack/features/modules/combat/TriggerBot.class",
+      "class_bytes": 6516,
+      "class_sha256": "ae10e23bb9fe55832abedbd4f99240627d175932ebbc1e2779bdbd5269903d2f",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "trigger",
+      "source_asset": "https://github.com/TangyKiwi/KiwiClient/releases/download/8.15.53/kiwiclient-8.15.53.jar",
+      "release": "https://github.com/TangyKiwi/KiwiClient/releases/tag/8.15.53",
+      "asset_sha256": "1a0e835e1842ba27e887f6b5816981d1bd2cdda21bf96b806115bae78085acf1",
+      "class_name": "com/tangykiwi/kiwiclient/modules/combat/TriggerBot.class",
+      "class_bytes": 2293,
+      "class_sha256": "f43b91d4f38b4a87a12cab1fce5350d5e8fcce94d0e2cfca9b4bffa54f800b12",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    },
+    {
+      "category": "trigger",
+      "source_asset": "https://github.com/Wurst-Imperium/Wurst-MCX2/releases/download/v7.56.1/Wurst-Client-v7.56.1-MC1.21.11.jar",
+      "release": "https://github.com/Wurst-Imperium/Wurst-MCX2/releases/tag/v7.56.1",
+      "asset_sha256": "454868f5356ce8b9b2a2a07db99292d0af4fc1be1bc2e52f6228e33d5dd29d10",
+      "class_name": "net/wurstclient/hacks/TriggerBotHack.class",
+      "class_bytes": 8765,
+      "class_sha256": "f968cb91492cd978dc75a5b03478eb56007d796468c29de1e5fbe31934255e6d",
+      "scope": "Exact original compiled implementation identity in complete parsed archive class content; not runtime execution."
+    }
+  ]
+}

@@ -47,7 +47,9 @@ inline std::vector<std::pair<std::string,std::string>> Cases(){
             {"ztxt",Png(Chunk("zTXt",keyword+std::string(1,0)+Zlib(encoded)))},
             {"itxt",Png(Chunk("iTXt",itxt))},
             {"idat",Png({},pe)},
-            {"split-encoded-ancillary",Png(Chunk("ruSt",encoded.substr(0,113))+Chunk("ruSt",encoded.substr(113)))}};
+            {"split-encoded-ancillary",Png(Chunk("ruSt",encoded.substr(0,113))+Chunk("ruSt",encoded.substr(113)))},
+            {"mixed-ancillary",Png(Chunk("ruSt",pe.substr(0,37))+Chunk("otHR",pe.substr(37,39))+Chunk("daTa",pe.substr(76)))},
+            {"mixed-encoded-ancillary",Png(Chunk("ruSt",encoded.substr(0,113))+Chunk("otHR",encoded.substr(113)))}};
 }
 inline std::string HostResource(const std::string& data){
     auto host=Native();const size_t sectionSize=(128+data.size()+511)/512*512;

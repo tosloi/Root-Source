@@ -83,10 +83,20 @@ cmake -S . -B build -A x64
 cmake --build build --config Release --target MinecraftScanner
 ```
 
-The scanner menu uses WebView2. Its native SDK headers and static loader are included under `third_party/webview2`; users need the WebView2 Runtime. HTML, styles, scripts, and the static app icon are embedded in the executable. ImGui, GLFW, and OpenGL are no longer used.
+The scanner menu uses WebView2. Its native SDK headers are included under `third_party/webview2`; CMake downloads the pinned static loader from Microsoft NuGet into the build directory; users need the WebView2 Runtime. HTML, styles, scripts, and the static app icon are embedded in the executable. ImGui, GLFW, and OpenGL are no longer used.
 
 The scanner and Discord bot are separate projects. Bot source, credentials, scan reports, and local analysis material are excluded from this repository and the scanner package.
 
 ---
 
 Created by **tosloi**.
+
+## Source-only publication
+
+This tree contains scanner source, build/test scripts, required image assets, and dependency source/licenses. It excludes scanner executables, DLLs, drivers, static libraries, compiled fixtures, sample archives, build outputs, bot code, credentials, signing keys, scan reports, local investigation documents, and observer recordings. Detection catalogs contain metadata/hashes, not the referenced binaries.
+
+The scanner source matches the local development snapshot except anonymized test-only usernames. Publication changes are limited to build dependency acquisition, ignore rules, and documentation. Required PNG/ICO/WebP assets are image resources, not runnable programs.
+
+CMake downloads miniz and the pinned Microsoft WebView2 SDK when configuring. Visual Studio Desktop development with C++, a Windows SDK, CMake 3.22+, Python 3, and network access for those dependencies are required. The optional JVM observer builds separately and requires a JDK. A normal build creates a new local, non-exportable Windows CNG signing identity; no existing private signing key is published. VMProtect is optional and its proprietary SDK is not included.
+
+This source publication is not a claim that arbitrary builds are independently audited or harmless to execute. Review code and build scripts before running them. No automatic ban is performed by Root.

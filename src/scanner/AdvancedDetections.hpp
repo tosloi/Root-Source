@@ -12,7 +12,7 @@ namespace scanner {
 // Runs the comprehensive suite of advanced forensic and injection detections:
 // - Generic Clicker (JNativeHook)
 // - Suspicious Unloaded Module
-// - Generic Cheat Render / Generic Game Cheat Render / Generic UI A
+// - Rendering-library text observations (context only)
 // - Generic Detour Hooking & Subsystem Hooking (Network, Input, Memory, Thread, Render)
 // - Game Hooking (IAT)
 // - Generic Region Hooking (Trampolines/Relays)
@@ -43,6 +43,6 @@ bool HasAttachArtifactForPid(uint32_t pid);
 void RecordAttachEvent(uint32_t pid, const std::string& source, const std::string& detail);
 std::vector<std::string> GetAttachHistoryForPid(uint32_t pid);
 
-void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel);
+__declspec(noinline) void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel);
 
 } // namespace scanner

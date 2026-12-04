@@ -58,7 +58,7 @@ bool ExecutablePrivatePe(HANDLE process,uintptr_t start,uintptr_t& allocation) {
 }
 }
 
-void CheckRemoteThreadEvents(HANDLE process,uint32_t pid,ScanSummary& summary,const std::atomic<bool>& cancel) {
+__declspec(noinline) void CheckRemoteThreadEvents(HANDLE process,uint32_t pid,ScanSummary& summary,const std::atomic<bool>& cancel) {
     if(cancel.load())return;
     FILETIME created{},exit{},kernel{},user{};
     wchar_t image[32768]{};DWORD length=32768;
@@ -126,7 +126,7 @@ void CheckRemoteThreadEvents(HANDLE process,uint32_t pid,ScanSummary& summary,co
         " could not be verified. Requires existing Sysmon remote-thread logging and a matching live thread. Other injection mechanisms and ended threads are not covered by this check.");
 }
 
-void CheckProcessAccessEvents(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+__declspec(noinline) void CheckProcessAccessEvents(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
     if(cancel.load())return;
     FILETIME created{},exit{},kernel{},user{};
     wchar_t image[32768]{}; DWORD imageLength=32768;

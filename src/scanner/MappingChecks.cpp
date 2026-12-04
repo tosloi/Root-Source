@@ -119,7 +119,7 @@ MappingSnapshot CaptureMappedImages(HANDLE process,const std::atomic<bool>& canc
     if(capped||cancel.load())snapshot.notes.push_back("Mapping capture reached a limit or was cancelled; coverage incomplete.");
     return snapshot;
 }
-void ReviewMappedImages(HANDLE process,const MappingSnapshot& before,ScanSummary& summary,const std::atomic<bool>& cancel) {
+__declspec(noinline) void ReviewMappedImages(HANDLE process,const MappingSnapshot& before,ScanSummary& summary,const std::atomic<bool>& cancel) {
     summary.notes.insert(summary.notes.end(),before.notes.begin(),before.notes.end());
     if(cancel.load())return;
     if(!before.created||GetProcessId(process)!=before.pid||Birth(process)!=before.created||WaitForSingleObject(process,0)!=WAIT_TIMEOUT) {
@@ -167,7 +167,7 @@ void ReviewMappedImages(HANDLE process,const MappingSnapshot& before,ScanSummary
         summary.detections.push_back(std::move(d));
     }
 }
-void RecordThreadMemoryObservation(HANDLE process,uint32_t tid,uintptr_t address,ThreadObservationKind kind,
+__declspec(noinline) void RecordThreadMemoryObservation(HANDLE process,uint32_t tid,uintptr_t address,ThreadObservationKind kind,
         const MappingSnapshot& mappings,ScanSummary& summary){
     if(!address||!tid||GetProcessId(process)!=mappings.pid||Birth(process)!=mappings.created)return;
     MEMORY_BASIC_INFORMATION m{};

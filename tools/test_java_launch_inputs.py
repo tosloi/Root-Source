@@ -5,6 +5,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import zipfile
 
 root = Path(__file__).resolve().parent.parent
 fixture = root / 'build-ninja' / 'launcher-java-fixture'
@@ -107,6 +108,42 @@ run(['-cp', str(fixture), 'RootLaunchLexerFixture'], 'JDK file marker',
     {'JDK_JAVA_OPTIONS': '"@'+prepended_file.as_posix()+'"'})
 run(['-cp', str(fixture), '-Droot.marker=visible-override', 'RootLaunchLexerFixture'], 'visible-override',
     {'JDK_JAVA_OPTIONS': '-Droot.marker=prepended'})
+run(['-Droot.marker=classpath-environment', 'RootLaunchLexerFixture'], 'classpath-environment', {'CLASSPATH':str(fixture)})
+run(['-cp', str(fixture), '-Droot.marker=classpath-override', 'RootLaunchLexerFixture'], 'classpath-override', {'CLASSPATH':str(fixture/'missing-environment.jar')})
+run(['-Djava.class.path='+str(fixture), '-Droot.marker=classpath-property', 'RootLaunchLexerFixture'], 'classpath-property', {'CLASSPATH':str(fixture/'missing-environment.jar')})
+run(['-cp', str(fixture/'missing-first.jar'), '-Djava.class.path='+str(fixture), '-Droot.marker=classpath-last-property', 'RootLaunchLexerFixture'], 'classpath-last-property')
+run(['-Djava.class.path='+str(fixture/'missing-first.jar'), '-cp',str(fixture), '-Droot.marker=classpath-last-option', 'RootLaunchLexerFixture'], 'classpath-last-option')
+# Wildcard expansion belongs to launcher class-path selectors and CLASSPATH,
+# not to the literal java.class.path property or module/boot paths.
+owned_wildcard = fixture / 'owned-wildcard'
+owned_wildcard.mkdir(exist_ok=True)
+owned_jar = owned_wildcard / 'owned.jar'
+with zipfile.ZipFile(owned_jar, 'w') as archive:
+    archive.writestr('RootLaunchLexerFixture.class', (fixture/'RootLaunchLexerFixture.class').read_bytes())
+wild_path = str(owned_wildcard/'*')
+run(['-cp', wild_path, '-Droot.marker=wildcard', 'RootLaunchLexerFixture'], 'wildcard')
+run(['-Droot.marker=wildcard-env', 'RootLaunchLexerFixture'], 'wildcard-env', {'CLASSPATH': wild_path})
+run(['-Droot.marker=wildcard-prepended', 'RootLaunchLexerFixture'], 'wildcard-prepended', {'JDK_JAVA_OPTIONS': '-cp "'+wild_path+'"'})
+wild_args = fixture / 'owned-wildcard.args'
+wild_args.write_text('-cp\n"'+wild_path.replace('\\', '/')+'"\n-Droot.marker=wildcard-args\nRootLaunchLexerFixture\n', encoding='utf-8')
+run(['@'+str(wild_args)], 'wildcard-args')
+property_wild = subprocess.run([str(java), '-Djava.class.path='+wild_path, 'RootLaunchLexerFixture'], env=environment, capture_output=True, text=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+if property_wild.returncode == 0 or 'ClassNotFoundException: RootLaunchLexerFixture' not in property_wild.stderr:
+    raise RuntimeError('Literal class-path property unexpectedly expanded wildcard or failed for another reason')
+for extension, expands in (('.JAR', True), ('.JaR', False), ('.zip', False)):
+    renamed = owned_jar.with_suffix(extension)
+    owned_jar.rename(renamed)
+    try:
+        if expands:
+            run(['-cp', wild_path, '-Droot.marker=wildcard-case', 'RootLaunchLexerFixture'], 'wildcard-case')
+        else:
+            negative = subprocess.run([str(java), '-cp', wild_path, 'RootLaunchLexerFixture'], env=environment, capture_output=True, text=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+            if negative.returncode == 0 or 'ClassNotFoundException: RootLaunchLexerFixture' not in negative.stderr:
+                raise RuntimeError('Wildcard suffix negative failed for an unexpected reason')
+    finally:
+        renamed.rename(owned_jar)
+print('PASS actual Java wildcard selector/environment/argument-file behavior and exact JAR suffixes; literal property negative; owned marker only')
+print('PASS actual Java class-path environment/property/option precedence; owned marker only')
 print('PASS actual Java argument-file, application-tail, environment/prepended-file syntax and option order; owned marker only')
 
 # A separate laboratory target simply sleeps. Native-thread tests use it as

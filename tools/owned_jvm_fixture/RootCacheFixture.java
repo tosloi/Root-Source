@@ -1,0 +1,1 @@
+public final class RootCacheFixture { static volatile long value; static long work(long x){for(int i=0;i<1000;i++)x=(x*1664525L+1013904223L)^(x>>>13);return x;} public static void main(String[] args)throws Exception{long end=System.nanoTime()+500000000L;while(System.nanoTime()<end)value=work(value+1);Thread.sleep(300000);}}

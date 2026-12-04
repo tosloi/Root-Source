@@ -1,54 +1,45 @@
-# Build outputs and binaries
-build/
-build-local/
-build-ninja/
-bin/
-obj/
-release/
+# Build products and local dependencies
+/build*/
+/bin/
+/obj/
+/output*/
+/release/
+/dist/
+/node_modules/
+**/node_modules/
+__pycache__/
+*.pyc
+*.exe
+*.dll
+*.sys
+*.lib
 *.obj
 *.pdb
 *.ilk
 *.exp
-*.lib
-*.exe
 *.aps
-
-# Temporary and preview files
-report-preview.html
-scratch/
-backups/
-outputs/
-output/
-ONLY SOURCE/
-green_clicker_project/
-green_clicker_project (1)/
-prototype/
-
-# Python scripts and cache
-__pycache__/
-*.py
-*.pyc
-!tools/test_java_launch_inputs.py
-!tools/package_scanner.py
-
-# Blender auto-backups
-*.blend1
-
-# Session files
-*session*.exe
-PRIVATE_SESSION*.json
-
-# The Discord bot is separate from this scanner repository.
-root-discord/
-
-# Local scan findings, validation narrative and account-usage checkpoints.
-docs/EVASION-COVERAGE-*.md
-
-# Local sample material, disassembly, captures and analysis dependencies.
-analysis/**
-!analysis/doomsday/
-!analysis/doomsday/*.py
-!analysis/doomsday/ANALYSIS.md
-
-# Bundled Microsoft WebView2 static loader, required for scanner builds.
-!third_party/webview2/x64/WebView2LoaderStatic.lib
+*.map
+*.zip
+*.7z
+*.nupkg
+*.jar
+*.class
+*.bin
+*.dmp
+*.log
+*.jsonl
+# Personal configuration, keys, reports, and investigation inputs
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+PRIVATE_SESSION*
+/report-preview.html
+/analysis/
+/backups/
+/scratch/
+/root-discord/
+/.vs/
+/.vscode/

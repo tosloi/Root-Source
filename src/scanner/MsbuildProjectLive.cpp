@@ -1,3 +1,4 @@
+#include "protection/ProtectedString.hpp"
 #include "scanner/MsbuildProjectReview.hpp"
 #include "scanner/LocalArchiveRead.hpp"
 #include <winternl.h>
@@ -7,6 +8,11 @@
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"bcrypt.lib")
 namespace scanner {namespace {
+// Separate literal call sites prevent optimizer merging of SDK decrypt markers.
+__declspec(noinline) std::string NativeCapabilityLabel(){return ROOT_STRING("Active MSBuild native injection capabilities (review)");}
+__declspec(noinline) std::string ManagedCapabilityLabel(){return ROOT_STRING("Active MSBuild managed payload capabilities (review)");}
+__declspec(noinline) std::string InputCapabilityLabel(){return ROOT_STRING("Active MSBuild input automation (review)");}
+
 uint64_t Birth(HANDLE p){FILETIME c{},e{},k{},u{};return GetProcessTimes(p,&c,&e,&k,&u)?(uint64_t(c.dwHighDateTime)<<32)|c.dwLowDateTime:0;}
 std::wstring Command(HANDLE p){
  using Query=LONG(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);const auto query=reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryInformationProcess"));if(!query)return {};
@@ -19,7 +25,7 @@ std::wstring Command(HANDLE p){
 std::string Utf8(const std::wstring& p){int n=WideCharToMultiByte(CP_UTF8,0,p.data(),int(p.size()),nullptr,0,nullptr,nullptr);std::string s(n,0);if(n)WideCharToMultiByte(CP_UTF8,0,p.data(),int(p.size()),s.data(),n,nullptr,nullptr);return s;}
 std::string Hash(std::string_view b){BCRYPT_ALG_HANDLE a{};if(BCryptOpenAlgorithmProvider(&a,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return {};unsigned char digest[32]{};auto status=BCryptHash(a,nullptr,0,reinterpret_cast<PUCHAR>(const_cast<char*>(b.data())),ULONG(b.size()),digest,32);BCryptCloseAlgorithmProvider(a,0);if(status<0)return {};std::string s;for(auto c:digest){s+="0123456789abcdef"[c>>4];s+="0123456789abcdef"[c&15];}return s;}
 }
-void ReviewActiveMsbuildProject(HANDLE process,ScanSummary& summary,const std::atomic<bool>& cancel){
+__declspec(noinline) void ReviewActiveMsbuildProject(HANDLE process,ScanSummary& summary,const std::atomic<bool>& cancel){
  if(cancel.load())return;const auto born=Birth(process);const auto pid=GetProcessId(process);const auto command=Command(process);
  if(!born||command.empty()){summary.notes.push_back("Active MSBuild project inspection unavailable: command-line metadata could not be read; no clean verdict.");return;}
  int count=0;auto args=CommandLineToArgvW(command.c_str(),&count);if(!args)return;struct Free{LPWSTR* p;~Free(){LocalFree(p);}}free{args};
@@ -32,7 +38,7 @@ void ReviewActiveMsbuildProject(HANDLE process,ScanSummary& summary,const std::a
   const auto inspected=InspectMsbuildProject(bytes,cancel);if(!inspected.complete){++incomplete;continue;}
   if(!inspected.valid||(!inspected.inputAutomation&&!inspected.nativeInjection&&!inspected.managedPayload))continue;
   if(Birth(process)!=born||Command(process)!=command||WaitForSingleObject(process,0)!=WAIT_TIMEOUT){++incomplete;break;}
-  Detection d;d.message=inspected.nativeInjection?"Active MSBuild native injection capabilities (review)":inspected.managedPayload?"Active MSBuild managed payload capabilities (review)":"Active MSBuild input automation (review)";
+  Detection d;d.message=inspected.nativeInjection?NativeCapabilityLabel():inspected.managedPayload?ManagedCapabilityLabel():InputCapabilityLabel();
   d.severity=Severity::Suspicious;d.hits=1;d.sourceFile=Utf8(arg);d.fileHash=Hash(bytes);
   d.evidence="Live MSBuild process PID "+std::to_string(pid)+", creation FILETIME "+std::to_string(born)+", names this current local project in its observed command line. XML structure links an invoked target task to a C# CodeTaskFactory/RoslynCodeTaskFactory body with "+
    (inspected.nativeInjection?"remote-process memory-write and execution API terms":inspected.managedPayload?"managed assembly loading and encoded/downloaded payload terms":"native input synthesis, key polling and repeated/threaded activity terms")+

@@ -1,4 +1,8 @@
+#include "scanner/CapturedHookReview.hpp"
+#include "protection/ProtectedString.hpp"
 #include "scanner/MemoryScanner.hpp"
+#include "scanner/HostEvidenceChecks.hpp"
+#include "scanner/PrivateCodeText.hpp"
 #include "scanner/SignatureMatcher.hpp"
 #include "scanner/UserSignatures.hpp"
 #include "scanner/ModScanner.hpp"
@@ -8,9 +12,12 @@
 #include "scanner/AdvancedDetections.hpp"
 #include "scanner/SystemForensics.hpp"
 #include "scanner/DllForensics.hpp"
+#include "scanner/PeSieveReview.hpp"
 #include "scanner/RemoteThreadChecks.hpp"
 #include "scanner/MappingChecks.hpp"
 #include "scanner/RuntimeJars.hpp"
+#include "scanner/ArchiveContentHistory.hpp"
+#include "scanner/NativeLoaderCapture.hpp"
 #include "scanner/KnownClientEvidence.hpp"
 #include "scanner/NativeLoaderEvidence.hpp"
 #include "scanner/JvmReview.hpp"
@@ -57,7 +64,7 @@ struct CpuInfo {
     size_t cacheSizeL3;
 };
 
-CpuInfo DetectCpuInfo() {
+__declspec(noinline) CpuInfo DetectCpuInfo() {
     CpuInfo info = {};
 
     SYSTEM_INFO sysInfo;
@@ -112,7 +119,7 @@ struct ScanConfig {
     bool useSIMD;
 };
 
-ScanConfig OptimizeScanConfig(const CpuInfo& cpu) {
+__declspec(noinline) ScanConfig OptimizeScanConfig(const CpuInfo& cpu) {
     ScanConfig config = {};
 
     size_t optimalChunk = cpu.cacheSizeL3 / 4;
@@ -130,84 +137,84 @@ constexpr SIZE_T kDefaultChunkSize = 16 * 1024 * 1024;
 
 const std::vector<std::string> kRedDetections = {
     // Ghost client domains & endpoints
-    "vape.gg", "drip.gg", "entropy.club", "slinky.gg", "dream.rip",
-    "astolfo.lgbt", "tenacity.dev", "futureclient.net", "doomsday.fun", "aristois.net", "bloomclient.fun", "dragoniteclient.fun",
+    ROOT_STRING("vape.gg"), ROOT_STRING("drip.gg"), ROOT_STRING("entropy.club"), ROOT_STRING("slinky.gg"), ROOT_STRING("dream.rip"),
+    ROOT_STRING("astolfo.lgbt"), ROOT_STRING("tenacity.dev"), ROOT_STRING("futureclient.net"), ROOT_STRING("doomsday.fun"), ROOT_STRING("aristois.net"), ROOT_STRING("bloomclient.fun"), ROOT_STRING("dragoniteclient.fun"),
 
     // Ghost client & injection signatures
-    "bloomclient.fun", "bloomclient", "bloom-session:", "/api/loader/artifact", "/api/loader/validate",
-    "dragoniteclient.fun", "dragoniteclient", "dragonite-session:",
-    "javainjector/Injector", "javainjector/PeMapper", "javainjector/PayloadBytes", "javainjector/FnvHash",
-    "com/desirable/cc/", "GameRendererGhostHandMixin", "GhostHandHelper", "GhostHandState", "TooltipOverlayRender",
-    "pub/vape/", "vape/vape", "com.vape", "vape_v4", "vape_lite", "Vape v4", "Vape Lite",
-    "com/vape/core/", "com/vape/module/", "net.minecraft.vape", "vape_loader.dll", "vape.dll",
-    "DripLite", "Drip Client", "driplite.cc", "com/drip/lite", "drip/client", "drip.dll", "driplite.dll",
-    "keystrokesmod/keystrokesmod", "ravenbplus", "raven-bplus", "raven/module/", "bplus.keystrokes", "ravenxd", "ravenb3", "ravenb4",
-    "Slinky Client", "slinky/client", "slinky.dll", "slinky_x64.dll",
-    "Entropy Client", "entropy/client", "entropy.dll",
-    "dreamclient/", "dream/client", "kura.client", "kura/client", "kura-client",
-    "karmanetwork", "karma.rip", "karma/client", "doomsdayclient", "doomsday/client",
-    "net/augustus/", "net.augustus.", "Augustus Client",
-    "net/novoline/", "net.novoline.", "Novoline Client",
-    "net/ccbluex/liquidbounce/", "LiquidBounce Client", "liquidbounce/features/",
-    "community/rise/", "net/viamcp/", "Rise Client",
-    "astolfo/client", "astolfo/modules/", "Astolfo Client",
-    "tenacity/client", "tenacity/modules/", "Tenacity Client",
-    "moonclient", "moon/client", "Moon Client",
-    "me/deftware/client/", "Aristois Client",
-    "net/futureclient/", "Future Client",
-    "org/rusherhack/client/", "org.rusherhack.client", "RusherHack",
-    "me/oringo/oringoclient/", "OringoClient",
-    "fdpclient", "skilledclient", "envyclient", "jello.client", "sigma.client",
+    ROOT_STRING("bloomclient.fun"), ROOT_STRING("bloomclient"), ROOT_STRING("bloom-session:"), ROOT_STRING("/api/loader/artifact"), ROOT_STRING("/api/loader/validate"),
+    ROOT_STRING("dragoniteclient.fun"), ROOT_STRING("dragoniteclient"), ROOT_STRING("dragonite-session:"),
+    ROOT_STRING("javainjector/Injector"), ROOT_STRING("javainjector/PeMapper"), ROOT_STRING("javainjector/PayloadBytes"), ROOT_STRING("javainjector/FnvHash"),
+    ROOT_STRING("com/desirable/cc/"), ROOT_STRING("GameRendererGhostHandMixin"), ROOT_STRING("GhostHandHelper"), ROOT_STRING("GhostHandState"), ROOT_STRING("TooltipOverlayRender"),
+    ROOT_STRING("pub/vape/"), ROOT_STRING("vape/vape"), ROOT_STRING("com.vape"), ROOT_STRING("vape_v4"), ROOT_STRING("vape_lite"), ROOT_STRING("Vape v4"), ROOT_STRING("Vape Lite"),
+    ROOT_STRING("com/vape/core/"), ROOT_STRING("com/vape/module/"), ROOT_STRING("net.minecraft.vape"), ROOT_STRING("vape_loader.dll"), ROOT_STRING("vape.dll"),
+    ROOT_STRING("DripLite"), ROOT_STRING("Drip Client"), ROOT_STRING("driplite.cc"), ROOT_STRING("com/drip/lite"), ROOT_STRING("drip/client"), ROOT_STRING("drip.dll"), ROOT_STRING("driplite.dll"),
+    ROOT_STRING("keystrokesmod/keystrokesmod"), ROOT_STRING("ravenbplus"), ROOT_STRING("raven-bplus"), ROOT_STRING("raven/module/"), ROOT_STRING("bplus.keystrokes"), ROOT_STRING("ravenxd"), ROOT_STRING("ravenb3"), ROOT_STRING("ravenb4"),
+    ROOT_STRING("Slinky Client"), ROOT_STRING("slinky/client"), ROOT_STRING("slinky.dll"), ROOT_STRING("slinky_x64.dll"),
+    ROOT_STRING("Entropy Client"), ROOT_STRING("entropy/client"), ROOT_STRING("entropy.dll"),
+    ROOT_STRING("dreamclient/"), ROOT_STRING("dream/client"), ROOT_STRING("kura.client"), ROOT_STRING("kura/client"), ROOT_STRING("kura-client"),
+    ROOT_STRING("karmanetwork"), ROOT_STRING("karma.rip"), ROOT_STRING("karma/client"), ROOT_STRING("doomsdayclient"), ROOT_STRING("doomsday/client"),
+    ROOT_STRING("net/augustus/"), ROOT_STRING("net.augustus."), ROOT_STRING("Augustus Client"),
+    ROOT_STRING("net/novoline/"), ROOT_STRING("net.novoline."), ROOT_STRING("Novoline Client"),
+    ROOT_STRING("net/ccbluex/liquidbounce/"), ROOT_STRING("LiquidBounce Client"), ROOT_STRING("liquidbounce/features/"),
+    ROOT_STRING("community/rise/"), ROOT_STRING("net/viamcp/"), ROOT_STRING("Rise Client"),
+    ROOT_STRING("astolfo/client"), ROOT_STRING("astolfo/modules/"), ROOT_STRING("Astolfo Client"),
+    ROOT_STRING("tenacity/client"), ROOT_STRING("tenacity/modules/"), ROOT_STRING("Tenacity Client"),
+    ROOT_STRING("moonclient"), ROOT_STRING("moon/client"), ROOT_STRING("Moon Client"),
+    ROOT_STRING("me/deftware/client/"), ROOT_STRING("Aristois Client"),
+    ROOT_STRING("net/futureclient/"), ROOT_STRING("Future Client"),
+    ROOT_STRING("org/rusherhack/client/"), ROOT_STRING("org.rusherhack.client"), ROOT_STRING("RusherHack"),
+    ROOT_STRING("me/oringo/oringoclient/"), ROOT_STRING("OringoClient"),
+    ROOT_STRING("fdpclient"), ROOT_STRING("skilledclient"), ROOT_STRING("envyclient"), ROOT_STRING("jello.client"), ROOT_STRING("sigma.client"),
 
     // Disallowed cheat modules / utility
-    "SeedCrane", "BaritoneAutoMine", "AutoTotemMacro", "AutoClickerNative", "HitBoxExpander",
+    ROOT_STRING("SeedCrane"), ROOT_STRING("BaritoneAutoMine"), ROOT_STRING("AutoTotemMacro"), ROOT_STRING("AutoClickerNative"), ROOT_STRING("HitBoxExpander"),
 
     // Reversed ghost client cheat methods & classes (Whoami & variants)
-    "ecnereffiDelnAteG", "snoitatoRteG", "noitisoPmorFnoitatoRteG",
-    "voFniSi", "delBanesI", "esabPiDisa", "atleDnoitatoR"
+    ROOT_STRING("ecnereffiDelnAteG"), ROOT_STRING("snoitatoRteG"), ROOT_STRING("noitisoPmorFnoitatoRteG"),
+    ROOT_STRING("voFniSi"), ROOT_STRING("delBanesI"), ROOT_STRING("esabPiDisa"), ROOT_STRING("atleDnoitatoR")
 };
 
 const std::vector<std::string> kYellowDetections = UserSignatures;
 
 const std::vector<std::string> kFullwidthObfuscatedCheats = {
-    "ＡｉｍＡｓｓｉｓｔ", "ＡｕｔｏＣｌｉｃｋｅｒ", "ＡｕｔｏＴｏｔｅｍ",
-    "ＫｉｌｌＡｕｒａ", "Ｒｅａｃｈ", "Ｖｅｌｏｃｉｔｙ",
-    "Ｖａｐｅ", "Ｄｒｉｐ", "Ｒａｖｅｎ", "Ｓｌｉｎｋｙ",
+    ROOT_STRING("ＡｉｍＡｓｓｉｓｔ"), ROOT_STRING("ＡｕｔｏＣｌｉｃｋｅｒ"), ROOT_STRING("ＡｕｔｏＴｏｔｅｍ"),
+    ROOT_STRING("ＫｉｌｌＡｕｒａ"), ROOT_STRING("Ｒｅａｃｈ"), ROOT_STRING("Ｖｅｌｏｃｉｔｙ"),
+    ROOT_STRING("Ｖａｐｅ"), ROOT_STRING("Ｄｒｉｐ"), ROOT_STRING("Ｒａｖｅｎ"), ROOT_STRING("Ｓｌｉｎｋｙ"),
     // Mathematical alphanumeric double-struck unicode cheat settings (Whoami & variants)
-    "\xF0\x9D\x94\xB8\xF0\x9D\x95\x9A\xF0\x9D\x95\x9E", // 𝔸𝕚𝕞 (Aim)
-    "\xF0\x9D\x94\xB9\xF0\x9D\x95\xA0\xF0\x9D\x95\xA5", // 𝔹𝕠𝕥 (Bot)
-    "\xF0\x9D\x94\xBD\xF0\x9D\x95\x86\xF0\x9D\x95\x8D", // 𝔽𝕆𝕍 (FOV)
+    ROOT_STRING("\xF0\x9D\x94\xB8\xF0\x9D\x95\x9A\xF0\x9D\x95\x9E"), // 𝔸𝕚𝕞 (Aim)
+    ROOT_STRING("\xF0\x9D\x94\xB9\xF0\x9D\x95\xA0\xF0\x9D\x95\xA5"), // 𝔹𝕠𝕥 (Bot)
+    ROOT_STRING("\xF0\x9D\x94\xBD\xF0\x9D\x95\x86\xF0\x9D\x95\x8D"), // 𝔽𝕆𝕍 (FOV)
     // CESU-8 (Java classfile modified UTF-8 representation of double-struck surrogates)
-    "\xED\xA0\xB5\xED\xB4\xB8\xED\xA0\xB5\xED\xB5\x9A\xED\xA0\xB5\xED\xB5\x9E", // CESU-8 𝔸𝕚𝕞
-    "\xED\xA0\xB5\xED\xB4\xB9\xED\xA0\xB5\xED\xB5\xA0\xED\xA0\xB5\xED\xB5\xA5", // CESU-8 𝔹𝕠𝕥
-    "\xED\xA0\xB5\xED\xB4\xBD\xED\xA0\xB5\xED\xB4\x86\xED\xA0\xB5\xED\xB4\x8D"  // CESU-8 𝔽𝕆𝕍
+    ROOT_STRING("\xED\xA0\xB5\xED\xB4\xB8\xED\xA0\xB5\xED\xB5\x9A\xED\xA0\xB5\xED\xB5\x9E"), // CESU-8 𝔸𝕚𝕞
+    ROOT_STRING("\xED\xA0\xB5\xED\xB4\xB9\xED\xA0\xB5\xED\xB5\xA0\xED\xA0\xB5\xED\xB5\xA5"), // CESU-8 𝔹𝕠𝕥
+    ROOT_STRING("\xED\xA0\xB5\xED\xB4\xBD\xED\xA0\xB5\xED\xB4\x86\xED\xA0\xB5\xED\xB4\x8D")  // CESU-8 𝔽𝕆𝕍
 };
 
 const std::vector<std::string> kJVMInjectionDetections = {
-    "-javaagent:", "-agentlib:", "-agentpath:",
-    "-xbootclasspath:", "-xbootclasspath/p:", "-xbootclasspath/a:",
-    "-djava.system.class.loader=", "--patch-module="
+    ROOT_STRING("-javaagent:"), ROOT_STRING("-agentlib:"), ROOT_STRING("-agentpath:"),
+    ROOT_STRING("-xbootclasspath:"), ROOT_STRING("-xbootclasspath/p:"), ROOT_STRING("-xbootclasspath/a:"),
+    ROOT_STRING("-djava.system.class.loader="), ROOT_STRING("--patch-module=")
 };
 
 const std::vector<std::string> kDNSCacheDetections = {
-    "vape.gg", "drip.gg", "entropy.club", "slinky.gg", "dream.rip",
-    "astolfo.lgbt", "tenacity.dev", "futureclient.net", "doomsday.fun", "aristois.net",
-    "bloomclient.fun", "dragoniteclient.fun"
+    ROOT_STRING("vape.gg"), ROOT_STRING("drip.gg"), ROOT_STRING("entropy.club"), ROOT_STRING("slinky.gg"), ROOT_STRING("dream.rip"),
+    ROOT_STRING("astolfo.lgbt"), ROOT_STRING("tenacity.dev"), ROOT_STRING("futureclient.net"), ROOT_STRING("doomsday.fun"), ROOT_STRING("aristois.net"),
+    ROOT_STRING("bloomclient.fun"), ROOT_STRING("dragoniteclient.fun")
 };
 
 const std::vector<std::string> kWindowsServiceChecks = {
-    "SysMain", "PcaSvc", "DPS", "EventLog", "Schedule", "Bam",
-    "Dusmsvc", "Appinfo", "CDPSvc", "DcomLaunch", "PlugPlay", "wsearch"
+    ROOT_STRING("SysMain"), ROOT_STRING("PcaSvc"), ROOT_STRING("DPS"), ROOT_STRING("EventLog"), ROOT_STRING("Schedule"), ROOT_STRING("Bam"),
+    ROOT_STRING("Dusmsvc"), ROOT_STRING("Appinfo"), ROOT_STRING("CDPSvc"), ROOT_STRING("DcomLaunch"), ROOT_STRING("PlugPlay"), ROOT_STRING("wsearch")
 };
 
 const std::vector<std::string> kSystemTamperingDetections = {
-    "ScriptBlockLogging", "EnableScriptBlockLogging", "ModuleLogging",
-    "EnableModuleLogging", "EnableTranscripting", "Transcription",
-    "wevtutil", "Clear-EventLog",
-    "AppCompatCache", "ShimCache",
-    "ExclusionPath",
-    "JumpList", "AutomaticDestinations",
-    "Start Menu\\Programs\\Startup"
+    ROOT_STRING("ScriptBlockLogging"), ROOT_STRING("EnableScriptBlockLogging"), ROOT_STRING("ModuleLogging"),
+    ROOT_STRING("EnableModuleLogging"), ROOT_STRING("EnableTranscripting"), ROOT_STRING("Transcription"),
+    ROOT_STRING("wevtutil"), ROOT_STRING("Clear-EventLog"),
+    ROOT_STRING("AppCompatCache"), ROOT_STRING("ShimCache"),
+    ROOT_STRING("ExclusionPath"),
+    ROOT_STRING("JumpList"), ROOT_STRING("AutomaticDestinations"),
+    ROOT_STRING("Start Menu\\Programs\\Startup")
 };
 
 const std::vector<std::string> kNormalScanStrings = [] {
@@ -223,123 +230,127 @@ const std::vector<std::string> kDeepScanStrings = [] {
 }();
 
 struct ClientSignatureGroup {
-    const char* label;
+    std::string label;
     std::vector<std::string> signatures;
 };
 
-const std::vector<ClientSignatureGroup> kClientSignatureGroups = {
-    { "Meteor client class signature", { "meteordevelopment/meteorclient/MeteorClient", "meteordevelopment.meteorclient.MeteorClient" } },
-    { "Wurst client class signature", { "net/wurstclient/WurstClient", "net.wurstclient.WurstClient" } },
-    { "Vape ghost client signature", { "pub/vape/Vape", "vape/vape", "com/vape/core/Vape", "net.minecraft.vape.Wrapper", "pub.vape.client" } },
-    { "Drip Lite client signature", { "com/drip/lite/Drip", "drip/client/Main", "driplite.cc/loader", "drip/client/gui" } },
-    { "Raven b+ client signature", { "keystrokesmod/keystrokesmod/RavenBPlus", "ravenbplus/client", "bplus/keystrokes/Raven" } },
-    { "Slinky client signature", { "slinky/client/Slinky", "slinky.gg/client", "slinky/client/module" } },
-    { "Entropy client signature", { "entropy/client/Entropy", "entropy.club/client", "entropy/modules" } },
-    { "Dream client signature", { "dreamclient/client/Dream", "dream.rip/client", "dream/modules" } },
-    { "Kura client signature", { "kura/client/Kura", "kura.client.Main", "kura/modules" } },
-    { "Karma client signature", { "karma/client/Karma", "karmanetwork/client", "karma/modules" } },
-    { "Doomsday client signature", { "doomsday/client/Doomsday", "doomsdayclient/Main" } },
-    { "Augustus client signature", { "net/augustus/Augustus", "net.augustus.Augustus", "augustus/modules/Module" } },
-    { "Novoline client signature", { "net/novoline/Novoline", "net.novoline.Novoline", "novoline/modules/Module" } },
-    { "LiquidBounce client signature", { "net/ccbluex/liquidbounce/LiquidBounce", "liquidbounce/features/module/Module" } },
-    { "Rise client signature", { "community/rise/Rise", "net/viamcp/ViaMCP", "rise/modules/Module" } },
-    { "Astolfo client signature", { "astolfo/client/Astolfo", "astolfo/modules/Module" } },
-    { "Tenacity client signature", { "tenacity/client/Tenacity", "tenacity/modules/Module" } },
-    { "Moon client signature", { "moonclient/Moon", "moon/client/Moon" } },
-    { "Aristois client signature", { "me/deftware/client/Aristois", "me/deftware/api/Mod" } },
-    { "Future client signature", { "net/futureclient/client/Future", "futureclient.net/client" } },
-    { "RusherHack client signature", { "org/rusherhack/client/RusherHack", "org.rusherhack.client.RusherHack" } },
-    { "Oringo client signature", { "me/oringo/oringoclient/OringoClient", "me.oringo.oringoclient.OringoClient" } },
-    { "Whoami ghost client", {
-        "me/foksha/whoami/WhoamiClient", "me.foksha.whoami.WhoamiClient"
+__declspec(noinline) std::vector<ClientSignatureGroup> BuildClientSignatureGroups() {
+    return {
+    { ROOT_STRING("Meteor client class signature"), { ROOT_STRING("meteordevelopment/meteorclient/MeteorClient"), ROOT_STRING("meteordevelopment.meteorclient.MeteorClient") } },
+    { ROOT_STRING("Wurst client class signature"), { ROOT_STRING("net/wurstclient/WurstClient"), ROOT_STRING("net.wurstclient.WurstClient") } },
+    { ROOT_STRING("Vape ghost client signature"), { ROOT_STRING("pub/vape/Vape"), ROOT_STRING("vape/vape"), ROOT_STRING("com/vape/core/Vape"), ROOT_STRING("net.minecraft.vape.Wrapper"), ROOT_STRING("pub.vape.client") } },
+    { ROOT_STRING("Drip Lite client signature"), { ROOT_STRING("com/drip/lite/Drip"), ROOT_STRING("drip/client/Main"), ROOT_STRING("driplite.cc/loader"), ROOT_STRING("drip/client/gui") } },
+    { ROOT_STRING("Raven b+ client signature"), { ROOT_STRING("keystrokesmod/keystrokesmod/RavenBPlus"), ROOT_STRING("ravenbplus/client"), ROOT_STRING("bplus/keystrokes/Raven") } },
+    { ROOT_STRING("Slinky client signature"), { ROOT_STRING("slinky/client/Slinky"), ROOT_STRING("slinky.gg/client"), ROOT_STRING("slinky/client/module") } },
+    { ROOT_STRING("Entropy client signature"), { ROOT_STRING("entropy/client/Entropy"), ROOT_STRING("entropy.club/client"), ROOT_STRING("entropy/modules") } },
+    { ROOT_STRING("Dream client signature"), { ROOT_STRING("dreamclient/client/Dream"), ROOT_STRING("dream.rip/client"), ROOT_STRING("dream/modules") } },
+    { ROOT_STRING("Kura client signature"), { ROOT_STRING("kura/client/Kura"), ROOT_STRING("kura.client.Main"), ROOT_STRING("kura/modules") } },
+    { ROOT_STRING("Karma client signature"), { ROOT_STRING("karma/client/Karma"), ROOT_STRING("karmanetwork/client"), ROOT_STRING("karma/modules") } },
+    { ROOT_STRING("Doomsday client signature"), { ROOT_STRING("doomsday/client/Doomsday"), ROOT_STRING("doomsdayclient/Main") } },
+    { ROOT_STRING("Augustus client signature"), { ROOT_STRING("net/augustus/Augustus"), ROOT_STRING("net.augustus.Augustus"), ROOT_STRING("augustus/modules/Module") } },
+    { ROOT_STRING("Novoline client signature"), { ROOT_STRING("net/novoline/Novoline"), ROOT_STRING("net.novoline.Novoline"), ROOT_STRING("novoline/modules/Module") } },
+    { ROOT_STRING("LiquidBounce client signature"), { ROOT_STRING("net/ccbluex/liquidbounce/LiquidBounce"), ROOT_STRING("liquidbounce/features/module/Module") } },
+    { ROOT_STRING("Rise client signature"), { ROOT_STRING("community/rise/Rise"), ROOT_STRING("net/viamcp/ViaMCP"), ROOT_STRING("rise/modules/Module") } },
+    { ROOT_STRING("Astolfo client signature"), { ROOT_STRING("astolfo/client/Astolfo"), ROOT_STRING("astolfo/modules/Module") } },
+    { ROOT_STRING("Tenacity client signature"), { ROOT_STRING("tenacity/client/Tenacity"), ROOT_STRING("tenacity/modules/Module") } },
+    { ROOT_STRING("Moon client signature"), { ROOT_STRING("moonclient/Moon"), ROOT_STRING("moon/client/Moon") } },
+    { ROOT_STRING("Aristois client signature"), { ROOT_STRING("me/deftware/client/Aristois"), ROOT_STRING("me/deftware/api/Mod") } },
+    { ROOT_STRING("Future client signature"), { ROOT_STRING("net/futureclient/client/Future"), ROOT_STRING("futureclient.net/client") } },
+    { ROOT_STRING("RusherHack client signature"), { ROOT_STRING("org/rusherhack/client/RusherHack"), ROOT_STRING("org.rusherhack.client.RusherHack") } },
+    { ROOT_STRING("Oringo client signature"), { ROOT_STRING("me/oringo/oringoclient/OringoClient"), ROOT_STRING("me.oringo.oringoclient.OringoClient") } },
+    { ROOT_STRING("Whoami ghost client"), {
+        ROOT_STRING("me/foksha/whoami/WhoamiClient"), ROOT_STRING("me.foksha.whoami.WhoamiClient")
     }},
-    { "Arctic ghost client", {
-        "com/arctic/yourmod/YourMod", "com.arctic.yourmod.YourMod",
-        "com/arctic/yourmod/client/AimAssistHandler", "com/arctic/yourmod/client/TriggerbotHandler",
-        "HitboxExpanderWorldRenderer", "PandoraClientScreen", "TomiClientSession"
+    { ROOT_STRING("Arctic ghost client"), {
+        ROOT_STRING("com/arctic/yourmod/YourMod"), ROOT_STRING("com.arctic.yourmod.YourMod"),
+        ROOT_STRING("com/arctic/yourmod/client/AimAssistHandler"), ROOT_STRING("com/arctic/yourmod/client/TriggerbotHandler"),
+        ROOT_STRING("HitboxExpanderWorldRenderer"), ROOT_STRING("PandoraClientScreen"), ROOT_STRING("TomiClientSession")
     }},
-    { "ReachAdjust backdoor", {
-        "com/vladmarica/betterpingdisplay/module/combat/ReachAdjust",
-        "setExpandHitboxEnabled", "setStaticHitboxEnabled",
-        "com/vladmarica/betterpingdisplay/utils/StringCrypter"
+    { ROOT_STRING("ReachAdjust backdoor"), {
+        ROOT_STRING("com/vladmarica/betterpingdisplay/module/combat/ReachAdjust"),
+        ROOT_STRING("setExpandHitboxEnabled"), ROOT_STRING("setStaticHitboxEnabled"),
+        ROOT_STRING("com/vladmarica/betterpingdisplay/utils/StringCrypter")
     }},
-    { "Debugify Modzik backdoor", {
-        "dev/isxander/debugify/client/modzik/ModzikSubsystem",
-        "dev.isxander.debugify.client.modzik.ModzikSubsystem",
-        "dev/isxander/debugify/client/modzik/module/combat/TBot"
+    { ROOT_STRING("Debugify Modzik backdoor"), {
+        ROOT_STRING("dev/isxander/debugify/client/modzik/ModzikSubsystem"),
+        ROOT_STRING("dev.isxander.debugify.client.modzik.ModzikSubsystem"),
+        ROOT_STRING("dev/isxander/debugify/client/modzik/module/combat/TBot")
     }},
-    { "Bloom client signature", {
-        "bloomclient.fun", "javainjector/Injector", "javainjector/PeMapper",
-        "com/desirable/cc/desirable", "com/desirable/cc/mixin/GameRendererGhostHandMixin",
-        "GhostHandHelper", "GhostHandState", "TooltipOverlayRender",
-        "com/whisper/rendercore/RenderCoreClient", "com/whisper/rendercore/gui/ModernVisualsGui",
-        "com/whisper/bloom/gui/BloomModuleBridge", "com/bloom/lol/bloom",
-        "com/bloom/lol/injection/EntryPoint", "com/desirable/cc/injection/EntryPoint",
-        "com/desirable/cc/features/_5", "com/bloom/lol/features/_5",
-        "com/bloom/lol/gui/BloomModuleBridge", "desirable-cc.mixins.json", "rendercore.mixins.json"
+    { ROOT_STRING("Bloom client signature"), {
+        ROOT_STRING("bloomclient.fun"), ROOT_STRING("javainjector/Injector"), ROOT_STRING("javainjector/PeMapper"),
+        ROOT_STRING("com/desirable/cc/desirable"), ROOT_STRING("com/desirable/cc/mixin/GameRendererGhostHandMixin"),
+        ROOT_STRING("GhostHandHelper"), ROOT_STRING("GhostHandState"), ROOT_STRING("TooltipOverlayRender"),
+        ROOT_STRING("com/whisper/rendercore/RenderCoreClient"), ROOT_STRING("com/whisper/rendercore/gui/ModernVisualsGui"),
+        ROOT_STRING("com/whisper/bloom/gui/BloomModuleBridge"), ROOT_STRING("com/bloom/lol/bloom"),
+        ROOT_STRING("com/bloom/lol/injection/EntryPoint"), ROOT_STRING("com/desirable/cc/injection/EntryPoint"),
+        ROOT_STRING("com/desirable/cc/features/_5"), ROOT_STRING("com/bloom/lol/features/_5"),
+        ROOT_STRING("com/bloom/lol/gui/BloomModuleBridge"), ROOT_STRING("desirable-cc.mixins.json"), ROOT_STRING("rendercore.mixins.json")
     }},
-    { "ElypPvP GUI template signature", {
-        "elypvp/client/new gui template", "elypvp/client/new_gui_template",
-        "elypvpclient/new gui template", "elypvpclient/new_gui_template"
-        , "elypvp\\client\\new gui template", "elypvpclient\\new gui template",
-        "modernvisualsgui.java"
+    { ROOT_STRING("ElypPvP GUI template signature"), {
+        ROOT_STRING("elypvp/client/new gui template"), ROOT_STRING("elypvp/client/new_gui_template"),
+        ROOT_STRING("elypvpclient/new gui template"), ROOT_STRING("elypvpclient/new_gui_template")
+        , ROOT_STRING("elypvp\\client\\new gui template"), ROOT_STRING("elypvpclient\\new gui template"),
+        ROOT_STRING("modernvisualsgui.java")
     }},
-    { "ElypPvP artifact injector signature", {
-        "elypvpclient/dll_source/out/notifyicongeneratedaumid",
-        "elypvpclient/artifact_server", "elypvpclient/cs-injector",
-        "elypvpclient/cs_injector", "nativeinjector.cs", "dll_source/bypass.cs"
-        , "elypvpclient\\dll_source\\out\\notifyicongeneratedaumid",
-        "elypvpclient\\artifact_server", "elypvpclient\\cs-injector",
-        "elypvpclient\\cs_injector", "dll_source\\bypass.cs"
+    { ROOT_STRING("ElypPvP artifact injector signature"), {
+        ROOT_STRING("elypvpclient/dll_source/out/notifyicongeneratedaumid"),
+        ROOT_STRING("elypvpclient/artifact_server"), ROOT_STRING("elypvpclient/cs-injector"),
+        ROOT_STRING("elypvpclient/cs_injector"), ROOT_STRING("nativeinjector.cs"), ROOT_STRING("dll_source/bypass.cs")
+        , ROOT_STRING("elypvpclient\\dll_source\\out\\notifyicongeneratedaumid"),
+        ROOT_STRING("elypvpclient\\artifact_server"), ROOT_STRING("elypvpclient\\cs-injector"),
+        ROOT_STRING("elypvpclient\\cs_injector"), ROOT_STRING("dll_source\\bypass.cs")
     }},
-    { "Bloom client self-destruct signature", {
-        "unloadBloom", "requestSelfDestruct", "Unload Bloom",
-        "com/desirable/cc/features/_5", "com/bloom/lol/features/_5",
-        "com/whisper/bloom/gui/BloomModuleBridge", "ModMenuIntegration.v"
+    { ROOT_STRING("Bloom client self-destruct signature"), {
+        ROOT_STRING("unloadBloom"), ROOT_STRING("requestSelfDestruct"), ROOT_STRING("Unload Bloom"),
+        ROOT_STRING("com/desirable/cc/features/_5"), ROOT_STRING("com/bloom/lol/features/_5"),
+        ROOT_STRING("com/whisper/bloom/gui/BloomModuleBridge"), ROOT_STRING("ModMenuIntegration.v")
     }},
-    { "Dragonite client signature", {
-        "dragoniteclient.fun", "dragoniteclient", "dragonite-session:", "com/dragonite"
+    { ROOT_STRING("Dragonite client signature"), {
+        ROOT_STRING("dragoniteclient.fun"), ROOT_STRING("dragoniteclient"), ROOT_STRING("dragonite-session:"), ROOT_STRING("com/dragonite"),
+        ROOT_STRING("dragonite-device-key-check"), ROOT_STRING("Dragonite Loader")
     }}
 };
+}
+const std::vector<ClientSignatureGroup> kClientSignatureGroups = BuildClientSignatureGroups();
 
 const std::vector<ClientSignatureGroup> kJavaMethodGroups = {
-    { "Cheat Java method: Combat / AimAssist", {
-        "applyAimAssist(", "getSmoothAim(", "getRotationToEntity(",
-        "getPredictedPosition(", "updateAimAssist(",
-        "getHitBoxExpansion(", "applyHitboxes(",
-        "getCustomReach(", "overrideReach(", "getMouseOverExtended("
+    { ROOT_STRING("Cheat Java method: Combat / AimAssist"), {
+        ROOT_STRING("applyAimAssist("), ROOT_STRING("getSmoothAim("), ROOT_STRING("getRotationToEntity("),
+        ROOT_STRING("getPredictedPosition("), ROOT_STRING("updateAimAssist("),
+        ROOT_STRING("getHitBoxExpansion("), ROOT_STRING("applyHitboxes("),
+        ROOT_STRING("getCustomReach("), ROOT_STRING("overrideReach("), ROOT_STRING("getMouseOverExtended(")
     }},
-    { "Cheat Java method: Obfuscated / Reversed AimAssist", {
-        "ecnereffiDelnAteG(", "snoitatoRteG(", "noitisoPmorFnoitatoRteG(",
-        "voFniSi(", "delBanesI(", "esabPiDisa(", "tnevE2DeredneRerPno(", "tnevEkciTperPno("
+    { ROOT_STRING("Cheat Java method: Obfuscated / Reversed AimAssist"), {
+        ROOT_STRING("ecnereffiDelnAteG("), ROOT_STRING("snoitatoRteG("), ROOT_STRING("noitisoPmorFnoitatoRteG("),
+        ROOT_STRING("voFniSi("), ROOT_STRING("delBanesI("), ROOT_STRING("esabPiDisa("), ROOT_STRING("tnevE2DeredneRerPno("), ROOT_STRING("tnevEkciTperPno(")
     }},
-    { "Cheat Java method: Autoclicker / Jitter", {
-        "generateClickDelay(", "getRandomDelay(", "getClickJitter(", "applyJitter(",
-        "randomJitter("
+    { ROOT_STRING("Cheat Java method: Autoclicker / Jitter"), {
+        ROOT_STRING("generateClickDelay("), ROOT_STRING("getRandomDelay("), ROOT_STRING("getClickJitter("), ROOT_STRING("applyJitter("),
+        ROOT_STRING("randomJitter(")
     }},
-    { "Cheat Java method: Movement / W-Tap", {
-        "wTap(", "sTap(", "packetFly(", "noSlowdown("
+    { ROOT_STRING("Cheat Java method: Movement / W-Tap"), {
+        ROOT_STRING("wTap("), ROOT_STRING("sTap("), ROOT_STRING("packetFly("), ROOT_STRING("noSlowdown(")
     }},
-    { "Cheat Java method: Crystal / Anchor / Totem", {
-        "autoCrystalUpdate(", "findCrystalSlot(", "placeCrystal(", "breakCrystal(",
-        "autoAnchorUpdate(", "findAnchorSlot(",
-        "autoTotemUpdate(", "swapToTotem(", "findTotemSlot("
+    { ROOT_STRING("Cheat Java method: Crystal / Anchor / Totem"), {
+        ROOT_STRING("autoCrystalUpdate("), ROOT_STRING("findCrystalSlot("), ROOT_STRING("placeCrystal("), ROOT_STRING("breakCrystal("),
+        ROOT_STRING("autoAnchorUpdate("), ROOT_STRING("findAnchorSlot("),
+        ROOT_STRING("autoTotemUpdate("), ROOT_STRING("swapToTotem("), ROOT_STRING("findTotemSlot(")
     }},
-    { "Cheat Java method: Self-Destruct / Evasion", {
-        "client/selfdestruct(", "selfDestructClient(", "destructClient(", "uninjectClient(",
-        "whoami/selfdestruct(", "vape/selfdestruct(", "drip/selfdestruct(",
-        "detachAgent(", "restoreBytecode(",
-        "wipeStrings(", "removeTransformer(", "destroyHooks(", "unhookAll(",
-        "unloadBloom(", "requestSelfDestruct(", "bloom/shutdown(", "desirable/shutdown("
+    { ROOT_STRING("Cheat Java method: Self-Destruct / Evasion"), {
+        ROOT_STRING("client/selfdestruct("), ROOT_STRING("selfDestructClient("), ROOT_STRING("destructClient("), ROOT_STRING("uninjectClient("),
+        ROOT_STRING("whoami/selfdestruct("), ROOT_STRING("vape/selfdestruct("), ROOT_STRING("drip/selfdestruct("),
+        ROOT_STRING("detachAgent("), ROOT_STRING("restoreBytecode("),
+        ROOT_STRING("wipeStrings("), ROOT_STRING("removeTransformer("), ROOT_STRING("destroyHooks("), ROOT_STRING("unhookAll("),
+        ROOT_STRING("unloadBloom("), ROOT_STRING("requestSelfDestruct("), ROOT_STRING("bloom/shutdown("), ROOT_STRING("desirable/shutdown(")
     }},
-    { "Injected Java Agent instrumentation method", {
-        "agentmain(Ljava/lang/String;Ljava/lang/Instrumentation;)V",
-        "appendToSystemClassLoaderSearch(",
-        "appendToBootstrapClassLoaderSearch("
+    { ROOT_STRING("Injected Java Agent instrumentation method"), {
+        ROOT_STRING("agentmain(Ljava/lang/String;Ljava/lang/Instrumentation;)V"),
+        ROOT_STRING("appendToSystemClassLoaderSearch("),
+        ROOT_STRING("appendToBootstrapClassLoaderSearch(")
     }},
-    { "Cheat synthetic lambda method", {
-        "lambda$arePeopleAimingAtBlock$", "lambda$findTarget$", "lambda$getHitResult$",
-        "lambda$ensureXpInHotbarSlot$", "lambda$dumpInventory$", "lambda$handlePearl$"
+    { ROOT_STRING("Cheat synthetic lambda method"), {
+        ROOT_STRING("lambda$arePeopleAimingAtBlock$"), ROOT_STRING("lambda$findTarget$"), ROOT_STRING("lambda$getHitResult$"),
+        ROOT_STRING("lambda$ensureXpInHotbarSlot$"), ROOT_STRING("lambda$dumpInventory$"), ROOT_STRING("lambda$handlePearl$")
     }}
 };
 
@@ -452,7 +463,7 @@ std::string MemoryScanner::LastError() const {
     return m_lastError;
 }
 
-void MemoryScanner::RegisterDetection(ScanSummary& summary, std::string key, Severity severity, uintptr_t address, uintptr_t baseAddress) {
+Detection& MemoryScanner::RegisterDetection(ScanSummary& summary, std::string key, Severity severity, uintptr_t address, uintptr_t baseAddress) {
     for (auto& d : summary.detections) {
         if (d.message == key && d.severity == severity) {
             d.hits += 1;
@@ -460,7 +471,7 @@ void MemoryScanner::RegisterDetection(ScanSummary& summary, std::string key, Sev
             if (d.baseAddress == 0) {
                 d.baseAddress = baseAddress;
             }
-            return;
+            return d;
         }
     }
 
@@ -473,6 +484,7 @@ void MemoryScanner::RegisterDetection(ScanSummary& summary, std::string key, Sev
     d.hitAddresses.push_back(address);
     d.hits = 1;
     summary.detections.push_back(std::move(d));
+    return summary.detections.back();
 }
 
 static std::string ReadRemoteUnicodeString(HANDLE process, PVOID ustrAddr) {
@@ -528,7 +540,34 @@ static std::string ReadJvmCommandLine(HANDLE process) {
     return result;
 }
 
-void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string processStartTime) {
+__declspec(noinline) void ReviewObservedNativeLoaderChunk(HANDLE process, const std::string& input, size_t tailSize, uintptr_t inputBase, ScanSummary& localSummary) {
+    const auto& code=ObservedNativeLoaderCode();size_t offset=0;
+    while((offset=input.find(code,offset))!=std::string::npos) {
+        uintptr_t allocation{};
+        if(offset+code.size()>tailSize&&VerifyObservedNativeLoader(process,inputBase+offset,allocation)) {
+            Detection d;d.message="Native loader matching observed Doomsday injection (review)";
+            d.severity=Severity::Suspicious;d.hits=1;d.address=inputBase+offset;d.baseAddress=allocation;
+            d.evidence="Private executable memory matches 256 native-code bytes and 64 allocation-prefix bytes at the same relative offset observed during the controlled Doomsday injection test. Both byte sequences were reread twice and page identity/protection rechecked. This is native-code evidence, independent of client-name strings. The controlled test observed a new thread starting at this code address; this scan alone does not establish a current thread, external writer or general coverage of other versions. Shared loader code may occur in other software; review required.";
+            localSummary.detections.push_back(std::move(d));
+        }
+        ++offset;
+    }
+}
+
+__declspec(noinline) bool FilterInformationalMemoryObservation(ScanSummary& summary, std::set<std::string>& genericMatches, const Detection& detection) {
+    if(RecordNameOnlyModMemory(summary,detection))return true;
+    if(SparseMemoryTextOnly(detection)){
+        RecordContextObservation(summary,detection.message+" at "+std::to_string(detection.address)+
+            "; "+std::to_string(detection.hits)+" memory byte matches. Delimited/encoded text alone does not validate a loaded class, active feature or injection");
+        return true;
+    }
+    if(detection.sourceFile.empty() && kYellowLookup.contains(detection.message)) {
+        genericMatches.insert(detection.message);return true;
+    }
+    return false;
+}
+
+__declspec(noinline) void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string processStartTime) {
     (void)processStartTime;
 
     HANDLE process = nullptr;
@@ -558,6 +597,7 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
 
     m_stage.store(Stage::Preparing);
     const auto initialJars=DiscoverOpenJars(process,m_cancel);
+    const auto initialArchiveContent=CaptureArchiveContent(process,initialJars,m_cancel);
     const auto initialModules=SnapshotModules(pid);
     const auto initialMappings=CaptureMappedImages(process,m_cancel);
     CpuInfo cpu = DetectCpuInfo();
@@ -775,19 +815,9 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
                     std::string input=tail; input.append(buffer.data(),actual);
                     const uintptr_t inputBase=position-tail.size();
                     if(nativeCandidate) {
-                        const auto& code=ObservedNativeLoaderCode();size_t offset=0;
-                        while((offset=input.find(code,offset))!=std::string::npos) {
-                            uintptr_t allocation{};
-                            if(offset+code.size()>tail.size()&&VerifyObservedNativeLoader(process,inputBase+offset,allocation)) {
-                                Detection d;d.message="Native loader matching observed Doomsday injection (review)";
-                                d.severity=Severity::Suspicious;d.hits=1;d.address=inputBase+offset;d.baseAddress=allocation;
-                                d.evidence="Private executable memory matches 256 native-code bytes and 64 allocation-prefix bytes at the same relative offset observed during the controlled Doomsday injection test. Both byte sequences were reread twice and page identity/protection rechecked. This is native-code evidence, independent of client-name strings. The controlled test observed a new thread starting at this code address; this scan alone does not establish a current thread, external writer or general coverage of other versions. Shared loader code may occur in other software; review required.";
-                                localSummary.detections.push_back(std::move(d));
-                            }
-                            ++offset;
-                        }
+                        ReviewObservedNativeLoaderChunk(process,input,tail.size(),inputBase,localSummary);
                     }
-                    matcher.Search(input,tail.size(),[&](int id,size_t offset) {
+                    matcher.Search(input,tail.size(),[&](int id,size_t offset,size_t matchLength) {
                         const std::string& orig = compiled[id].original;
                         if (orig.find("dream") != std::string::npos || orig.find("Dream") != std::string::npos) {
                             if (offset >= 9) {
@@ -801,8 +831,16 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
                                 if (prefix == "music/") return;
                             }
                         }
-                        RegisterDetection(localSummary,compiled[id].original,
+                        auto& recorded=RegisterDetection(localSummary,compiled[id].original,
                             compiled[id].severity,inputBase+offset,region.baseAddress);
+#ifdef ROOT_TECHNICAL_REPORT
+                        if(recorded.memoryMatches.size()<64){
+                            const auto capture=std::min<size_t>(128,std::min(matchLength,input.size()-offset));
+                            const char* digits="0123456789ABCDEF";std::string hex;hex.reserve(capture*3);
+                            for(size_t n=0;n<capture;++n){const auto b=static_cast<unsigned char>(input[offset+n]);if(n)hex+=' ';hex+=digits[b>>4];hex+=digits[b&15];}
+                            recorded.memoryMatches.push_back({inputBase+offset,compiled[id].lowered,std::move(hex),matchLength});
+                        }
+#endif
                     });
                     tail=input.substr(input.size()-std::min(input.size(),std::max(matcher.maxLength-1,ObservedNativeLoaderCode().size()-1)));
                     advance=actual;readBytes.fetch_add(actual);
@@ -853,7 +891,8 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
         if(!m_cancel.load()) {
             m_progress.store(.87f);
             m_stage.store(Stage::Mods);
-            try { ScanMods(cmdLine,finalSummary,m_cancel,process,&initialJars,&launchInputs.archives); }
+            try { ScanMods(cmdLine,finalSummary,m_cancel,process,&initialJars,&launchInputs.archives);
+                ReviewArchiveContent(process,initialArchiveContent,finalSummary,m_cancel); }
             catch(const std::exception&) { finalSummary.notes.push_back("Mod inspection interrupted by an analysis error; coverage is incomplete."); }
         }
     }
@@ -891,13 +930,23 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
         if (!m_cancel.load()) {
             m_stage.store(Stage::Dll); m_progress.store(.956f);
             RunDllForensics(process, pid, journalRes.records, finalSummary, m_cancel);
+            ReviewNativeLoaderCapture(process,finalSummary,m_cancel);
+            if (!m_cancel.load()) ReviewCapturedHookComponent(process, finalSummary, m_cancel);
+            if (!m_cancel.load()) ReviewNativeMemory(process, finalSummary, m_cancel);
             CheckRemoteThreadEvents(process, pid, finalSummary, m_cancel);
             CheckProcessAccessEvents(process, pid, finalSummary, m_cancel);
             CheckInjectionChainEvents(process, pid, finalSummary, m_cancel);
         }
     }
     if(!m_cancel.load()) {
-        m_stage.store(Stage::Fileless); m_progress.store(.96f);
+        m_stage.store(Stage::System); m_progress.store(.96f);
+        CheckCodeIntegrityEvents(finalSummary,m_cancel);
+        CheckSysmonDriverLoads(finalSummary,m_cancel);
+        CheckExecutionHistoryHealth(finalSummary,m_cancel);
+        CheckToolProcesses(pid,finalSummary,m_cancel);
+        CheckDnsCacheIndicators(finalSummary,m_cancel);
+        CheckKnownNativeModules(pid,finalSummary,m_cancel);
+        m_stage.store(Stage::Fileless); m_progress.store(.965f);
         CheckFilelessEvents(finalSummary,m_cancel);
     }
     ReviewMappedImages(process,initialMappings,finalSummary,m_cancel);
@@ -924,16 +973,13 @@ void MemoryScanner::Worker(uint32_t pid, ScanOptions options, std::string proces
     // Unqualified user strings are observations, never cheat findings on their own.
     for(auto& detection:finalSummary.detections)RetainKnownClientMemoryObservation(detection);
     std::set<std::string> genericMatches;
+    ReviewClientTextInPrivateCode(process,finalSummary,[](const Detection& d){return SparseMemoryTextOnly(d);});
     std::erase_if(finalSummary.detections,[&](const Detection& detection) {
-        if(SparseMemoryTextOnly(detection)){
-            RecordContextObservation(finalSummary,detection.message+" at "+std::to_string(detection.address)+
-                "; "+std::to_string(detection.hits)+" memory byte matches. Delimited/encoded text alone does not validate a loaded class, active feature or injection");
-            return true;
-        }
-        if(detection.sourceFile.empty() && kYellowLookup.contains(detection.message)) {
-            genericMatches.insert(detection.message);return true;
-        }
-        return false;
+        const bool filtered=FilterInformationalMemoryObservation(finalSummary,genericMatches,detection);
+#ifdef ROOT_TECHNICAL_REPORT
+        if(filtered)finalSummary.technicalObservations.push_back(detection);
+#endif
+        return filtered;
     });
     if(!genericMatches.empty()) {
         std::string note="Informational memory strings (not attributed to a mod and not counted as findings): ";
@@ -965,7 +1011,7 @@ std::string MemoryScanner::NowTimestamp() {
     return oss.str();
 }
 
-std::string MemoryScanner::ToLower(std::string value) {
+__declspec(noinline) std::string MemoryScanner::ToLower(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });

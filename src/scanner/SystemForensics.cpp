@@ -1,4 +1,7 @@
+#include "scanner/DriverChecks.hpp"
+#include "scanner/NativeFileWalk.hpp"
 #include "scanner/ContextObservations.hpp"
+#include "scanner/WindowsHistoryChecks.hpp"
 #include "scanner/StagerIndicators.hpp"
 #include "scanner/ExecutionReview.hpp"
 #include "scanner/SystemForensics.hpp"
@@ -27,8 +30,10 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <sstream>
+#include <string_view>
 #include <unordered_set>
 #include <unordered_map>
 #include <vector>
@@ -44,8 +49,20 @@
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "wintrust.lib")
 
+#ifdef ROOT_PRIVATE_FORENSICS_TRACE
+#include <cstdio>
+#endif
 namespace scanner {
 namespace {
+#ifdef ROOT_PRIVATE_FORENSICS_TRACE
+__declspec(noinline) void NativeForensicsTrace(unsigned phase) {
+    std::fprintf(stderr,"OWNED_FORENSICS_PHASE %u\n",phase);std::fflush(stderr);
+}
+#define ROOT_FORENSICS_PHASE(value) NativeForensicsTrace(value)
+#else
+#define ROOT_FORENSICS_PHASE(value) ((void)0)
+#endif
+
 
 FileSignatureState ReviewFileSignature(const std::wstring& path) {return ReviewExecutableSignature(path);}
 
@@ -62,20 +79,34 @@ static const char* const kWhitelistedLaunchers[] = {
 };
 
 
-std::string HexStr(uintptr_t val) {
+// Keep generic byte normalization/formatting native; forensic decisions stay Ultra.
+__declspec(noinline) std::string HexStr(uintptr_t val) {
     std::ostringstream oss;
     oss << "0x" << std::hex << val;
     return oss.str();
 }
 
-std::string ToLowerStr(std::string s) {
+__declspec(noinline) std::string ToLowerStr(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
 }
 
-std::string Utf8(const wchar_t* wstr, size_t len) {
+// Generic search stays native for large memory buffers; no rule data lives here.
+__declspec(noinline) bool HasSubstring(std::string_view text, std::string_view needle) {
+    return text.find(needle) != std::string_view::npos;
+}
+
+// Standard path copying/decomposition stays native across the bounded walk.
+__declspec(noinline) void NativeWalkAdvance(std::filesystem::recursive_directory_iterator& it, std::error_code& ec) { it.increment(ec); }
+__declspec(noinline) bool NativeEntryIsFile(const std::filesystem::directory_entry& entry, std::error_code& ec) { return entry.is_regular_file(ec); }
+__declspec(noinline) std::filesystem::path NativeEntryPath(const std::filesystem::directory_entry& entry) { return entry.path(); }
+__declspec(noinline) std::string NativeLowerFilename(const std::filesystem::path& path) { return ToLowerStr(path.filename().string()); }
+__declspec(noinline) std::string NativeLowerPath(const std::filesystem::path& path) { return ToLowerStr(path.string()); }
+__declspec(noinline) std::string NativeLowerExtension(const std::filesystem::path& path) { return ToLowerStr(path.extension().string()); }
+
+__declspec(noinline) std::string Utf8(const wchar_t* wstr, size_t len) {
     if (!wstr || len == 0) return {};
     int count = WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
     if (count <= 0) return {};
@@ -85,12 +116,7 @@ std::string Utf8(const wchar_t* wstr, size_t len) {
 }
 
 // Known vulnerable driver list cataloged in loldrivers.io commonly weaponized for BYOVD kernel cheat injection
-const std::vector<std::string> kKnownVulnerableDrivers = {
-    "gdrv.sys", "mhyprot2.sys", "kprocesshacker.sys", "procexp.sys", "procexp152.sys",
-    "rtcore64.sys", "eneio64.sys", "iqvw64e.sys", "dbutil_2_3.sys", "asiodrv.sys",
-    "speedfan.sys", "atillk64.sys", "cpuz141.sys", "directio64.sys", "gva.sys",
-    "amifldrv64.sys", "pcileech.sys", "mapmem.sys", "winio64.sys", "inpoutx64.sys"
-};
+
 } // namespace
 
 std::string Sha256FileForEvidence(const std::filesystem::path& path);
@@ -235,10 +261,10 @@ EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath
                             std::string sName = secName;
                             std::string lowerSec = ToLowerStr(sName);
 
-                            if (lowerSec.find("rsrc") != std::string::npos ||
-                                lowerSec.find("data") != std::string::npos ||
-                                lowerSec.find("payload") != std::string::npos ||
-                                lowerSec.find("pack") != std::string::npos) {
+                            if (HasSubstring(lowerSec, "rsrc") ||
+                                HasSubstring(lowerSec, "data") ||
+                                HasSubstring(lowerSec, "payload") ||
+                                HasSubstring(lowerSec, "pack")) {
                                 ScanBufferForPayloads(fileBase + secRawOff, secRawSz, secRawOff, "PE Section [" + sName + "]");
                             }
                         }
@@ -261,212 +287,9 @@ EmbeddedScanResult ScanExecutableForEmbeddedPayloads(const std::wstring& exePath
     return res;
 }
 
-static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
-    ReviewRunningPayloadHosts(summary,cancel);
-    ReviewRunningProcessTrust(summary,cancel);
-    std::unordered_map<DWORD,uint64_t> liveStagerEvidence;
-    std::unordered_set<std::string> reportedMessages;
-
-    auto Emit = [&](const std::string& title, Severity sev, const std::string& evidence,
-                    const std::string& file = "", const std::string& fileHash = "") {
-        if (reportedMessages.insert(title + " | " + evidence).second) {
-            Detection d;
-            d.message = title;
-            d.severity = sev;
-            d.hits = 1;
-            d.evidence = evidence;
-            d.sourceFile = file;
-            d.fileHash = fileHash;
-            summary.detections.push_back(std::move(d));
-        }
-    };
-
-    // =========================================================================
-    // 1. Network Authentication Checks: Keyauth Connection & eAuth Connection
-    // =========================================================================
-    if (process) {
-        SYSTEM_INFO si{};
-        GetSystemInfo(&si);
-        uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
-        const uintptr_t maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
-
-        bool foundKeyauth = false;
-        bool foundEauth = false;
-        bool foundBloom = false;
-        bool foundDragonite = false;
-
-        while (addr < maxAddr && !cancel.load() && (!foundKeyauth || !foundEauth || !foundBloom || !foundDragonite)) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) break;
-
-            if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 && mbi.RegionSize <= 8 * 1024 * 1024) {
-                std::vector<char> buf(std::min<size_t>(mbi.RegionSize, 128 * 1024));
-                SIZE_T br = 0;
-                if (ReadProcessMemory(process, mbi.BaseAddress, buf.data(), buf.size(), &br) && br > 16) {
-                    std::string chunk(buf.data(), br);
-                    std::string lowerChunk = ToLowerStr(chunk);
-
-                    if (!foundKeyauth && (lowerChunk.find("keyauth.cc") != std::string::npos ||
-                                          lowerChunk.find("api.keyauth.cc") != std::string::npos ||
-                                          lowerChunk.find("keyauth.win") != std::string::npos)) {
-                        foundKeyauth = true;
-                        Emit("Keyauth Connection", Severity::Warning,
-                             "Direct connection endpoints or authentication tokens to keyauth.cc detected in process memory.", "keyauth.cc");
-                    }
-
-                    if (!foundEauth && (lowerChunk.find("eauth.us.to") != std::string::npos ||
-                                        lowerChunk.find("api.eauth.us.to") != std::string::npos ||
-                                        lowerChunk.find("eauth.cc") != std::string::npos)) {
-                        foundEauth = true;
-                        Emit("eAuth Connection", Severity::Warning,
-                             "Direct connection endpoints or authentication tokens to eauth.us.to detected in process memory.", "eauth.us.to");
-                    }
-
-                    if (!foundBloom && (lowerChunk.find("bloomclient.fun") != std::string::npos ||
-                                        lowerChunk.find("api.bloomclient.fun") != std::string::npos ||
-                                        lowerChunk.find("/api/loader/artifact") != std::string::npos ||
-                                        lowerChunk.find("/api/loader/validate") != std::string::npos ||
-                                        lowerChunk.find("bloom-session:") != std::string::npos)) {
-                        foundBloom = true;
-                        Emit("Bloom Client Connection", Severity::Detect,
-                             "Direct connection endpoints, loader artifacts or authentication tokens to bloomclient.fun detected in process memory.", "bloomclient.fun");
-                    }
-
-                    if (!foundDragonite && (lowerChunk.find("dragoniteclient.fun") != std::string::npos ||
-                                            lowerChunk.find("api.dragoniteclient.fun") != std::string::npos ||
-                                            lowerChunk.find("dragonite-session:") != std::string::npos ||
-                                            lowerChunk.find("dragoniteclient") != std::string::npos)) {
-                        foundDragonite = true;
-                        Emit("Dragonite Client Connection", Severity::Detect,
-                             "Direct connection endpoints, loader artifacts or authentication tokens to dragoniteclient.fun detected in process memory.", "dragoniteclient.fun");
-                    }
-                }
-            }
-
-            const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-            if (next <= addr) break;
-            addr = next;
-        }
-    }
-
-    // =========================================================================
-    // 2. Kernel Drivers: Generic Vulnerable Driver & Manual Mapped Kernel Driver
-    // =========================================================================
-    if (!cancel.load()) {
-        LPVOID drivers[1024];
-        DWORD cbNeeded = 0;
-        if (EnumDeviceDrivers(drivers, sizeof(drivers), &cbNeeded) && cbNeeded > 0) {
-            const DWORD maxDrivers = static_cast<DWORD>(sizeof(drivers) / sizeof(drivers[0]));
-            const DWORD driverCount = std::min<DWORD>(cbNeeded / sizeof(drivers[0]), maxDrivers);
-            for (DWORD i = 0; i < driverCount && !cancel.load(); ++i) {
-                char baseName[256] = {0};
-                char fileName[MAX_PATH] = {0};
-                if (GetDeviceDriverBaseNameA(drivers[i], baseName, sizeof(baseName))) {
-                    std::string drvName = ToLowerStr(baseName);
-
-                    for (const auto& vuln : kKnownVulnerableDrivers) {
-                        if (drvName == vuln) {
-                            GetDeviceDriverFileNameA(drivers[i], fileName, sizeof(fileName));
-                            Emit("Generic Vulnerable Driver", Severity::Warning,
-                                 "Vulnerable kernel driver '" + drvName + "' is loaded in the system (cataloged in loldrivers.io). "
-                                 "Vulnerable drivers provide arbitrary physical memory r/w primitives commonly exploited for kernel cheat injection.",
-                                 fileName[0] ? fileName : baseName);
-                            break;
-                        }
-                    }
-
-                    // Check for VeraCrypt and OSFMount bypass drivers
-                    if (drvName == "veracrypt.sys") {
-                        Emit("VeraCrypt Bypass Method", Severity::Suspicious,
-                             "VeraCrypt encryption driver is loaded (veracrypt.sys); hidden volume bypass technique indicator.", drvName);
-                    }
-                    if (drvName == "osfmount.sys") {
-                        Emit("OSFMount Bypass Method", Severity::Suspicious,
-                             "OSFMount driver is loaded (osfmount.sys); RAM disk volatile volume bypass technique indicator.", drvName);
-                    }
-                }
-            }
-        }
-    }
-
-    // =========================================================================
-    // 3. Hardware & DMA: Video Fuser & Board Detection
-    // =========================================================================
-    if (!cancel.load()) {
-        // Enumerate display devices for DMA Video Fusers
-        DISPLAY_DEVICEA dd{};
-        dd.cb = sizeof(dd);
-        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
-            std::string devName = ToLowerStr(dd.DeviceString);
-            std::string devId = ToLowerStr(dd.DeviceID);
-
-            if (devName.find("fuser") != std::string::npos || devId.find("fuser") != std::string::npos ||
-                devName.find("captain") != std::string::npos || devId.find("captain") != std::string::npos ||
-                devName.find("leetdma") != std::string::npos || devId.find("leetdma") != std::string::npos ||
-                devName.find("clonemaster") != std::string::npos || devId.find("clonemaster") != std::string::npos) {
-                Emit("DMA Fuser active / Untrusted Fuser vendor", Severity::Detect,
-                     "Video Fuser hardware device detected in display subsystem (" + std::string(dd.DeviceString) + "). "
-                     "Hardware video fusers merge target screen with external DMA overlay visual outputs.", dd.DeviceID);
-                Emit("Fuser Detection", Severity::Detect,
-                     "Hardware DMA video fuser active on display adapter: " + std::string(dd.DeviceString), dd.DeviceID);
-            }
-        }
-
-        // Enumerate COM serial and USB devices for Arduino / Raspberry Pi Pico / Teensy boards
-        HKEY hSerial = nullptr;
-        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &hSerial) == ERROR_SUCCESS) {
-            char valName[256];
-            BYTE valData[256];
-            DWORD valNameLen = sizeof(valName);
-            DWORD valDataLen = sizeof(valData);
-            DWORD index = 0;
-            DWORD type = 0;
-
-            while (RegEnumValueA(hSerial, index++, valName, &valNameLen, nullptr, &type, valData, &valDataLen) == ERROR_SUCCESS) {
-                const size_t portBytes = std::min<size_t>(valDataLen, sizeof(valData));
-                std::string portName(reinterpret_cast<const char*>(valData), portBytes);
-                while (!portName.empty() && portName.back() == '\0') portName.pop_back();
-                std::string subName = ToLowerStr(valName);
-
-                // Explicitly ignore standard motherboard / onboard serial ports (e.g. \Device\Serial0, Serial1)
-                if (subName.find("serial0") != std::string::npos || subName.find("serial1") != std::string::npos) {
-                    valNameLen = sizeof(valName);
-                    valDataLen = sizeof(valData);
-                    continue;
-                }
-
-                // Only flag known microcontroller hardware automation boards
-                if (subName.find("arduino") != std::string::npos ||
-                    subName.find("teensy") != std::string::npos ||
-                    subName.find("pico") != std::string::npos ||
-                    subName.find("digispark") != std::string::npos ||
-                    subName.find("ch340") != std::string::npos ||
-                    subName.find("cp2102") != std::string::npos ||
-                    subName.find("ft232r") != std::string::npos ||
-                    subName.find("kmbox") != std::string::npos ||
-                    subName.find("makki") != std::string::npos ||
-                    subName.find("bspmouse") != std::string::npos) {
-                    Emit("Board Detection", Severity::Warning,
-                         "Active USB Serial COM board attached (" + portName + " -> " + valName + "). "
-                         "Microcontroller boards (Arduino/Teensy/Pico/KMBox) are commonly used for hardware mouse input automation / colorbots.", portName);
-                }
-                valNameLen = sizeof(valName);
-                valDataLen = sizeof(valData);
-            }
-            CloseHandle(hSerial);
-        }
-    }
-
-    // =========================================================================
-    // 4. GUI & Window Integrity: Streamproof, Fake GUI, UI Deleted
-    // =========================================================================
-    if (!cancel.load()) {
-        struct WindowCheckCtx {
-            uint32_t targetPid;
-            decltype(Emit)* emitFn;
-        } ctx{ pid, &Emit };
-
-        EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
+using WindowReviewEmit=std::function<void(const std::string&,Severity,const std::string&,const std::string&)>;
+struct WindowCheckCtx {uint32_t targetPid;WindowReviewEmit* emitFn;};
+__declspec(noinline) BOOL CALLBACK ReviewWindowEvidence(HWND hwnd,LPARAM lParam) {
             auto* pCtx = reinterpret_cast<WindowCheckCtx*>(lParam);
             DWORD winPid = 0;
             GetWindowThreadProcessId(hwnd, &winPid);
@@ -495,9 +318,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         DWORD sz = sizeof(exePath);
                         if (QueryFullProcessImageNameA(hProc, 0, exePath, &sz)) {
                             std::string lowerExe = ToLowerStr(exePath);
-                            if (lowerExe.find("\\windows\\system32\\") == std::string::npos &&
-                                lowerExe.find("\\windows\\systemapps\\") == std::string::npos &&
-                                lowerExe.find("\\program files\\") == std::string::npos) {
+                            if (!HasSubstring(lowerExe, "\\windows\\system32\\") &&
+                                !HasSubstring(lowerExe, "\\windows\\systemapps\\") &&
+                                !HasSubstring(lowerExe, "\\program files\\")) {
                                 (*pCtx->emitFn)("Fake GUI Usage", Severity::Detect,
                                                "Process disguising itself as legitimate system application ('" + std::string(winTitle) +
                                                "') from unauthorized path: " + exePath, exePath);
@@ -525,11 +348,188 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                 }
             }
             return TRUE;
-        }, reinterpret_cast<LPARAM>(&ctx));
+}
+
+static __declspec(noinline) void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+    ROOT_FORENSICS_PHASE(0);
+    ReviewRunningPayloadHosts(summary,cancel);
+    ROOT_FORENSICS_PHASE(1);
+    ReviewRunningProcessTrust(summary,cancel);
+    ROOT_FORENSICS_PHASE(2);
+    std::unordered_map<DWORD,uint64_t> liveStagerEvidence;
+    std::unordered_set<std::string> reportedMessages;
+
+    auto Emit = [&](const std::string& title, Severity sev, const std::string& evidence,
+                    const std::string& file = "", const std::string& fileHash = "") {
+        if (reportedMessages.insert(title + " | " + evidence).second) {
+            Detection d;
+            d.message = title;
+            d.severity = sev;
+            d.hits = 1;
+            d.evidence = evidence;
+            d.sourceFile = file;
+            d.fileHash = fileHash;
+            summary.detections.push_back(std::move(d));
+        }
+    };
+
+    // =========================================================================
+    // 1. Network Authentication Checks: Keyauth Connection & eAuth Connection
+    ROOT_FORENSICS_PHASE(101);
+    // =========================================================================
+    if (process) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        uintptr_t addr = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+        const uintptr_t maxAddr = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+
+        bool foundKeyauth = false;
+        bool foundEauth = false;
+        bool foundBloom = false;
+        bool foundDragonite = false;
+
+        while (addr < maxAddr && !cancel.load() && (!foundKeyauth || !foundEauth || !foundBloom || !foundDragonite)) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+
+            if (mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 && mbi.RegionSize <= 8 * 1024 * 1024) {
+                std::vector<char> buf(std::min<size_t>(mbi.RegionSize, 128 * 1024));
+                SIZE_T br = 0;
+                if (ReadProcessMemory(process, mbi.BaseAddress, buf.data(), buf.size(), &br) && br > 16) {
+                    std::string chunk(buf.data(), br);
+                    std::string lowerChunk = ToLowerStr(chunk);
+
+                    if (!foundKeyauth && (HasSubstring(lowerChunk, "keyauth.cc") ||
+                                          HasSubstring(lowerChunk, "api.keyauth.cc") ||
+                                          HasSubstring(lowerChunk, "keyauth.win"))) {
+                        foundKeyauth = true;
+                        Emit("Keyauth Connection", Severity::Warning,
+                             "Direct connection endpoints or authentication tokens to keyauth.cc detected in process memory.", "keyauth.cc");
+                    }
+
+                    if (!foundEauth && (HasSubstring(lowerChunk, "eauth.us.to") ||
+                                        HasSubstring(lowerChunk, "api.eauth.us.to") ||
+                                        HasSubstring(lowerChunk, "eauth.cc"))) {
+                        foundEauth = true;
+                        Emit("eAuth Connection", Severity::Warning,
+                             "Direct connection endpoints or authentication tokens to eauth.us.to detected in process memory.", "eauth.us.to");
+                    }
+
+                    if (!foundBloom && (HasSubstring(lowerChunk, "bloomclient.fun") ||
+                                        HasSubstring(lowerChunk, "api.bloomclient.fun") ||
+                                        HasSubstring(lowerChunk, "/api/loader/artifact") ||
+                                        HasSubstring(lowerChunk, "/api/loader/validate") ||
+                                        HasSubstring(lowerChunk, "bloom-session:"))) {
+                        foundBloom = true;
+                        Emit("Bloom Client Connection", Severity::Detect,
+                             "Direct connection endpoints, loader artifacts or authentication tokens to bloomclient.fun detected in process memory.", "bloomclient.fun");
+                    }
+
+                    if (!foundDragonite && (HasSubstring(lowerChunk, "dragoniteclient.fun") ||
+                                            HasSubstring(lowerChunk, "api.dragoniteclient.fun") ||
+                                            HasSubstring(lowerChunk, "dragonite-session:") ||
+                                            HasSubstring(lowerChunk, "dragoniteclient"))) {
+                        foundDragonite = true;
+                        Emit("Dragonite Client Connection", Severity::Detect,
+                             "Direct connection endpoints, loader artifacts or authentication tokens to dragoniteclient.fun detected in process memory.", "dragoniteclient.fun");
+                    }
+                }
+            }
+
+            const uintptr_t next = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            if (next <= addr) break;
+            addr = next;
+        }
+    }
+
+    // =========================================================================
+    // 2. Read-only loaded/installed driver identity and signature review
+    ROOT_FORENSICS_PHASE(102);
+    // =========================================================================
+    if(!cancel.load())ReviewSystemDrivers(summary,cancel);
+
+    // =========================================================================
+    // 3. Hardware & DMA: Video Fuser & Board Detection
+    ROOT_FORENSICS_PHASE(103);
+    // =========================================================================
+    if (!cancel.load()) {
+        // Enumerate display devices for DMA Video Fusers
+        DISPLAY_DEVICEA dd{};
+        dd.cb = sizeof(dd);
+        for (DWORD i = 0; EnumDisplayDevicesA(nullptr, i, &dd, 0); ++i) {
+            std::string devName = ToLowerStr(dd.DeviceString);
+            std::string devId = ToLowerStr(dd.DeviceID);
+
+            if (HasSubstring(devName, "fuser") || HasSubstring(devId, "fuser") ||
+                HasSubstring(devName, "captain") || HasSubstring(devId, "captain") ||
+                HasSubstring(devName, "leetdma") || HasSubstring(devId, "leetdma") ||
+                HasSubstring(devName, "clonemaster") || HasSubstring(devId, "clonemaster")) {
+                Emit("DMA Fuser active / Untrusted Fuser vendor", Severity::Detect,
+                     "Video Fuser hardware device detected in display subsystem (" + std::string(dd.DeviceString) + "). "
+                     "Hardware video fusers merge target screen with external DMA overlay visual outputs.", dd.DeviceID);
+                Emit("Fuser Detection", Severity::Detect,
+                     "Hardware DMA video fuser active on display adapter: " + std::string(dd.DeviceString), dd.DeviceID);
+            }
+        }
+
+        // Enumerate COM serial and USB devices for Arduino / Raspberry Pi Pico / Teensy boards
+        HKEY hSerial = nullptr;
+        if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "HARDWARE\\DEVICEMAP\\SERIALCOMM", 0, KEY_READ, &hSerial) == ERROR_SUCCESS) {
+            char valName[256];
+            BYTE valData[256];
+            DWORD valNameLen = sizeof(valName);
+            DWORD valDataLen = sizeof(valData);
+            DWORD index = 0;
+            DWORD type = 0;
+
+            while (RegEnumValueA(hSerial, index++, valName, &valNameLen, nullptr, &type, valData, &valDataLen) == ERROR_SUCCESS) {
+                const size_t portBytes = std::min<size_t>(valDataLen, sizeof(valData));
+                std::string portName(reinterpret_cast<const char*>(valData), portBytes);
+                while (!portName.empty() && portName.back() == '\0') portName.pop_back();
+                std::string subName = ToLowerStr(valName);
+
+                // Explicitly ignore standard motherboard / onboard serial ports (e.g. \Device\Serial0, Serial1)
+                if (HasSubstring(subName, "serial0") || HasSubstring(subName, "serial1")) {
+                    valNameLen = sizeof(valName);
+                    valDataLen = sizeof(valData);
+                    continue;
+                }
+
+                // Only flag known microcontroller hardware automation boards
+                if (HasSubstring(subName, "arduino") ||
+                    HasSubstring(subName, "teensy") ||
+                    HasSubstring(subName, "pico") ||
+                    HasSubstring(subName, "digispark") ||
+                    HasSubstring(subName, "ch340") ||
+                    HasSubstring(subName, "cp2102") ||
+                    HasSubstring(subName, "ft232r") ||
+                    HasSubstring(subName, "kmbox") ||
+                    HasSubstring(subName, "makki") ||
+                    HasSubstring(subName, "bspmouse")) {
+                    Emit("Board Detection", Severity::Warning,
+                         "Active USB Serial COM board attached (" + portName + " -> " + valName + "). "
+                         "Microcontroller boards (Arduino/Teensy/Pico/KMBox) are commonly used for hardware mouse input automation / colorbots.", portName);
+                }
+                valNameLen = sizeof(valName);
+                valDataLen = sizeof(valData);
+            }
+            CloseHandle(hSerial);
+        }
+    }
+
+    // =========================================================================
+    // 4. GUI & Window Integrity: Streamproof, Fake GUI, UI Deleted
+    ROOT_FORENSICS_PHASE(104);
+    // =========================================================================
+    if (!cancel.load()) {
+        WindowReviewEmit forward=[&](const std::string& title,Severity severity,const std::string& evidence,const std::string& file){Emit(title,severity,evidence,file);};
+        WindowCheckCtx ctx{pid,&forward};
+        EnumWindows(ReviewWindowEvidence, reinterpret_cast<LPARAM>(&ctx));
     }
 
     // =========================================================================
     // 5. Anti-Forensics & Screenshare Bypass Detections
+    ROOT_FORENSICS_PHASE(105);
     // =========================================================================
     if (!cancel.load()) {
         // A. Bypass Method (Prefetch Deletion)
@@ -553,9 +553,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                     if (pfCount >= 20) break;
                 }
                 if (!iterEc && pfCount > 0 && pfCount < 5) {
-                    Emit("Bypass Method (Prefetch Deletion)", Severity::Suspicious,
-                         "Prefetch directory holds only " + std::to_string(pfCount) +
-                         " .pf artifacts. Wiping Windows Prefetch before a screenshare is a typical anti-forensic maneuver.", "C:\\Windows\\Prefetch");
+                    RecordContextObservation(summary,"Sparse Prefetch inventory: " + std::to_string(pfCount) + " artifacts. Windows configuration, retention, maintenance or a recent install can explain this; count alone does not establish deletion");
                 }
             }
         }
@@ -609,7 +607,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         std::string lowerPath = ToLowerStr(pathStr);
 
                         // Strip device path prefix (\Device\HarddiskVolumeX\)
-                        if (lowerPath.find("\\device\\harddiskvolume") != std::string::npos) {
+                        if (HasSubstring(lowerPath, "\\device\\harddiskvolume")) {
                             auto slash = lowerPath.find('\\', 23);
                             if (slash != std::string::npos) {
                                 pathStr = "C:" + pathStr.substr(slash);
@@ -619,9 +617,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
                         // Check for deleted executables in temp / appdata / downloads
                         if (lowerPath.ends_with(".exe") &&
-                            (lowerPath.find("\\temp\\") != std::string::npos ||
-                             lowerPath.find("\\appdata\\") != std::string::npos ||
-                             lowerPath.find("\\downloads\\") != std::string::npos)) {
+                            (HasSubstring(lowerPath, "\\temp\\") ||
+                             HasSubstring(lowerPath, "\\appdata\\") ||
+                             HasSubstring(lowerPath, "\\downloads\\"))) {
                             
                             DWORD attr = GetFileAttributesA(pathStr.c_str());
                             if (attr == INVALID_FILE_ATTRIBUTES && GetLastError() == ERROR_FILE_NOT_FOUND) {
@@ -631,15 +629,15 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         }
 
                         // Check for LOLBin execution logged in BAM from user directories
-                        if ((lowerPath.find("msbuild.exe") != std::string::npos ||
-                             lowerPath.find("installutil.exe") != std::string::npos ||
-                             lowerPath.find("regsvcs.exe") != std::string::npos ||
-                             lowerPath.find("regasm.exe") != std::string::npos ||
-                             lowerPath.find("mshta.exe") != std::string::npos) &&
-                            (lowerPath.find("\\temp\\") != std::string::npos ||
-                             lowerPath.find("\\appdata\\") != std::string::npos ||
-                             lowerPath.find("\\downloads\\") != std::string::npos ||
-                             lowerPath.find("\\users\\") != std::string::npos)) {
+                        if ((HasSubstring(lowerPath, "msbuild.exe") ||
+                             HasSubstring(lowerPath, "installutil.exe") ||
+                             HasSubstring(lowerPath, "regsvcs.exe") ||
+                             HasSubstring(lowerPath, "regasm.exe") ||
+                             HasSubstring(lowerPath, "mshta.exe")) &&
+                            (HasSubstring(lowerPath, "\\temp\\") ||
+                             HasSubstring(lowerPath, "\\appdata\\") ||
+                             HasSubstring(lowerPath, "\\downloads\\") ||
+                             HasSubstring(lowerPath, "\\users\\"))) {
                             RecordContextObservation(summary,"Windows BAM records execution of "+pathStr+
                                 "; this historical executable record is not correlated with the selected Java process");
                         }
@@ -684,6 +682,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
     // =========================================================================
     // 6. Boot Integrity Suite (TYPE V - EFI / Rootkit / Hypervisor)
+    ROOT_FORENSICS_PHASE(106);
     // =========================================================================
     if (!cancel.load()) {
         // A. Boot Configuration Mismatch [TYPE V]: Testsigning, NoIntegrityChecks
@@ -726,8 +725,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             std::string hvStr = ToLowerStr(hvVendor);
 
             // If hypervisor vendor is not standard Microsoft Hyper-V ("microsoft hv") or VMware / VirtualBox
-            if (hvStr.find("microsoft") == std::string::npos && hvStr.find("vmware") == std::string::npos &&
-                hvStr.find("vbox") == std::string::npos && hvStr.find("kvm") == std::string::npos) {
+            if (!HasSubstring(hvStr, "microsoft") && !HasSubstring(hvStr, "vmware") &&
+                !HasSubstring(hvStr, "vbox") && !HasSubstring(hvStr, "kvm")) {
                 Emit("Boot Hardware Discrepancy [TYPE V]", Severity::Detect,
                      "Unrecognized hardware hypervisor vendor ('" + std::string(hvVendor) + "') active in boot chain (custom Type-1/Type-2 hypervisor cheat container).", hvVendor);
                 Emit("Boot Sequence Discrepancy [TYPE V]", Severity::Detect,
@@ -740,6 +739,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
     // =========================================================================
     // 7. Signed Binary Proxy Execution (Active LOLBin Processes)
+    ROOT_FORENSICS_PHASE(107);
     // =========================================================================
     if (!cancel.load()) {
         // QueryFullProcessImageName gives only the executable path. For an
@@ -781,6 +781,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             if (!ReadProcessMemory(process, commandLine.Buffer, wide.data(), commandLine.Length, &read) || read != commandLine.Length) return {};
             return Utf8(wide.data(), wide.size());
         };
+        ROOT_FORENSICS_PHASE(701);
         std::vector<DWORD> msbuildPids;
         size_t msbuildProjectReviews=0;
         std::vector<DWORD> candidateStagerPids;
@@ -818,17 +819,17 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         }
                         const std::string lowerCommandLine = ToLowerStr(commandLine);
                         const bool nodeReuseServer = procName == "msbuild.exe" &&
-                            (lowerCommandLine.find("/nodemode:1") != std::string::npos ||
-                             lowerCommandLine.find("/nodemode 1") != std::string::npos ||
-                             lowerCommandLine.find("/nodereuse:true") != std::string::npos ||
-                             lowerCommandLine.find("/nodereuse true") != std::string::npos);
+                            (HasSubstring(lowerCommandLine, "/nodemode:1") ||
+                             HasSubstring(lowerCommandLine, "/nodemode 1") ||
+                             HasSubstring(lowerCommandLine, "/nodereuse:true") ||
+                             HasSubstring(lowerCommandLine, "/nodereuse true"));
                         if (procName == "msbuild.exe") {
                             msbuildPids.push_back(pe.th32ProcessID);
                             candidateStagerPids.push_back(pe.th32ProcessID);
                         }
                         const bool frameworkMsbuild = procName == "msbuild.exe" &&
-                            (lowerFullPath.find("\\microsoft.net\\framework\\") != std::string::npos ||
-                             lowerFullPath.find("\\microsoft.net\\framework64\\") != std::string::npos);
+                            (HasSubstring(lowerFullPath, "\\microsoft.net\\framework\\") ||
+                             HasSubstring(lowerFullPath, "\\microsoft.net\\framework64\\"));
                         if (frameworkMsbuild && !nodeReuseServer) {
                             RecordContextObservation(summary, "Active .NET Framework MSBuild process: " + fullPath +
                                 (commandLine.empty() ? std::string{} : ". Command line: " + commandLine));
@@ -844,6 +845,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             CloseHandle(pSnap);
         }
 
+        ROOT_FORENSICS_PHASE(702);
         // The artifact server/injector can remain a separate process and may
         // never expose its path through the selected javaw connection. Scan
         // process image paths directly for the exact ElypPvP chain markers.
@@ -864,11 +866,11 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         const std::string commandLine = queryProcessCommandLine(chainProcess);
                         CloseHandle(chainProcess);
                         const std::string lowerChain = ToLowerStr(imagePath + " " + commandLine);
-                        const bool chainMarker = lowerChain.find("artifact_server") != std::string::npos ||
-                                                 lowerChain.find("elypvpclient") != std::string::npos ||
-                                                 lowerChain.find("nativeinjector") != std::string::npos ||
-                                                 lowerChain.find("notifyicongeneratedaumid") != std::string::npos ||
-                                                 lowerChain.find("cs-injector") != std::string::npos;
+                        const bool chainMarker = HasSubstring(lowerChain, "artifact_server") ||
+                                                 HasSubstring(lowerChain, "elypvpclient") ||
+                                                 HasSubstring(lowerChain, "nativeinjector") ||
+                                                 HasSubstring(lowerChain, "notifyicongeneratedaumid") ||
+                                                 HasSubstring(lowerChain, "cs-injector");
                         if (chainMarker) {
                             candidateStagerPids.push_back(chain.th32ProcessID);
                             Emit("ElypPvP artifact server / injector process", Severity::Detect,
@@ -883,6 +885,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             }
         }
 
+        ROOT_FORENSICS_PHASE(703);
         // Inspect loopback listeners system-wide. A builder can expose an
         // artifact endpoint without ever opening a socket from javaw, so a
         // Java-only peer correlation would miss the server entirely.
@@ -936,11 +939,11 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                             CloseHandle(listener);
                             const std::string lowerListener = ToLowerStr(listenerPath + " " + listenerCommand);
                             const unsigned short port = swapPort(row.localPort);
-                            const bool markerListener = lowerListener.find("msbuild.exe") != std::string::npos ||
-                                                         lowerListener.find("artifact_server") != std::string::npos ||
-                                                         lowerListener.find("elypvpclient") != std::string::npos ||
-                                                         lowerListener.find("nativeinjector") != std::string::npos ||
-                                                         lowerListener.find("notifyicongenerated") != std::string::npos;
+                            const bool markerListener = HasSubstring(lowerListener, "msbuild.exe") ||
+                                                         HasSubstring(lowerListener, "artifact_server") ||
+                                                         HasSubstring(lowerListener, "elypvpclient") ||
+                                                         HasSubstring(lowerListener, "nativeinjector") ||
+                                                         HasSubstring(lowerListener, "notifyicongenerated");
                             if (port == 27311 || markerListener) {
                                 candidateStagerPids.push_back(row.pid);
                                 RecordContextObservation(summary,
@@ -987,6 +990,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             if (ipHelper) FreeLibrary(ipHelper);
         }
 
+        ROOT_FORENSICS_PHASE(704);
         // Read a bounded slice of candidate builder memory. Some loaders keep
         // the XML, PNG name, and localhost protocol only in the builder and
         // never copy those strings into javaw.
@@ -1059,6 +1063,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             }
         }
 
+        ROOT_FORENSICS_PHASE(705);
         // Correlate MSBuild with the process it created. This survives the
         // Win+R command being gone from the shell history and gives the report
         // a concrete child artifact to review.
@@ -1079,9 +1084,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                             CloseHandle(childProcess);
                         }
                         const std::string childLower = ToLowerStr(childPath.empty() ? childName : childPath);
-                        const bool generatedArtifact = childLower.find("elypvp") != std::string::npos ||
-                            childLower.find("gen_jar") != std::string::npos || childLower.find("make_dll") != std::string::npos ||
-                            childLower.find("notifyicongenerated") != std::string::npos || childLower.ends_with(".dll") ||
+                        const bool generatedArtifact = HasSubstring(childLower, "elypvp") ||
+                            HasSubstring(childLower, "gen_jar") || HasSubstring(childLower, "make_dll") ||
+                            HasSubstring(childLower, "notifyicongenerated") || childLower.ends_with(".dll") ||
                             childLower.ends_with(".png");
                         if (generatedArtifact) {
                             HANDLE commandProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, child.th32ProcessID);
@@ -1100,6 +1105,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             }
         }
 
+        ROOT_FORENSICS_PHASE(706);
         // Look for files left by a short-lived localhost/MSBuild stager. The
         // scan is bounded and marker-based so ordinary AppData assets are not
         // promoted to findings merely because they are recent.
@@ -1145,6 +1151,18 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
             // long before a scan.  A stale downloader must not become a
             // finding just because its filename contains an old marker.
             const auto executableLookback = std::chrono::minutes(5);
+            detail::FileWalkPolicy filePolicy;
+            filePolicy.excludedNames={"root.exe","pbs.exe"};filePolicy.excludedPrefixes={"root (","pbs ("};
+            filePolicy.excludedPathParts={"inetcache","cryptneturlcache","webcache","system certificates","microsoft\\windows","\\cache\\","/cache/","google\\chrome","bravesoftware","mozilla\\firefox"};
+            filePolicy.extensions={".png",".dll",".jar",".xml",".csproj",".proj",".targets",".exe",".txt",".log",".dat",".bin",".tmp",".java",".cs",".cpp"};
+            filePolicy.ageOverrideAll={"elypvpclient"};
+            filePolicy.ageOverrideAny={"artifact_server","nativeinjector.cs","cs-injector","dll_source\\bypass.cs","dll_source/bypass.cs","modernvisualsgui.java","notifyicongeneratedaumid"};
+            filePolicy.alternateAgeExtension=".exe";filePolicy.now=now;
+            filePolicy.age=std::chrono::duration_cast<std::filesystem::file_time_type::duration>(artifactLookback);
+            filePolicy.alternateAge=std::chrono::duration_cast<std::filesystem::file_time_type::duration>(executableLookback);
+#ifdef ROOT_PRIVATE_FORENSICS_TRACE
+            filePolicy.progress=+[](size_t count){NativeForensicsTrace(800000u+static_cast<unsigned>(count>>10));};
+#endif
             size_t visited = 0, reported = 0;
             size_t containerChecks = 0;
             auto readRecentContainer = [&](const std::filesystem::path& file, std::vector<BYTE>& bytes) {
@@ -1183,54 +1201,53 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                 if (embeddedZip) return std::pair<bool, std::string>{true, "embedded ZIP/JAR payload"};
                 return std::pair<bool, std::string>{false, {}};
             };
+            ROOT_FORENSICS_PHASE(707);
             for (const auto& root : roots) {
                 if (cancel.load() || reported >= 32) break;
                 std::error_code ec;
                 if (!std::filesystem::exists(root, ec)) continue;
-                std::filesystem::recursive_directory_iterator it(root,
-                    std::filesystem::directory_options::skip_permission_denied, ec), end;
-                for (; it != end && !cancel.load() && visited < 250000 && reported < 32; it.increment(ec), ++visited) {
-                    if (ec || !it->is_regular_file(ec)) continue;
-                    const auto path = it->path();
-                    const auto lowerName = ToLowerStr(path.filename().string());
+                detail::NativeFileWalk walk(root);detail::FileWalkCandidate candidate;
+                while(walk.Next(filePolicy,cancel,visited,250000,reported,32,candidate)) {
+                    const auto& path=candidate.path;
+                    const auto& lowerName=candidate.lowerName;
                     const bool isScannerCopy = lowerName == "root.exe" || lowerName.starts_with("root (") ||
                                                lowerName == "pbs.exe" || lowerName.starts_with("pbs (");
                     if (isScannerCopy) continue;
-                    const bool markerName = lowerName.find("elypvp") != std::string::npos ||
-                        lowerName.find("wazovski") != std::string::npos || lowerName.find("bypass_ez") != std::string::npos ||
-                        lowerName.find("gen_jar") != std::string::npos || lowerName.find("make_dll") != std::string::npos ||
-                        lowerName.find("notifyicongenerated") != std::string::npos || lowerName.find("client.proxy") != std::string::npos;
-                    const bool injectorPathName = lowerName.find("artifact_server") != std::string::npos ||
-                                                  lowerName.find("nativeinjector") != std::string::npos ||
-                                                  lowerName.find("dll_source") != std::string::npos;
+                    const bool markerName = HasSubstring(lowerName, "elypvp") ||
+                        HasSubstring(lowerName, "wazovski") || HasSubstring(lowerName, "bypass_ez") ||
+                        HasSubstring(lowerName, "gen_jar") || HasSubstring(lowerName, "make_dll") ||
+                        HasSubstring(lowerName, "notifyicongenerated") || HasSubstring(lowerName, "client.proxy");
+                    const bool injectorPathName = HasSubstring(lowerName, "artifact_server") ||
+                                                  HasSubstring(lowerName, "nativeinjector") ||
+                                                  HasSubstring(lowerName, "dll_source");
                     const bool effectiveMarkerName = markerName || injectorPathName;
-                    const auto lowerPath = ToLowerStr(path.string());
+                    const auto& lowerPath = candidate.lowerPath;
                     // Skip browser, internet, and Windows HTTP cache directories
-                    if (lowerPath.find("inetcache") != std::string::npos ||
-                        lowerPath.find("cryptneturlcache") != std::string::npos ||
-                        lowerPath.find("webcache") != std::string::npos ||
-                        lowerPath.find("system certificates") != std::string::npos ||
-                        lowerPath.find("microsoft\\windows") != std::string::npos ||
-                        lowerPath.find("\\cache\\") != std::string::npos ||
-                        lowerPath.find("/cache/") != std::string::npos ||
-                        lowerPath.find("google\\chrome") != std::string::npos ||
-                        lowerPath.find("bravesoftware") != std::string::npos ||
-                        lowerPath.find("mozilla\\firefox") != std::string::npos) {
+                    if (HasSubstring(lowerPath, "inetcache") ||
+                        HasSubstring(lowerPath, "cryptneturlcache") ||
+                        HasSubstring(lowerPath, "webcache") ||
+                        HasSubstring(lowerPath, "system certificates") ||
+                        HasSubstring(lowerPath, "microsoft\\windows") ||
+                        HasSubstring(lowerPath, "\\cache\\") ||
+                        HasSubstring(lowerPath, "/cache/") ||
+                        HasSubstring(lowerPath, "google\\chrome") ||
+                        HasSubstring(lowerPath, "bravesoftware") ||
+                        HasSubstring(lowerPath, "mozilla\\firefox")) {
                         continue;
                     }
-                    const bool sourceTreeMarker = lowerPath.find("elypvpclient") != std::string::npos &&
-                        (lowerPath.find("artifact_server") != std::string::npos ||
-                         lowerPath.find("nativeinjector.cs") != std::string::npos ||
-                         lowerPath.find("cs-injector") != std::string::npos ||
-                         lowerPath.find("dll_source\\bypass.cs") != std::string::npos ||
-                         lowerPath.find("dll_source/bypass.cs") != std::string::npos ||
-                         lowerPath.find("modernvisualsgui.java") != std::string::npos ||
-                         lowerPath.find("notifyicongeneratedaumid") != std::string::npos);
-                    const auto ext = ToLowerStr(path.extension().string());
+                    const bool sourceTreeMarker = HasSubstring(lowerPath, "elypvpclient") &&
+                        (HasSubstring(lowerPath, "artifact_server") ||
+                         HasSubstring(lowerPath, "nativeinjector.cs") ||
+                         HasSubstring(lowerPath, "cs-injector") ||
+                         HasSubstring(lowerPath, "dll_source\\bypass.cs") ||
+                         HasSubstring(lowerPath, "dll_source/bypass.cs") ||
+                         HasSubstring(lowerPath, "modernvisualsgui.java") ||
+                         HasSubstring(lowerPath, "notifyicongeneratedaumid"));
+                    const auto& ext = candidate.extension;
                     if (ext != ".png" && ext != ".dll" && ext != ".jar" && ext != ".xml" && ext != ".csproj" && ext != ".proj" && ext != ".targets" && ext != ".exe" && ext != ".txt" && ext != ".log" && ext != ".dat" && ext != ".bin" && ext != ".tmp" && ext != ".java" && ext != ".cs" && ext != ".cpp") continue;
-                    const auto modified = it->last_write_time(ec);
+                    const auto modified = candidate.modified;
                     const auto lookback = ext == ".exe" ? executableLookback : artifactLookback;
-                    if (!sourceTreeMarker && (ec || modified < now - lookback)) continue;
+                    if (!sourceTreeMarker && (candidate.timeError || modified < now - lookback)) continue;
                     if (sourceTreeMarker) {
                         Emit("ElypPvP source/injector tree marker", Severity::Detect,
                              "Path under an ElypPvPClient tree matches a known injector/server artifact: " + path.string() +
@@ -1266,20 +1283,20 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                         ". Includes embedded-base64 and downloaded variants; filenames, HTTP port and PNG assets are not required. Static source may contain unused/test code; execution and target attribution remain unverified");
                                 }
                                 const std::string lowerXml = ToLowerStr(xml);
-                                const bool inlineTask = lowerXml.find("codetaskfactory") != std::string::npos ||
-                                                         lowerXml.find("taskfactory") != std::string::npos ||
-                                                         lowerXml.find("<usingtask") != std::string::npos;
-                                const bool memoryApi = lowerXml.find("virtualalloc") != std::string::npos ||
-                                                       lowerXml.find("writeprocessmemory") != std::string::npos ||
-                                                       lowerXml.find("createremotethread") != std::string::npos ||
-                                                       lowerXml.find("loadlibrary") != std::string::npos;
-                                const bool stagerMarker = lowerXml.find("elypvp") != std::string::npos ||
-                                                          lowerXml.find("wazovski") != std::string::npos ||
-                                                          lowerXml.find("bypass ez") != std::string::npos ||
-                                                          lowerXml.find("127.0.0.1:27311") != std::string::npos ||
-                                                          lowerXml.find("notifyicongenerated") != std::string::npos ||
-                                                          lowerXml.find("make_dll_png") != std::string::npos ||
-                                                          lowerXml.find("client.proxy") != std::string::npos;
+                                const bool inlineTask = HasSubstring(lowerXml, "codetaskfactory") ||
+                                                         HasSubstring(lowerXml, "taskfactory") ||
+                                                         HasSubstring(lowerXml, "<usingtask");
+                                const bool memoryApi = HasSubstring(lowerXml, "virtualalloc") ||
+                                                       HasSubstring(lowerXml, "writeprocessmemory") ||
+                                                       HasSubstring(lowerXml, "createremotethread") ||
+                                                       HasSubstring(lowerXml, "loadlibrary");
+                                const bool stagerMarker = HasSubstring(lowerXml, "elypvp") ||
+                                                          HasSubstring(lowerXml, "wazovski") ||
+                                                          HasSubstring(lowerXml, "bypass ez") ||
+                                                          HasSubstring(lowerXml, "127.0.0.1:27311") ||
+                                                          HasSubstring(lowerXml, "notifyicongenerated") ||
+                                                          HasSubstring(lowerXml, "make_dll_png") ||
+                                                          HasSubstring(lowerXml, "client.proxy");
                                 if ((inlineTask && memoryApi) || (inlineTask && stagerMarker) || (memoryApi && stagerMarker)) {
                                     RecordContextObservation(summary,"XML text contains build-task/API/stager terms: "+path.string()+
                                         ". Documentation can contain these terms; text matches do not establish an executable project, execution or a link to Java");
@@ -1300,12 +1317,12 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                 std::string log((std::istreambuf_iterator<char>(logInput)), std::istreambuf_iterator<char>());
                                 const std::string lowerLog = ToLowerStr(log);
                                 int logMarkerGroups = 0;
-                                if (lowerLog.find("msbuild") != std::string::npos || lowerLog.find("microsoft.net\\framework") != std::string::npos) ++logMarkerGroups;
-                                if (lowerLog.find("127.0.0.1") != std::string::npos || lowerLog.find("localhost") != std::string::npos) ++logMarkerGroups;
-                                if (lowerLog.find("elypvp") != std::string::npos || lowerLog.find("wazovski") != std::string::npos || lowerLog.find("bypass ez") != std::string::npos) ++logMarkerGroups;
-                                if (lowerLog.find("notifyicongenerated") != std::string::npos || lowerLog.find("make_dll") != std::string::npos || lowerLog.find("gen_jar") != std::string::npos || lowerLog.find("loading module") != std::string::npos) ++logMarkerGroups;
+                                if (HasSubstring(lowerLog, "msbuild") || HasSubstring(lowerLog, "microsoft.net\\framework")) ++logMarkerGroups;
+                                if (HasSubstring(lowerLog, "127.0.0.1") || HasSubstring(lowerLog, "localhost")) ++logMarkerGroups;
+                                if (HasSubstring(lowerLog, "elypvp") || HasSubstring(lowerLog, "wazovski") || HasSubstring(lowerLog, "bypass ez")) ++logMarkerGroups;
+                                if (HasSubstring(lowerLog, "notifyicongenerated") || HasSubstring(lowerLog, "make_dll") || HasSubstring(lowerLog, "gen_jar") || HasSubstring(lowerLog, "loading module")) ++logMarkerGroups;
                                 if (logMarkerGroups >= 2) {
-                                    Emit(lowerLog.find("wazovski") != std::string::npos || lowerLog.find("bypass ez") != std::string::npos
+                                    Emit(HasSubstring(lowerLog, "wazovski") || HasSubstring(lowerLog, "bypass ez")
                                              ? "Wazovski bypass ez .NET stager log (review)"
                                              : ".NET localhost/MSBuild stager log (review)", Severity::Suspicious,
                                          "Recent temporary log '" + path.string() + "' contains " + std::to_string(logMarkerGroups) +
@@ -1324,7 +1341,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         ++containerChecks;
                         std::vector<BYTE> payloadBytes;
                         if (readRecentContainer(path, payloadBytes)) {
+                            ROOT_FORENSICS_PHASE(7071);
                             const auto payload = hasEmbeddedPayload(payloadBytes, ext == ".png");
+                            ROOT_FORENSICS_PHASE(7072);
                             if (payload.first) {
                                 Emit("Embedded payload container (review)",Severity::Suspicious,
                                      "Recent file '" + path.string() + "' contains an " + payload.second +
@@ -1347,6 +1366,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
     // =========================================================================
     // 8. Background Activity Moderator (BAM) Execution Forensics
+    ROOT_FORENSICS_PHASE(108);
     // =========================================================================
     if (!cancel.load()) {
         std::vector<std::pair<std::wstring, std::wstring>> deviceToDrive;
@@ -1458,18 +1478,18 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                 }
 
                                 // Ignore legitimate administrative / task manager / diagnostic tools
-                                if (lowerPath.find("processhacker") != std::string::npos ||
-                                    lowerPath.find("process hacker") != std::string::npos ||
-                                    lowerPath.find("systeminformer") != std::string::npos ||
-                                    lowerPath.find("system informer") != std::string::npos ||
-                                    lowerPath.find("procexp") != std::string::npos) {
+                                if (HasSubstring(lowerPath, "processhacker") ||
+                                    HasSubstring(lowerPath, "process hacker") ||
+                                    HasSubstring(lowerPath, "systeminformer") ||
+                                    HasSubstring(lowerPath, "system informer") ||
+                                    HasSubstring(lowerPath, "procexp")) {
                                     continue;
                                 }
 
                                 const bool isFrameworkMsbuildHistory =
                                     lowerPath.ends_with("\\msbuild.exe") &&
-                                    (lowerPath.find("\\microsoft.net\\framework\\") != std::string::npos ||
-                                     lowerPath.find("\\microsoft.net\\framework64\\") != std::string::npos);
+                                    (HasSubstring(lowerPath, "\\microsoft.net\\framework\\") ||
+                                     HasSubstring(lowerPath, "\\microsoft.net\\framework64\\"));
                                 if (isFrameworkMsbuildHistory && ageSeconds <= 7 * 86400) {
                                     Emit("BAM .NET MSBuild execution (review)", Severity::Suspicious,
                                          std::string("Windows BAM records a recent .NET Framework MSBuild.exe execution at ") + timeBuf +
@@ -1494,9 +1514,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                     }
                                 }
 
-                                bool isTempDir = (lowerPath.find("\\temp\\") != std::string::npos ||
-                                                  lowerPath.find("\\appdata\\local\\temp") != std::string::npos ||
-                                                  lowerPath.find("\\downloads\\") != std::string::npos);
+                                bool isTempDir = (HasSubstring(lowerPath, "\\temp\\") ||
+                                                  HasSubstring(lowerPath, "\\appdata\\local\\temp") ||
+                                                  HasSubstring(lowerPath, "\\downloads\\"));
 
                                 // BAM retains history for days.  A filename-only
                                 // match from an old artifact downloader is not
@@ -1541,52 +1561,38 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
     }
 
     // =========================================================================
-    // 9. Bloom Client Host Forensics (Registry Config, Identity File, Runtime)
+    // 9. Historical host locations: presence alone does not identify a client.
+    ROOT_FORENSICS_PHASE(109);
     // =========================================================================
     if (!cancel.load()) {
-        // A. Registry Persistence: HKCU\Software\Classes\CLSID\{7C5A2E81-4D3F-47B8-9A1C-6E3D8F2B0A54}
-        HKEY hBloomClsid = nullptr;
-        if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\Classes\\CLSID\\{7C5A2E81-4D3F-47B8-9A1C-6E3D8F2B0A54}", 0, KEY_READ, &hBloomClsid) == ERROR_SUCCESS) {
-            BYTE valData[256];
-            DWORD dataLen = sizeof(valData);
-            DWORD type = 0;
-            bool hasData = (RegGetValueA(hBloomClsid, "Config", "Data", RRF_RT_ANY, &type, valData, &dataLen) == ERROR_SUCCESS && dataLen > 0);
-            
-            std::string evidence = "Bloom cheat client loader session key detected in registry: HKCU\\Software\\Classes\\CLSID\\{7C5A2E81-4D3F-47B8-9A1C-6E3D8F2B0A54}";
-            if (hasData) {
-                evidence += "\\Config (contains active DPAPI-encrypted Bloom loader session token).";
-            } else {
-                evidence += " (persistent loader registration artifact).";
-            }
-            Emit("Bloom Client Registry Persistence", Severity::Detect, evidence,
-                 "HKCU\\Software\\Classes\\CLSID\\{7C5A2E81-4D3F-47B8-9A1C-6E3D8F2B0A54}");
-            RegCloseKey(hBloomClsid);
+        auto context = [&](const std::string& title, const std::string& source) {
+            Detection d; d.message=title; d.hits=1; d.sourceFile=source;
+            d.evidence="Only the existence of this historical location was observed. Its owner, contents, purpose, execution and relationship to Minecraft were not verified. No authentication material was read or decrypted. This is not evidence of a cheat or injection.";
+            RecordNonVerdictObservation(summary,std::move(d));
+        };
+        HKEY key=nullptr;
+        constexpr auto registry="Software\\Classes\\CLSID\\{7C5A2E81-4D3F-47B8-9A1C-6E3D8F2B0A54}";
+        if(RegOpenKeyExA(HKEY_CURRENT_USER,registry,0,KEY_READ,&key)==ERROR_SUCCESS){
+            context("Historical registry location present (context)",std::string("HKCU\\")+registry);
+            RegCloseKey(key);
         }
-
-        // B. Identity File: %LOCALAPPDATA%\real\installation.dat
-        char localAppData[MAX_PATH] = {0};
-        if (GetEnvironmentVariableA("LOCALAPPDATA", localAppData, sizeof(localAppData)) > 0) {
-            std::string realInstallDat = std::string(localAppData) + "\\real\\installation.dat";
-            DWORD installAttr = GetFileAttributesA(realInstallDat.c_str());
-            if (installAttr != INVALID_FILE_ATTRIBUTES) {
-                Emit("Bloom Client Installation Artifact", Severity::Detect,
-                     "Bloom cheat client device authentication file detected: " + realInstallDat +
-                     " (stores DPAPI-encrypted ECDSA private key and device ID).", realInstallDat);
-            }
-
-            // C. Extracted Embedded Runtime: %LOCALAPPDATA%\bloom\runtime
-            std::string bloomRuntimeDir = std::string(localAppData) + "\\bloom\\runtime";
-            DWORD runtimeAttr = GetFileAttributesA(bloomRuntimeDir.c_str());
-            if (runtimeAttr != INVALID_FILE_ATTRIBUTES && (runtimeAttr & FILE_ATTRIBUTE_DIRECTORY)) {
-                Emit("Bloom Client Embedded Runtime", Severity::Detect,
-                     "Bloom cheat loader embedded runtime cache directory detected: " + bloomRuntimeDir +
-                     " (contains extracted loader UI and WebView2 native runtime components).", bloomRuntimeDir);
-            }
+        char local[MAX_PATH]{};
+        const auto length=GetEnvironmentVariableA("LOCALAPPDATA",local,sizeof(local));
+        if(length>0&&length<sizeof(local)){
+            const auto installation=std::string(local)+"\\real\\installation.dat";
+            const auto attributes=GetFileAttributesA(installation.c_str());
+            if(attributes!=INVALID_FILE_ATTRIBUTES&&!(attributes&FILE_ATTRIBUTE_DIRECTORY))
+                context("Installation file location present (context)",installation);
+            const auto runtime=std::string(local)+"\\bloom\\runtime";
+            const auto runtimeAttributes=GetFileAttributesA(runtime.c_str());
+            if(runtimeAttributes!=INVALID_FILE_ATTRIBUTES&&(runtimeAttributes&FILE_ATTRIBUTE_DIRECTORY))
+                context("Runtime directory location present (context)",runtime);
         }
     }
 
     // =========================================================================
     // 10. Process-Level Registry Injection: AppInit_DLLs & IFEO (Image File Execution Options)
+    ROOT_FORENSICS_PHASE(110);
     // =========================================================================
     if (!cancel.load()) {
         // A. AppInit_DLLs Check (Native 64-bit & WOW6432Node)
@@ -1658,6 +1664,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
     // =========================================================================
     // 11. Windows Shell & Run Dialog Forensics (Win + R RunMRU & UserAssist)
+    ROOT_FORENSICS_PHASE(111);
     // =========================================================================
     if (!cancel.load()) {
         // A. Win + R RunMRU Forensics (HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\RunMRU)
@@ -1684,44 +1691,44 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         std::string lowerCmd = ToLowerStr(cmd);
 
                         // Check for LOLBin / script / download stagers
-                        bool hasDownloadTool = (lowerCmd.find("curl") != std::string::npos ||
-                                                lowerCmd.find("powershell") != std::string::npos ||
-                                                lowerCmd.find("pwsh") != std::string::npos ||
-                                                lowerCmd.find("certutil") != std::string::npos ||
-                                                lowerCmd.find("bitsadmin") != std::string::npos ||
-                                                lowerCmd.find("wget") != std::string::npos ||
-                                                lowerCmd.find("mshta") != std::string::npos ||
-                                                lowerCmd.find("cscript") != std::string::npos ||
-                                                lowerCmd.find("wscript") != std::string::npos ||
-                                                lowerCmd.find("rundll32") != std::string::npos ||
-                                                lowerCmd.find("mavinject") != std::string::npos ||
-                                                lowerCmd.find("syncappvpublishingserver") != std::string::npos ||
-                                                lowerCmd.find("pubprn") != std::string::npos ||
-                                                lowerCmd.find("pcalua") != std::string::npos ||
-                                                lowerCmd.find("wmic") != std::string::npos ||
-                                                lowerCmd.find("cmstp") != std::string::npos ||
-                                                lowerCmd.find("forfiles") != std::string::npos ||
-                                                lowerCmd.find("hh.exe") != std::string::npos ||
-                                                lowerCmd.find("scriptrunner") != std::string::npos ||
-                                                lowerCmd.find("jcmd") != std::string::npos);
+                        bool hasDownloadTool = (HasSubstring(lowerCmd, "curl") ||
+                                                HasSubstring(lowerCmd, "powershell") ||
+                                                HasSubstring(lowerCmd, "pwsh") ||
+                                                HasSubstring(lowerCmd, "certutil") ||
+                                                HasSubstring(lowerCmd, "bitsadmin") ||
+                                                HasSubstring(lowerCmd, "wget") ||
+                                                HasSubstring(lowerCmd, "mshta") ||
+                                                HasSubstring(lowerCmd, "cscript") ||
+                                                HasSubstring(lowerCmd, "wscript") ||
+                                                HasSubstring(lowerCmd, "rundll32") ||
+                                                HasSubstring(lowerCmd, "mavinject") ||
+                                                HasSubstring(lowerCmd, "syncappvpublishingserver") ||
+                                                HasSubstring(lowerCmd, "pubprn") ||
+                                                HasSubstring(lowerCmd, "pcalua") ||
+                                                HasSubstring(lowerCmd, "wmic") ||
+                                                HasSubstring(lowerCmd, "cmstp") ||
+                                                HasSubstring(lowerCmd, "forfiles") ||
+                                                HasSubstring(lowerCmd, "hh.exe") ||
+                                                HasSubstring(lowerCmd, "scriptrunner") ||
+                                                HasSubstring(lowerCmd, "jcmd"));
 
-                        bool hasStagerToken = (lowerCmd.find(".png") != std::string::npos ||
-                                               lowerCmd.find(".dll") != std::string::npos ||
-                                               lowerCmd.find(".bin") != std::string::npos ||
-                                               lowerCmd.find(".dat") != std::string::npos ||
-                                               lowerCmd.find(".tmp") != std::string::npos ||
-                                               lowerCmd.find("/inject") != std::string::npos ||
-                                               lowerCmd.find("/payload") != std::string::npos ||
-                                               lowerCmd.find("/stage") != std::string::npos ||
-                                               lowerCmd.find("/download") != std::string::npos ||
-                                               lowerCmd.find("127.0.0.1") != std::string::npos ||
-                                               lowerCmd.find("localhost") != std::string::npos ||
-                                               lowerCmd.find("downloadstring") != std::string::npos ||
-                                               lowerCmd.find("downloaddata") != std::string::npos ||
-                                               lowerCmd.find("invoke-expression") != std::string::npos ||
-                                               lowerCmd.find("iex") != std::string::npos ||
-                                               lowerCmd.find("agent_load") != std::string::npos ||
-                                               lowerCmd.find("scrobj.dll") != std::string::npos);
+                        bool hasStagerToken = (HasSubstring(lowerCmd, ".png") ||
+                                               HasSubstring(lowerCmd, ".dll") ||
+                                               HasSubstring(lowerCmd, ".bin") ||
+                                               HasSubstring(lowerCmd, ".dat") ||
+                                               HasSubstring(lowerCmd, ".tmp") ||
+                                               HasSubstring(lowerCmd, "/inject") ||
+                                               HasSubstring(lowerCmd, "/payload") ||
+                                               HasSubstring(lowerCmd, "/stage") ||
+                                               HasSubstring(lowerCmd, "/download") ||
+                                               HasSubstring(lowerCmd, "127.0.0.1") ||
+                                               HasSubstring(lowerCmd, "localhost") ||
+                                               HasSubstring(lowerCmd, "downloadstring") ||
+                                               HasSubstring(lowerCmd, "downloaddata") ||
+                                               HasSubstring(lowerCmd, "invoke-expression") ||
+                                               HasSubstring(lowerCmd, "iex") ||
+                                               HasSubstring(lowerCmd, "agent_load") ||
+                                               HasSubstring(lowerCmd, "scrobj.dll"));
 
                         static const char* const kCheatKeywords[] = {
                             "vape", "drip", "slinky", "kura", "raven", "inject", "cheat",
@@ -1736,9 +1743,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                             }
                         }
 
-                        bool isSuspiciousLocation = (lowerCmd.find("\\temp\\") != std::string::npos ||
-                                                     lowerCmd.find("\\appdata\\") != std::string::npos ||
-                                                     lowerCmd.find("\\downloads\\") != std::string::npos);
+                        bool isSuspiciousLocation = (HasSubstring(lowerCmd, "\\temp\\") ||
+                                                     HasSubstring(lowerCmd, "\\appdata\\") ||
+                                                     HasSubstring(lowerCmd, "\\downloads\\"));
 
                         std::string candidatePath;
                         if (cmd.front() == '"') {
@@ -1760,10 +1767,10 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
                         // Check Alternate Data Stream (ADS) execution
                         bool hasAdsExecution = false;
-                        if (lowerCmd.find(".png:") != std::string::npos || lowerCmd.find(".jpg:") != std::string::npos ||
-                            lowerCmd.find(".txt:") != std::string::npos || lowerCmd.find(".dat:") != std::string::npos ||
-                            lowerCmd.find(".bin:") != std::string::npos || lowerCmd.find(".tmp:") != std::string::npos ||
-                            lowerCmd.find(".ico:") != std::string::npos || lowerCmd.find(".doc:") != std::string::npos) {
+                        if (HasSubstring(lowerCmd, ".png:") || HasSubstring(lowerCmd, ".jpg:") ||
+                            HasSubstring(lowerCmd, ".txt:") || HasSubstring(lowerCmd, ".dat:") ||
+                            HasSubstring(lowerCmd, ".bin:") || HasSubstring(lowerCmd, ".tmp:") ||
+                            HasSubstring(lowerCmd, ".ico:") || HasSubstring(lowerCmd, ".doc:")) {
                             hasAdsExecution = true;
                         } else {
                             size_t c1 = lowerCmd.find(':');
@@ -1771,7 +1778,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                 size_t c2 = lowerCmd.find(':', c1 + 1);
                                 if (c2 != std::string::npos) {
                                     std::string sub = lowerCmd.substr(0, c2);
-                                    if (sub.find("http") == std::string::npos && sub.find("ftp") == std::string::npos) {
+                                    if (!HasSubstring(sub, "http") && !HasSubstring(sub, "ftp")) {
                                         hasAdsExecution = true;
                                     }
                                 }
@@ -1783,8 +1790,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         // legitimate developer tool, so keep this below a
                         // confirmed injection and describe it as context.
                         const bool isMsbuildConfigLaunch =
-                            lowerCmd.find("msbuild.exe") != std::string::npos &&
-                            lowerCmd.find(".xml") != std::string::npos;
+                            HasSubstring(lowerCmd, "msbuild.exe") &&
+                            HasSubstring(lowerCmd, ".xml");
                         if (isMsbuildConfigLaunch) {
                             Emit("Win+R MSBuild configuration launch (review)", Severity::Suspicious,
                                  "Windows Run dialog history records a .NET Framework MSBuild.exe invocation with a configuration file: '" + cmd +
@@ -1802,20 +1809,20 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                     std::string xml((std::istreambuf_iterator<char>(xmlFile)), std::istreambuf_iterator<char>());
                                     if (xml.size() > 4 * 1024 * 1024) xml.resize(4 * 1024 * 1024);
                                     const std::string lowerXml = ToLowerStr(xml);
-                                    const bool inlineTask = lowerXml.find("codetaskfactory") != std::string::npos ||
-                                                             lowerXml.find("taskfactory") != std::string::npos ||
-                                                             lowerXml.find("<usingtask") != std::string::npos;
-                                    const bool memoryApi = lowerXml.find("virtualalloc") != std::string::npos ||
-                                                           lowerXml.find("writeprocessmemory") != std::string::npos ||
-                                                           lowerXml.find("createremotethread") != std::string::npos ||
-                                                           lowerXml.find("loadlibrary") != std::string::npos;
-                                    const bool stagerMarker = lowerXml.find("elypvp") != std::string::npos ||
-                                                              lowerXml.find("wazovski") != std::string::npos ||
-                                                              lowerXml.find("bypass ez") != std::string::npos ||
-                                                              lowerXml.find("127.0.0.1:27311") != std::string::npos ||
-                                                              lowerXml.find("notifyicongenerated") != std::string::npos ||
-                                                              lowerXml.find("make_dll_png") != std::string::npos ||
-                                                              lowerXml.find("client.proxy") != std::string::npos;
+                                    const bool inlineTask = HasSubstring(lowerXml, "codetaskfactory") ||
+                                                             HasSubstring(lowerXml, "taskfactory") ||
+                                                             HasSubstring(lowerXml, "<usingtask");
+                                    const bool memoryApi = HasSubstring(lowerXml, "virtualalloc") ||
+                                                           HasSubstring(lowerXml, "writeprocessmemory") ||
+                                                           HasSubstring(lowerXml, "createremotethread") ||
+                                                           HasSubstring(lowerXml, "loadlibrary");
+                                    const bool stagerMarker = HasSubstring(lowerXml, "elypvp") ||
+                                                              HasSubstring(lowerXml, "wazovski") ||
+                                                              HasSubstring(lowerXml, "bypass ez") ||
+                                                              HasSubstring(lowerXml, "127.0.0.1:27311") ||
+                                                              HasSubstring(lowerXml, "notifyicongenerated") ||
+                                                              HasSubstring(lowerXml, "make_dll_png") ||
+                                                              HasSubstring(lowerXml, "client.proxy");
                                     if ((inlineTask && memoryApi) || (inlineTask && stagerMarker) || (memoryApi && stagerMarker)) {
                                         RecordContextObservation(summary,"Referenced XML text contains build-task/API/stager terms: "+xmlPath+
                                             ". Documentation can contain these terms; text matches do not establish injection into Java");
@@ -1824,35 +1831,35 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                             }
                         }
 
-                        if (lowerCmd.find("mavinject") != std::string::npos &&
-                            (lowerCmd.find("/injectrunning") != std::string::npos || lowerCmd.find("inject") != std::string::npos || lowerCmd.find(".dll") != std::string::npos || lowerCmd.find(".png") != std::string::npos)) {
+                        if (HasSubstring(lowerCmd, "mavinject") &&
+                            (HasSubstring(lowerCmd, "/injectrunning") || HasSubstring(lowerCmd, "inject") || HasSubstring(lowerCmd, ".dll") || HasSubstring(lowerCmd, ".png"))) {
                             Emit("Win+R RunMRU Forensics: LOLBin Remote Injection (mavinject)", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records invocation of mavinject remote thread injection: '" + cmd + "'.", cmd);
-                        } else if (lowerCmd.find("jcmd") != std::string::npos &&
-                                   (lowerCmd.find("agent_load") != std::string::npos || lowerCmd.find("jvmti") != std::string::npos)) {
+                        } else if (HasSubstring(lowerCmd, "jcmd") &&
+                                   (HasSubstring(lowerCmd, "agent_load") || HasSubstring(lowerCmd, "jvmti"))) {
                             Emit("Win+R RunMRU Forensics: LOLBin JVMTI Agent Injection (jcmd)", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records JDK jcmd dynamic JVMTI agent loading into Java process: '" + cmd + "'.", cmd);
-                        } else if (lowerCmd.find("syncappvpublishingserver") != std::string::npos || lowerCmd.find("pubprn") != std::string::npos) {
+                        } else if (HasSubstring(lowerCmd, "syncappvpublishingserver") || HasSubstring(lowerCmd, "pubprn")) {
                             Emit("Win+R RunMRU Forensics: LOLBin Script Proxy Execution", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records proxy script execution via signed VBScript: '" + cmd + "'.", cmd);
-                        } else if (lowerCmd.find("pcalua") != std::string::npos && lowerCmd.find("-a") != std::string::npos) {
+                        } else if (HasSubstring(lowerCmd, "pcalua") && HasSubstring(lowerCmd, "-a")) {
                             Emit("Win+R RunMRU Forensics: LOLBin Compatibility Assistant Execution (pcalua)", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records Program Compatibility Assistant execution proxy: '" + cmd + "'.", cmd);
-                        } else if ((lowerCmd.find("regsvr32") != std::string::npos && (lowerCmd.find("scrobj.dll") != std::string::npos || lowerCmd.find("/i:") != std::string::npos || lowerCmd.find("-i:") != std::string::npos)) ||
-                                   (lowerCmd.find("rundll32") != std::string::npos && (lowerCmd.find("url.dll,fileprotocolhandler") != std::string::npos || lowerCmd.find("javascript:") != std::string::npos))) {
+                        } else if ((HasSubstring(lowerCmd, "regsvr32") && (HasSubstring(lowerCmd, "scrobj.dll") || HasSubstring(lowerCmd, "/i:") || HasSubstring(lowerCmd, "-i:"))) ||
+                                   (HasSubstring(lowerCmd, "rundll32") && (HasSubstring(lowerCmd, "url.dll,fileprotocolhandler") || HasSubstring(lowerCmd, "javascript:")))) {
                             Emit("Win+R RunMRU Forensics: LOLBin Scriptlet / Protocol Handler Execution", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records scriptlet or protocol handler proxy execution: '" + cmd + "'.", cmd);
                         } else if (hasAdsExecution) {
                             Emit("Win+R RunMRU Forensics: Alternate Data Stream (ADS) Execution", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records payload execution from NTFS Alternate Data Stream: '" + cmd + "'.", cmd);
-                        } else if (lowerCmd.find("certutil") != std::string::npos && (lowerCmd.find("-decode") != std::string::npos || lowerCmd.find("/decode") != std::string::npos)) {
+                        } else if (HasSubstring(lowerCmd, "certutil") && (HasSubstring(lowerCmd, "-decode") || HasSubstring(lowerCmd, "/decode"))) {
                             Emit("Win+R RunMRU Forensics: Encoded Payload Decoding (certutil -decode)", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records certutil decoding an obfuscated/disguised payload from disk: '" + cmd + "'.", cmd);
-                        } else if ((lowerCmd.find("powershell") != std::string::npos || lowerCmd.find("pwsh") != std::string::npos) &&
-                                   (lowerCmd.find("-enc") != std::string::npos || lowerCmd.find("-encodedcommand") != std::string::npos || lowerCmd.find("frombase64string") != std::string::npos)) {
+                        } else if ((HasSubstring(lowerCmd, "powershell") || HasSubstring(lowerCmd, "pwsh")) &&
+                                   (HasSubstring(lowerCmd, "-enc") || HasSubstring(lowerCmd, "-encodedcommand") || HasSubstring(lowerCmd, "frombase64string"))) {
                             Emit("Win+R RunMRU Forensics: Encoded PowerShell Command Execution", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records execution of base64-encoded PowerShell payload: '" + cmd + "'.", cmd);
-                        } else if (lowerCmd.find("wmic") != std::string::npos && lowerCmd.find("process") != std::string::npos && lowerCmd.find("create") != std::string::npos) {
+                        } else if (HasSubstring(lowerCmd, "wmic") && HasSubstring(lowerCmd, "process") && HasSubstring(lowerCmd, "create")) {
                             Emit("Win+R RunMRU Forensics: LOLBin WMI Process Creation Proxy", Severity::Detect,
                                  "Windows Run dialog (Win + R) history records WMI process proxy execution: '" + cmd + "'.", cmd);
                         } else if (hasDownloadTool && hasStagerToken) {
@@ -1863,7 +1870,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                             RecordRunHistoryText(summary,cmd);
                         } else if (isDeleted && (isSuspiciousLocation || hasStagerToken)) {
                             RecordRunHistoryText(summary,cmd,true);
-                        } else if (hasDownloadTool && lowerCmd.find("http") != std::string::npos) {
+                        } else if (hasDownloadTool && HasSubstring(lowerCmd, "http")) {
                             Emit("Win+R RunMRU Forensics: Network Payload Download Command", Severity::Suspicious,
                                  "Windows Run dialog (Win + R) history records download utility executing network request: '" + cmd + "'.", cmd);
                         }
@@ -1899,8 +1906,8 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                     std::string decodedPath = Rot13(std::string(valName, valNameLen));
                     std::string lowerPath = ToLowerStr(decodedPath);
 
-                    if (lowerPath.find("microsoft") == std::string::npos &&
-                        lowerPath.find("windows\\system32") == std::string::npos) {
+                    if (!HasSubstring(lowerPath, "microsoft") &&
+                        !HasSubstring(lowerPath, "windows\\system32")) {
 
                         static const char* const kCheatKeywords[] = {
                             "vape", "driplite", "drip_", "slinky", "entropy", "kuraclient",
@@ -1919,9 +1926,9 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                         }
 
                         bool isExe = lowerPath.ends_with(".exe");
-                        bool isTemp = (lowerPath.find("\\temp\\") != std::string::npos ||
-                                       lowerPath.find("\\appdata\\local\\temp") != std::string::npos ||
-                                       lowerPath.find("\\downloads\\") != std::string::npos);
+                        bool isTemp = (HasSubstring(lowerPath, "\\temp\\") ||
+                                       HasSubstring(lowerPath, "\\appdata\\local\\temp") ||
+                                       HasSubstring(lowerPath, "\\downloads\\"));
 
                         if (isExe) {
                             DWORD attr = GetFileAttributesA(decodedPath.c_str());
@@ -1935,7 +1942,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
                                 } else {
                                     Emit("UserAssist Forensics: Cheat Binary Executed", Severity::Detect, evidence, decodedPath);
                                 }
-                            } else if (isDeleted && isTemp && (lowerPath.find("inject") != std::string::npos || lowerPath.find("stage") != std::string::npos || lowerPath.find("load") != std::string::npos || lowerPath.find("mavinject") != std::string::npos || lowerPath.find("pcalua") != std::string::npos)) {
+                            } else if (isDeleted && isTemp && (HasSubstring(lowerPath, "inject") || HasSubstring(lowerPath, "stage") || HasSubstring(lowerPath, "load") || HasSubstring(lowerPath, "mavinject") || HasSubstring(lowerPath, "pcalua"))) {
                                 Emit("UserAssist Forensics: Deleted Temporary Stager Executable", Severity::Detect,
                                      "Windows UserAssist records execution of temporary stager executable from Temp/Downloads that was deleted from disk: '" +
                                      decodedPath + "'.", decodedPath);
@@ -1952,6 +1959,7 @@ static void RunSystemForensicsCore(HANDLE process, uint32_t pid, ScanSummary& su
 
     // =========================================================================
     // 6. Cross-Process Handle Forensics (Dormant Injector & Controller Detection)
+    ROOT_FORENSICS_PHASE(106);
     // =========================================================================
     using NtQuerySystemInformation_t = NTSTATUS(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
     static auto pfnNtQSI = reinterpret_cast<NtQuerySystemInformation_t>(
@@ -2092,6 +2100,7 @@ void RunSystemForensics(HANDLE process, uint32_t pid, ScanSummary& summary, cons
     // failure local to the optional system stage so the scan/report survives.
     __try {
         RunSystemForensicsCore(process, pid, summary, cancel);
+        RunWindowsHistoryChecks(process, pid, summary, cancel);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         RecordSystemForensicsException(&summary, GetExceptionCode());
     }

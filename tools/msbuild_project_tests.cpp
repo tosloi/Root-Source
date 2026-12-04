@@ -1,15 +1,28 @@
+#ifdef ROOT_USE_VMP
+#include "protection/Integrity.hpp"
+#endif
 #include "scanner/MsbuildProjectReview.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 int main(int argc,char** argv){try{
+#ifdef ROOT_USE_VMP
+ if(!protection::Initialize()||!protection::Healthy())throw std::runtime_error("Owned protected fixture integrity failed");
+ struct Shutdown {~Shutdown(){protection::Shutdown();}} shutdown;
+#endif
+
  using namespace scanner;unsigned checks=0;auto expect=[&](bool ok,const char* label){++checks;if(!ok)throw std::runtime_error(label);};std::atomic<bool> cancel=false;
  const std::string start="<Project><Target Name='Run'><OwnedTask /></Target><UsingTask TaskName='OwnedTask' TaskFactory='CodeTaskFactory'><Task><Code Language='cs'><![CDATA[";
  const std::string end="]]></Code></Task></UsingTask></Project>";
  const std::string macro="DllImport(\"user32.dll\") mouse_event GetAsyncKeyState Thread Sleep";
  auto r=InspectMsbuildProject(start+macro+end,cancel);std::cout<<"XML valid="<<r.valid<<" complete="<<r.complete<<" tasks="<<r.tasks<<" macro="<<r.inputAutomation<<" reason="<<r.reason<<'\n';expect(r.valid&&r.complete&&r.tasks==1&&r.inputAutomation,"inline input macro recognized without Java target or network payload");
  expect(!r.nativeInjection&&!r.managedPayload,"input macro not mislabeled remote injection");
+ std::string densePrefix="<Project>";for(size_t i=0;i<20000;++i)densePrefix+="<ItemGroup/>";
+ auto dense=InspectMsbuildProject(densePrefix+start.substr(std::string("<Project>").size())+macro+end,cancel);
+ expect(dense.valid&&dense.complete&&dense.tasks==1&&dense.inputAutomation,"dense ordinary XML prefix preserves active tail task under original node/time bounds");
+ auto denseBenign=InspectMsbuildProject(densePrefix+"</Project>",cancel);
+ expect(denseBenign.valid&&denseBenign.complete&&!denseBenign.inlineTask&&!denseBenign.inputAutomation&&!denseBenign.nativeInjection&&!denseBenign.managedPayload,"dense ordinary XML stays complete and clean");
  auto benign=InspectMsbuildProject(start+"Log.LogMessage(\"ordinary build task\");"+end,cancel);expect(benign.valid&&benign.inlineTask&&!benign.inputAutomation&&!benign.nativeInjection&&!benign.managedPayload,"ordinary inline build remains clear");
  expect(InspectMsbuildProject(start+"OpenProcess WriteProcessMemory NtCreateThreadEx"+end,cancel).nativeInjection,"native remote-memory/execution capability combination");
  expect(!InspectMsbuildProject(start+"OpenProcess WriteProcessMemory"+end,cancel).nativeInjection,"memory write alone does not prove execution capability");
@@ -28,5 +41,8 @@ int main(int argc,char** argv){try{
   for(const auto& n:live.notes)std::cout<<n<<'\n';expect(findings==size_t(expected),"owned live project association and capability result");
  }
  if(argc==2){std::ifstream file(argv[1],std::ios::binary);expect(bool(file),"user supplied reference readable");std::string bytes((std::istreambuf_iterator<char>(file)),{});auto actual=InspectMsbuildProject(bytes,cancel);expect(actual.valid&&actual.complete&&actual.inputAutomation,"actual supplied Calibris project recognized as input automation");}
+#ifdef ROOT_USE_VMP
+ if(!protection::VerifyNow()||!protection::Healthy())throw std::runtime_error("Owned fixture integrity changed during testing");
+#endif
  std::cout<<"PASS "<<checks<<" parsed MSBuild project checks; no task compiled/executed and no event history required\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

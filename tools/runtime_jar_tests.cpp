@@ -21,14 +21,14 @@ int main(int argc,char** argv){
             auto wrong=inventory;++wrong.created;
             scanner::ScanSummary rejected;
             scanner::ScanMods("javaw.exe --gameDir \""+std::filesystem::absolute("build/runtime-java/empty-instance").string()+"\"",rejected,stop,target,&wrong);
-            for(const auto& d:rejected.detections)
-                if(d.message=="Detected mod ghost client: Arctic")throw std::runtime_error("wrong process identity accepted");
+            for(const auto& note:rejected.notes)
+                if(note.find("static naming/capability")!=note.npos&&note.find("Detected mod ghost client: Arctic")!=note.npos)throw std::runtime_error("wrong process identity accepted");
             bool noted=false;for(const auto& n:rejected.notes)if(n.find("inventory rejected")!=std::string::npos)noted=true;
             if(!noted)throw std::runtime_error("identity rejection not reported");
         }
         CloseHandle(target);
         bool analyzed=false;
-        for(const auto& d:summary.detections)if(std::filesystem::path(d.sourceFile).filename()==std::filesystem::path(argv[2]).filename()&&d.message=="Detected mod ghost client: Arctic"&&d.fileHash.size()==64)analyzed=true;
+        for(const auto& note:summary.notes)if(note.find(std::filesystem::path(argv[2]).filename().string())!=note.npos&&note.find("Detected mod ghost client: Arctic")!=note.npos&&note.find("SHA-256 ")!=note.npos)analyzed=true;
         if(!found||!analyzed)throw std::runtime_error("late JAR not discovered and analyzed end-to-end");
         std::cout<<"PASS live Java late JAR discovery, archive analysis, and evidence hash\n";return 0;
     }

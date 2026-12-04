@@ -16,9 +16,12 @@ int main(){try{
     {auto b=pe;Le(b,328+20,0xffffffff);expect(!ValidateEmbeddedPe(b),"raw section integer bounds");}
     {auto b=pe;Le(b,328+36,0x40000040);expect(!ValidateEmbeddedPe(b),"non-executable section is not payload proof");}
     expect(InspectEmbeddedPayload(Png(),cancel).findings.empty(),"normal image not flagged");
-    {auto encoded=Base64(pe);auto image=Png(Chunk("ruSt",encoded.substr(0,113))+Chunk("othR",encoded.substr(113)));
-        expect(InspectEmbeddedPayload(image,cancel).findings.empty(),"different custom chunk types cannot establish a shared encoded payload");}
+    {auto encoded=Base64(pe);auto image=Png(Chunk("ruSt",encoded.substr(0,113))+Chunk("otHR",encoded.substr(113)));
+        expect(InspectEmbeddedPayload(image,cancel).findings.size()==1,"mixed ancillary chunk stream reconstructs one structurally valid native file");}
     expect(InspectEmbeddedPayload(Png(Chunk("ruSt",Base64(std::string(1024,'x')))),cancel).findings.empty(),"ordinary encoded ancillary data is not a native payload");
+    expect(InspectEmbeddedPayload(Png(Chunk("ruSt",std::string(200,'a'))+Chunk("otHR",std::string(200,'b'))),cancel).findings.empty(),"ordinary mixed-type chunk data stays clean");
+    expect(InspectEmbeddedPayload(Png(Chunk("ruSt",pe)+Chunk("otHR","ordinary metadata")),cancel).findings.size()==1,"complete same-type payload not duplicated by mixed reconstruction");
+
     expect(InspectEmbeddedPayload(Png(Chunk("tEXt",std::string("Comment\0MZ PE is documented here",32))),cancel).findings.empty(),"documentation is not a native payload");
     const auto cases=Cases();
     for(const auto& [name,b]:cases){
@@ -30,7 +33,7 @@ int main(){try{
     {auto b=Png();b.resize(b.size()-2);auto r=InspectEmbeddedPayload(b,cancel);expect(!r.complete&&r.findings.empty(),"missing IEND incomplete");}
     {auto r=InspectEmbeddedPayload(cases[4].second,cancel,64);expect(r.limited&&!r.complete,"decode limits visible");}
     {cancel=true;auto r=InspectEmbeddedPayload(cases[0].second,cancel);expect(r.limited&&r.findings.empty(),"cancellation honored");cancel=false;}
-    // Authoritative old-path behavior: all seven actual PNG containers are
+    // Authoritative old-path behavior: the actual PNG containers are
     // rejected by the prefix classifier used before the new integration.
     for(const auto& [name,b]:cases)expect(ClassifyArchivePrefix(std::string_view(b).substr(0,4))==ArchivePrefixKind::None,"pre-change prefix routing cannot see real PNG payloads");
     const auto root=std::filesystem::temp_directory_path()/(L"RootEmbeddedFixture-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));

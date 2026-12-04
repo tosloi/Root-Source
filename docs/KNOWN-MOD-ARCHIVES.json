@@ -1,0 +1,124 @@
+[
+  {
+    "name": "BleachHack",
+    "repository": "BleachDev/BleachHack",
+    "release": "https://github.com/BleachDev/BleachHack/releases/tag/1.2.6",
+    "sha256": "d1b46d449915ecdb5d41c0bbb18714ba1facb495d7de0459d8f7487121a67fe6",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "ThunderHack Recode",
+    "repository": "Pan4ur/ThunderHack-Recode",
+    "release": "https://github.com/Pan4ur/ThunderHack-Recode/releases/tag/latest",
+    "sha256": "027e6416484838a69da359714ba6e99ade5c06153cc4e5b55901ce7fa20c6e11",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "Aoba",
+    "repository": "coltonk9043/Aoba-Client",
+    "release": "https://github.com/Cocolots/Aoba-Client/releases/tag/build-26.3-10102026",
+    "sha256": "4865675435b6435fc9a6b59becaee7ac4caf0a5daff4b3376e300b31fe078e54",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "KiwiClient",
+    "repository": "TangyKiwi/KiwiClient",
+    "release": "https://github.com/TangyKiwi/KiwiClient/releases/tag/8.15.53",
+    "sha256": "1a0e835e1842ba27e887f6b5816981d1bd2cdda21bf96b806115bae78085acf1",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "3arthh4ck",
+    "repository": "3arthqu4ke/3arthh4ck",
+    "release": "https://github.com/3arthqu4ke/3arthh4ck/releases/tag/1.8.5",
+    "sha256": "4dc4aa60efa151dbe57af74a1d6e5a913d4aaadf9ea2079558b2b99619b42220",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "Lambda",
+    "repository": "lambda-client/lambda",
+    "release": "https://github.com/lambda-client/lambda/releases/tag/0.1.0%2B1.21.11",
+    "sha256": "57f61ebecbb34a88f9bed18f4436cb11a96c99aa36c18e5add04b4399cb7328a",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "ForgeHax",
+    "repository": "fr1kin/ForgeHax",
+    "release": "https://github.com/fr1kin/ForgeHax/releases/tag/2.9.0",
+    "sha256": "969492419683e8d68971cfe20b19d6b05055416df772f1a619931fdae0728cfa",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "FDPClient",
+    "repository": "SkidderMC/FDPClient",
+    "release": "https://github.com/SkidderMC/FDPClient/releases/tag/b17",
+    "sha256": "c5039ce1e3c7d4545dba2683324c48e2168ac8be925e729def0755b55e630a4c",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "Meteor Rejects",
+    "repository": "anticope/meteor-rejects",
+    "release": "https://github.com/AntiCope/meteor-rejects/releases/tag/latest-1.21.11",
+    "sha256": "7aa5e6c22664eeea6f2927727c82c67206c29495eebbb2e3c29e8c134278d94f",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "Trouser Streak",
+    "repository": "etianl/Trouser-Streak",
+    "release": "https://github.com/etianl/Trouser-Streak/releases/tag/v1.6.9",
+    "sha256": "25f18e82b809b224a959df94277d3de216c853586cb9e981121811979b992775",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "TrollHack",
+    "repository": "Luna5ama/TrollHack",
+    "release": "https://github.com/Luna5ama/TrollHack/releases/tag/1.3.1",
+    "sha256": "3615d6316d47f27026d81e686ecd38bd6b7a375bd41fd65bb06769e3801a8aa3",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "Wurst",
+    "repository": "Wurst-Imperium/Wurst7",
+    "release": "https://github.com/Wurst-Imperium/Wurst-MCX2/releases/tag/v7.56.1",
+    "sha256": "454868f5356ce8b9b2a2a07db99292d0af4fc1be1bc2e52f6228e33d5dd29d10",
+    "sample_execution": "never executed",
+    "scope": "exact published archive bytes only; not a loaded-mod, execution, injection or cheating verdict"
+  },
+  {
+    "name": "67Client",
+    "release": "1.6.2",
+    "repository": "user-supplied sample; distribution provenance not authenticated",
+    "sha256": "64ae4dc18d3ff543bac7bb4eea180e2bcd438fd2cb573905d1fe3ad40bc6e6e9",
+    "sample_execution": "never executed",
+    "scope": "exact supplied archive bytes only; not execution, injection or a cheating verdict",
+    "supplied": true
+  },
+  {
+    "name": "Selene",
+    "release": "1.0",
+    "repository": "user-supplied sample; distribution provenance not authenticated",
+    "sha256": "002b97c403fead3db54409d7fe156b87e58f24a810ebd53285ed373fed6505b6",
+    "sample_execution": "never executed",
+    "scope": "exact supplied archive bytes only; not execution, injection or a cheating verdict",
+    "supplied": true
+  },
+  {
+    "name": "NeneClient",
+    "release": "3.0.14 (metadata declared; user-supplied nested sample)",
+    "sha256": "970b2b2626b49e3abcb2dee1c98d9a1e62a9532dc4a4e3778d99bd102d7dbb4d",
+    "outer_sha256": "ceccb41206f7c6557c5acd5a04ce3b49196a6d2d27682ab61e9939d020d1cf04",
+    "sample_execution": "never executed",
+    "scope": "exact nested archive identity; not proof of loading or execution"
+  }
+]

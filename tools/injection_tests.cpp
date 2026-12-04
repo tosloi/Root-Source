@@ -1,4 +1,9 @@
+#ifdef ROOT_USE_VMP
+#include "scanner/UserSignatures.hpp"
+#include "protection/Integrity.hpp"
+#endif
 #include "scanner/InjectionEvidence.hpp"
+#include "scanner/RemoteThreadEvidence.hpp"
 #include "scanner/RemoteThreadChecks.hpp"
 #include "scanner/StagerIndicators.hpp"
 #include <iostream>
@@ -7,6 +12,12 @@ using namespace scanner;
 static unsigned checks=0;
 void expect(bool ok,const char* label) {++checks;if(!ok)throw std::runtime_error(label);}
 int main(int argc,char**) {
+#ifdef ROOT_USE_VMP
+ if(!protection::Initialize()||!protection::Healthy())return 10;
+ struct StopProtection{~StopProtection(){protection::Shutdown();}} stopProtection;
+ if(scanner::UserSignatures.size()!=1005)return 11;
+#endif
+
     const std::string java="{11111111-1111-1111-1111-111111111111}", build="{22222222-2222-2222-2222-222222222222}",
         child="{33333333-3333-3333-3333-333333333333}", other="{44444444-4444-4444-4444-444444444444}";
     constexpr uint64_t second=10000000, born=1000*second, now=2000*second;
@@ -119,6 +130,37 @@ int main(int argc,char**) {
     expect(!CorrelatedLiveStager(10,70000,born,born,0x20,true),"write alone insufficient");
     expect(!CorrelatedLiveStager(10,70000,born,born,0x28,false),"wrong target object");
     expect(!CorrelatedLiveStager(10,10,born,born,0x28,true),"self access");
+    // Pure evidence predicates; no thread, payload or remote-memory operation.
+    RemoteThreadEvidence thread{10,10,20,10,born,born+second,born+second,image,image,true};
+    expect(CorrelatedRemoteThread(thread),"attributed private PE thread evidence");
+    auto normalized=thread;normalized.targetImage="c:/java/bin/JAVAW.EXE";
+    expect(CorrelatedRemoteThread(normalized),"path separators and case preserve identity");
+    auto boundary=thread;boundary.eventTime=boundary.threadCreated+2*second;
+    expect(CorrelatedRemoteThread(boundary),"two-second boundary included");
+    ++boundary.eventTime;
+    expect(!CorrelatedRemoteThread(boundary),"outside two-second boundary excluded");
+    boundary=thread;boundary.threadCreated=boundary.eventTime+2*second;
+    expect(CorrelatedRemoteThread(boundary),"reverse two-second boundary included");
+    ++boundary.threadCreated;
+    expect(!CorrelatedRemoteThread(boundary),"reverse outside boundary excluded");
+    for(unsigned variation=0;variation<12;++variation){
+        auto changed=thread;
+        switch(variation){
+            case 0:changed.selectedPid=0;break;
+            case 1:changed.targetPid=11;break;
+            case 2:changed.liveThreadPid=11;break;
+            case 3:changed.sourcePid=0;break;
+            case 4:changed.sourcePid=10;break;
+            case 5:changed.processCreated=0;break;
+            case 6:changed.eventTime=born-1;break;
+            case 7:changed.threadCreated=born-1;break;
+            case 8:changed.executablePrivatePe=false;break;
+            case 9:changed.selectedImage.clear();break;
+            case 10:changed.targetImage.clear();break;
+            case 11:changed.targetImage="C:\\Java\\bin\\other.exe";break;
+        }
+        expect(!CorrelatedRemoteThread(changed),"independent thread attribution guard required");
+    }
     std::atomic<bool> cancelled{true};ScanSummary summary;
     CheckInjectionChainEvents(nullptr,0,summary,cancelled);expect(summary.notes.empty(),"early cancellation");
     if(argc>1) {
@@ -126,5 +168,8 @@ int main(int argc,char**) {
         expect(summary.detections.empty(),"read-only current process probe");
         for(const auto& note:summary.notes)std::cout<<note<<'\n';
     }
+#ifdef ROOT_USE_VMP
+ if(!protection::VerifyNow()||!protection::Healthy())return 12;
+#endif
     std::cout<<"PASS "<<checks<<" injection chain and negative regressions\n";
 }

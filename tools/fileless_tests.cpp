@@ -1,7 +1,16 @@
+#ifdef ROOT_USE_VMP
+#include "protection/Integrity.hpp"
+#include "protection/ProtectedString.hpp"
+#endif
 #include "scanner/FilelessChecks.hpp"
 #include <iostream>
 #include <stdexcept>
 int main(){
+#ifdef ROOT_USE_VMP
+    if(!protection::Initialize()||!protection::Healthy())return 10;
+    struct Stop{~Stop(){protection::Shutdown();}} stop;
+    if(ROOT_STRING("Root string ownership fixture").size()!=29)return 11;
+#endif
     auto expect=[](bool value){if(!value)throw std::runtime_error("Fileless classifier regression");};
     expect(scanner::FilelessIndicator("New-Object Net.WebClient; Invoke-RestMethod https://example.com").empty());
     expect(scanner::FilelessIndicator("DownloadString('https://example.com')").empty());
@@ -26,5 +35,8 @@ int main(){
     expect(!scanner::FilelessIndicator("rundll32.exe C:\\temp\\image.png:stage.dll,DllMain").empty());
     expect(scanner::FilelessIndicator("certutil -hashfile mymod.jar SHA256").empty());
     expect(scanner::FilelessIndicator("bitsadmin /list /allusers").empty());
+#ifdef ROOT_USE_VMP
+    if(!protection::VerifyNow()||!protection::Healthy())return 12;
+#endif
     std::cout<<"PASS fileless combinations, LOLBins, ADS, and benign single-token cases\n";
 }

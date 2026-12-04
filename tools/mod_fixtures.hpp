@@ -32,6 +32,8 @@ struct Owned {
         if(!std::filesystem::create_directory(root))throw std::runtime_error("Fresh fixture directory unavailable");
         std::filesystem::create_directory(root/L"mods");
         const std::string metadata="{\"schemaVersion\":1,\"id\":\"root_fixture\",\"version\":\"1\"}";
+        Write("namespace-only.jar",Zip({{"fabric.mod.json",metadata},{"whoami.mixins.json","{\"package\":\"me.foksha.whoami.mixin\"}"},
+            {"me/foksha/whoami/mixin/LivingEntityRendererMixin.class",Class("me/foksha/whoami/mixin/LivingEntityRendererMixin",{"ordinary render mixin"})}}));
         Write("clean.jar",Zip({{"fabric.mod.json",metadata},{"example/OrdinaryMod.class",Class("example/OrdinaryMod",{"hello world"})}}));
         Write("unicode.jar",Zip({{"fabric.mod.json",metadata},{"example/Unicode.class",Class("example/Unicode",{"ordinary text"})}}));
         Write("capability.jar",Zip({{"fabric.mod.json",metadata},{"META-INF/MANIFEST.MF","Manifest-Version: 1.0\r\nPremain-Class: example.Agent\r\nCan-Redefine-Classes: false\r\n\r\n"},
@@ -41,7 +43,9 @@ struct Owned {
             renamed[shortName+".class"]=Class("example/DescriptiveName",{"ordinary text"});}
         Write("obf.jar",Zip(shortNames));Write("filename-only.jar",Zip(renamed));
         const auto inner=Zip({{"fixture/Nested.class",Class("fixture/Nested",{"AimAssist"})}});
-        Write("nested.jar",Zip({{"fabric.mod.json",metadata},{"inside.jar",inner}}));Write("invalid.jar","not an archive");
+        Write("nested.jar",Zip({{"fabric.mod.json",metadata},{"inside.jar",inner}}));
+        auto deep=inner;for(int i=0;i<4;++i)deep=Zip({{"META-INF/jars/level.jar",deep}});
+        Write("deep-nested.jar",Zip({{"fabric.mod.json",metadata},{"META-INF/jars/deep.jar",deep}}));Write("invalid.jar","not an archive");
     }
     ~Owned(){std::error_code error;for(const auto& file:files)std::filesystem::remove(file,error);
         if(!root.empty()){std::filesystem::remove(root/L"mods",error);std::filesystem::remove(root,error);}}

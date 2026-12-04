@@ -1,10 +1,24 @@
+#ifdef ROOT_USE_VMP
+#include "protection/Integrity.hpp"
+#endif
 #include "scanner/ModScanner.hpp"
+#include "scanner/ObfuscatorMarkers.hpp"
 #include <miniz.h>
 #include <iostream>
 #include <fstream>
 #include <stdexcept>
 #include "mod_fixtures.hpp"
 int main(int argc,char** argv) {try{
+#ifdef ROOT_USE_VMP
+ if(!protection::Initialize()||!protection::Healthy())throw std::runtime_error("Owned executor fixture integrity unavailable");
+ struct StopProtection {~StopProtection(){protection::Shutdown();}} stopProtection;
+#endif
+
+    if(scanner::MatchesObfuscatorMarker("org/json/jsonstringer","stringer")||
+       scanner::MatchesObfuscatorMarker("mystringerhelper","stringer")||
+       scanner::MatchesObfuscatorMarker("notdev/skidfuscatorx/test","dev/skidfuscator"))throw std::runtime_error("Obfuscator substring collision");
+    if(!scanner::MatchesObfuscatorMarker("com/licel/stringer/helper","com/licel/stringer")||
+       !scanner::MatchesObfuscatorMarker("dev/skidfuscator/test","dev/skidfuscator"))throw std::runtime_error("Structured obfuscator context lost");
     mod_fixture::Owned ownedFixtures;
     std::string fixtureDir;
     if(argc>=2)fixtureDir=argv[1];else {ownedFixtures.Create();fixtureDir=ownedFixtures.root.string();}
@@ -12,6 +26,7 @@ int main(int argc,char** argv) {try{
         scanner::ScanSummary actual;std::atomic<bool> cancel=false;
         scanner::ScanMods("javaw.exe --gameDir \""+std::string(argv[2])+"\"",actual,cancel);
         for(const auto& d:actual.detections)std::cout<<d.message<<" | "<<d.sourceFile<<"\n";
+        for(const auto& a:actual.activity)std::cout<<"Activity: "<<a.code<<" "<<a.status<<" "<<a.count<<"\n";
         for(const auto& note:actual.notes)std::cout<<note<<"\n";
         return 0;
     }
@@ -20,8 +35,10 @@ int main(int argc,char** argv) {try{
     if(paths.size()!=1)throw std::runtime_error("Path discovery failed");
     scanner::ScanSummary summary;std::atomic<bool> cancel=false;
     scanner::ScanMods(command,summary,cancel);
+    bool deepNested=false;
     bool obf=false,match=false,nested=false,bad=false,manifest=false,capability=false,marker=false;
     for(const auto& d:summary.detections) {
+        if(d.sourceFile.find("namespace-only.jar")!=std::string::npos)throw std::runtime_error("Package/config name alone flagged as a ghost client");
         if(d.sourceFile.find("clean.jar")!=std::string::npos)throw std::runtime_error("Clean fixture flagged");
         if(d.sourceFile.find("unicode.jar")!=std::string::npos)throw std::runtime_error("Unicode-only fixture flagged");
         if(d.message.find("Possible obfuscation")!=std::string::npos)obf=true;
@@ -31,20 +48,24 @@ int main(int argc,char** argv) {try{
             manifest=true;
             if(d.evidence.find("false")!=std::string::npos)throw std::runtime_error("Disabled agent capability flagged");
         }
-        if(d.message=="Mod capability combination (review)")capability=true;
-        if(d.message=="Possible obfuscator reference: Skidfuscator")marker=true;
+        if(d.message=="Mod capability combination (review)")throw std::runtime_error("Generic API combination promoted to finding");
+        if(d.message.starts_with("Possible obfuscator reference: "))throw std::runtime_error("Obfuscator reference promoted to finding");
         if(d.evidence.empty())throw std::runtime_error("Missing evidence");
         if(d.fileHash.size()!=64)throw std::runtime_error("Missing SHA256");
     }
     for(const auto& n:summary.notes) {
+        if(n.find("Mod capability combination (review)")!=std::string::npos)capability=true;
+        if(n.find("Possible obfuscator reference: Skidfuscator")!=std::string::npos)marker=true;
         if(n.find("filename-only.jar")!=std::string::npos&&n.find("dense short-name pattern")!=std::string::npos)throw std::runtime_error("Misleading short filenames counted as obfuscated class names");
         if(n.find("Possible obfuscation: dense short-name pattern")!=std::string::npos)obf=true;
         if(n.find("Java agent capability in manifest")!=std::string::npos)manifest=true;
         if(n.find("Unreadable mod archive")!=std::string::npos)bad=true;
         if(n.find("Informational mod string: AimAssist")!=std::string::npos)match=true;
         if(n.find("!inside.jar")!=std::string::npos)nested=true;
+        if(n.find("deep-nested.jar!")!=std::string::npos&&n.find("fixture/Nested.class")!=std::string::npos)deepNested=true;
     }
     if(!scanner::DiscoverModPaths("javaw.exe -cp C:\\launcher\\fabric-loader.jar").empty())throw std::runtime_error("Classpath incorrectly treated as mod source");
+    if(!deepNested)throw std::runtime_error("Deep nested class was not inspected");
     if(!obf||!match||!nested||!bad||!manifest||!capability||!marker)throw std::runtime_error("Missing expected result: obf="+std::to_string(obf)+", match="+std::to_string(match)+", nested="+std::to_string(nested)+", bad="+std::to_string(bad)+", manifest="+std::to_string(manifest)+", capability="+std::to_string(capability)+", marker="+std::to_string(marker));
 
     // Modrinth & Hiding DLLs Test Fixture
@@ -94,18 +115,15 @@ int main(int argc,char** argv) {try{
         bool foundVapeInMods = false;
         bool foundDripInNatives = false;
 
-        for (const auto& d : mSummary.detections) {
-            if (d.message.find("Disguised Native DLL in Mods Folder") != std::string::npos) foundDisguised = true;
-            if (d.message.find("Native client indicator in mod/profile file (review): vape") != std::string::npos) foundVapeInMods = true;
-            if (d.message.find("Native client indicator in mod/profile file (review): driplite") != std::string::npos) foundDripInNatives = true;
-        }
-
+        if(!mSummary.detections.empty())throw std::runtime_error("MZ prefixes or native marker strings became mod cheat findings");
         bool renamedFound=false,capabilityFlag=false;
-        for(const auto& d:mSummary.detections){
-            if(std::filesystem::path(d.sourceFile).filename()=="lwjgl.dll")renamedFound=d.severity==scanner::Severity::Suspicious;
-            if(std::filesystem::path(d.sourceFile).filename()=="vape_named_benign.dll")capabilityFlag=true;
+        for(const auto& note:mSummary.notes){
+            foundDisguised|=note.find("Native content under archive extension (context)")!=note.npos;
+            foundVapeInMods|=note.find("Native client indicator in mod/profile file (review): vape")!=note.npos;
+            foundDripInNatives|=note.find("Native client indicator in mod/profile file (review): driplite")!=note.npos;
+            renamedFound|=note.find("lwjgl.dll")!=note.npos&&note.find("static naming/capability")!=note.npos;
         }
-        if(!renamedFound||capabilityFlag)throw std::runtime_error("Native content review name suppression or capability false positive");
+        if(!renamedFound||capabilityFlag)throw std::runtime_error("Native name-independent context missing");
         std::filesystem::remove_all(mockModrinth);
 
         if (!foundDisguised) throw std::runtime_error("Failed to detect disguised PE DLL (.jar with MZ magic)");
@@ -247,5 +265,8 @@ int main(int argc,char** argv) {try{
         if (!foundMojang) throw std::runtime_error("Failed to detect Mojang-mapped triggerbot");
     }
 
+#ifdef ROOT_USE_VMP
+ if(!protection::VerifyNow()||!protection::Healthy())throw std::runtime_error("Owned executor fixture final integrity failed");
+#endif
     std::cout<<"PASS: path discovery, supplied rule, short-name heuristic, clean fixture, nested JAR, malformed archive, Modrinth disguised PE & natives DLL, mapper archive, waverly triggerbot & mojang mappings, evidence.\n";
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

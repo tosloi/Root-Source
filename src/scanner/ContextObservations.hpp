@@ -35,6 +35,13 @@ inline void RecordContextObservation(ScanSummary& summary,const std::string& obs
     const auto note="Context only: "+observation+" No injection or cheating conclusion is established by this observation.";
     if(std::find(summary.notes.begin(),summary.notes.end(),note)==summary.notes.end())summary.notes.push_back(note);
 }
+// Lack of attribution is diagnostic context, never positive evidence of cheating.
+inline void RecordNonVerdictObservation(ScanSummary& summary, Detection observation) {
+    RecordContextObservation(summary, observation.message);
+#ifdef ROOT_TECHNICAL_REPORT
+    summary.technicalObservations.push_back(std::move(observation));
+#endif
+}
 inline bool SparseMemoryTextOnly(const Detection& d){
     return d.sourceFile.empty()&&d.evidence.empty()&&d.address&&d.message.starts_with("Obfuscated cheat string (delimited / sparse): ");
 }
@@ -42,7 +49,7 @@ inline void RecordRunHistoryText(ScanSummary& summary,const std::string& command
     RecordContextObservation(summary,"Run-dialog history reference: "+command+
         (missingFile?". The referenced executable is currently missing; the history does not establish successful execution, deletion time, an injector or deliberate cleanup":". A name/word match anywhere in this history text does not establish what ran or identify a cheat"));
 }
-inline bool RecordValidatedJavaWriter(ScanSummary& summary,uint32_t sourcePid,uint64_t sourceBorn,
+__declspec(noinline) inline bool RecordValidatedJavaWriter(ScanSummary& summary,uint32_t sourcePid,uint64_t sourceBorn,
         uint64_t sourceRecheckedBorn,uint64_t targetBorn,uint64_t duplicatedTargetBorn,uint32_t duplicatedTargetPid,
         uint32_t rights,const std::string& image) {
     if(!summary.pid||!sourcePid||sourcePid==summary.pid||!sourceBorn||sourceBorn!=sourceRecheckedBorn||
@@ -54,7 +61,7 @@ inline bool RecordValidatedJavaWriter(ScanSummary& summary,uint32_t sourcePid,ui
         "; owner lifetime was rechecked. Names, directories, ports and payload strings were not used. This proves live write capability, not that memory was written or a cheat injected. Launchers, debuggers and diagnostics may also hold these rights.");
     return summary.notes.size()!=before;
 }
-inline void RecordUnlistedImage(ScanSummary& summary,uintptr_t base,const std::string& path,
+__declspec(noinline) inline void RecordUnlistedImage(ScanSummary& summary,uintptr_t base,const std::string& path,
                                 bool executable,bool stable) {
     if(!executable||!stable)return;
     Detection d;d.message="Executable image absent from loader inventory (review)";

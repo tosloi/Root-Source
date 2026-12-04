@@ -55,7 +55,7 @@ inline bool CorrelatedLiveStager(uint32_t selectedPid,uint32_t sourcePid,uint64_
         sameTargetObject&&(access&0x28)==0x28;
 }
 // All times are FILETIME ticks. Process GUIDs prevent reused PIDs from joining unrelated events.
-inline std::vector<InjectionChain> CorrelateInjectionEvents(const std::vector<InjectionEvent>& events,
+__declspec(noinline) inline std::vector<InjectionChain> CorrelateInjectionEvents(const std::vector<InjectionEvent>& events,
         uint32_t pid, const std::string& image, uint64_t born, uint64_t now) {
     std::vector<InjectionChain> result;
     if(!pid||image.empty()||!born||born>now) return result;

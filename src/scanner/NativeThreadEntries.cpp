@@ -6,13 +6,16 @@
 #include <set>
 #include <chrono>
 #include <sstream>
+#include <algorithm>
+#include <initializer_list>
+#include <string_view>
 namespace scanner { namespace {
 bool Read(HANDLE p,uintptr_t a,void* out,size_t bytes){SIZE_T got{};return a&&ReadProcessMemory(p,reinterpret_cast<void*>(a),out,bytes,&got)&&got==bytes;}
 std::string Hex(uintptr_t value){std::ostringstream out;out<<"0x"<<std::hex<<value;return out.str();}
 uint64_t Birth(HANDLE p){FILETIME c{},e{},k{},u{};return GetProcessTimes(p,&c,&e,&k,&u)?(uint64_t(c.dwHighDateTime)<<32)|c.dwLowDateTime:uint64_t{};}
 bool Exec(DWORD flags){return !(flags&(PAGE_GUARD|PAGE_NOACCESS))&&(flags&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY));}
 bool ImageRead(HANDLE p,uintptr_t base,size_t extent,size_t offset,void* out,size_t bytes){return offset<=extent&&bytes<=extent-offset&&Read(p,base+offset,out,bytes);}
-std::map<std::string,uintptr_t> DataExports(HANDLE p,uintptr_t base,size_t extent){
+__declspec(noinline) std::map<std::string,uintptr_t> DataExports(HANDLE p,uintptr_t base,size_t extent){
     std::map<std::string,uintptr_t> found;IMAGE_DOS_HEADER dos{};IMAGE_NT_HEADERS64 nt{};
     if(!ImageRead(p,base,extent,0,&dos,sizeof(dos))||dos.e_magic!=IMAGE_DOS_SIGNATURE||dos.e_lfanew<0||
        !ImageRead(p,base,extent,dos.e_lfanew,&nt,sizeof(nt))||nt.Signature!=IMAGE_NT_SIGNATURE||nt.FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64||
@@ -28,9 +31,30 @@ std::map<std::string,uintptr_t> DataExports(HANDLE p,uintptr_t base,size_t exten
         found[value]=base+rva;
     }return found;
 }
+// Format-only bounded table traversal. Owner strings come from the protected caller;
+// no CodeCache decisions, slot interpretation, findings or rule labels live here.
+struct VmStructRow {std::string owner,name;uintptr_t address{};DWORD isStatic{};std::array<unsigned char,256> bytes{};};
+struct VmStructRows {bool ended{};std::vector<VmStructRow> rows;};
+__declspec(noinline) VmStructRows CollectVmStructRows(HANDLE p,uintptr_t base,size_t extent,uint64_t table,uint64_t stride,
+ uint64_t typeAt,uint64_t fieldAt,uint64_t staticAt,uint64_t addressAt,
+ std::initializer_list<std::string_view> owners,std::chrono::steady_clock::time_point deadline,const std::atomic<bool>& cancel){
+ VmStructRows out;
+ if(stride<8||stride>256||typeAt>stride-8||fieldAt>stride-8||addressAt>stride-8||staticAt>stride-4||table<base||table-base>=extent)return out;
+ auto text=[&](uintptr_t pointer){std::array<char,64> value{};if(pointer<base||pointer>=base+extent)return std::string{};size_t count=std::min<size_t>(63,base+extent-pointer);if(!Read(p,pointer,value.data(),count)||!memchr(value.data(),0,count))return std::string{};return std::string(value.data());};
+ for(size_t i=0;i<4096&&!cancel.load()&&std::chrono::steady_clock::now()<deadline;++i){
+  if(i*stride>extent||table-base>extent-i*stride||stride>extent-(table-base+i*stride))break;
+  VmStructRow row;if(!Read(p,table+i*stride,row.bytes.data(),size_t(stride)))break;
+  uintptr_t type{},field{};memcpy(&type,row.bytes.data()+typeAt,8);memcpy(&field,row.bytes.data()+fieldAt,8);
+  if(!type){out.ended=true;break;}
+  row.owner=text(type);if(std::find(owners.begin(),owners.end(),row.owner)==owners.end())continue;
+  row.name=text(field);memcpy(&row.address,row.bytes.data()+addressAt,8);memcpy(&row.isStatic,row.bytes.data()+staticAt,4);
+  out.rows.push_back(std::move(row));
+ }
+ return out;
+}
 }
 bool OutsideDeclaredCodeCache(uintptr_t a,const JvmCodeCacheBounds& c){return c.valid&&c.low&&c.high>c.low&&a&&(a<c.low||a>=c.high);}
-JvmCodeCacheBounds ReadJvmCodeCacheBounds(HANDLE p,const std::atomic<bool>& cancel){
+__declspec(noinline) JvmCodeCacheBounds ReadJvmCodeCacheBounds(HANDLE p,const std::atomic<bool>& cancel){
     JvmCodeCacheBounds out;if(cancel.load()){out.reason="cancelled";return out;}BOOL wow{};
     if(!IsWow64Process(p,&wow)||wow){out.reason="target architecture unavailable/unsupported";return out;}
     out.pid=GetProcessId(p);out.processBirth=Birth(p);
@@ -46,15 +70,14 @@ JvmCodeCacheBounds ReadJvmCodeCacheBounds(HANDLE p,const std::atomic<bool>& canc
        !exported("gHotSpotVMStructEntryTypeNameOffset",typeAt)||!exported("gHotSpotVMStructEntryFieldNameOffset",fieldAt)||
        !exported("gHotSpotVMStructEntryIsStaticOffset",staticAt)||!exported("gHotSpotVMStructEntryAddressOffset",addressAt)||
        stride<8||stride>256||typeAt>stride-8||fieldAt>stride-8||addressAt>stride-8||staticAt>stride-4||table<base||table>=base+extent){out.reason="HotSpot exported schema unavailable or invalid";return out;}
-    auto text=[&](uintptr_t pointer){std::array<char,64> value{};if(pointer<base||pointer>=base+extent)return std::string{};size_t count=std::min<size_t>(63,base+extent-pointer);if(!Read(p,pointer,value.data(),count)||!memchr(value.data(),0,count))return std::string{};return std::string(value.data());};
-    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);bool ended=false;
-    std::map<std::string,size_t> offsets;
-    for(size_t i=0;i<4096&&!cancel.load()&&std::chrono::steady_clock::now()<deadline;++i){
-        if(i*stride>extent||table-base>extent-i*stride||stride>extent-(table-base+i*stride))break;
-        std::array<unsigned char,256> entry{};if(!Read(p,table+i*stride,entry.data(),size_t(stride)))break;
-        uintptr_t type{},field{},address{};DWORD isStatic{};memcpy(&type,entry.data()+typeAt,8);memcpy(&field,entry.data()+fieldAt,8);memcpy(&address,entry.data()+addressAt,8);memcpy(&isStatic,entry.data()+staticAt,4);
-        if(!type){ended=true;break;}
-        const auto owner=text(type),name=text(field);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(250);
+    const auto candidates=CollectVmStructRows(p,base,extent,table,stride,typeAt,fieldAt,staticAt,addressAt,
+        {"CodeHeap","VirtualSpace","GrowableArrayBase","GrowableArray<int>","CodeCache"},deadline,cancel);
+    bool ended=candidates.ended;std::map<std::string,size_t> offsets;
+    for(const auto& candidate:candidates.rows){
+        if(cancel.load()||std::chrono::steady_clock::now()>=deadline){ended=false;break;}
+        const auto& owner=candidate.owner;const auto& name=candidate.name;
+        const auto address=candidate.address;const auto isStatic=candidate.isStatic;const auto& entry=candidate.bytes;
         if(isStatic==0&&haveOffsets&&offsetAt<=stride-8&&
            (owner=="CodeHeap"||owner=="VirtualSpace"||owner=="GrowableArrayBase"||owner=="GrowableArray<int>")){
             uint64_t offset{};memcpy(&offset,entry.data()+offsetAt,8);
@@ -136,7 +159,7 @@ JvmCacheSegmentState ReadJvmCacheSegment(HANDLE p,uintptr_t address,const JvmCod
     return segment==255?State::UnusedSegment:State::TrackedSegment;
 }
 
-NativeInstructionResult RecordNativeInstruction(HANDLE p,HANDLE thread,uint64_t threadBorn,uintptr_t instruction,const JvmCodeCacheBounds& cache,ScanSummary& s){
+__declspec(noinline) NativeInstructionResult RecordNativeInstruction(HANDLE p,HANDLE thread,uint64_t threadBorn,uintptr_t instruction,const JvmCodeCacheBounds& cache,ScanSummary& s){
     if(!cache.valid)return NativeInstructionResult::Unavailable;
     FILETIME created{},exit{},kernel{},user{};
     if(!threadBorn||!cache.pid||GetProcessId(p)!=cache.pid||Birth(p)!=cache.processBirth||GetProcessIdOfThread(thread)!=cache.pid||
@@ -165,7 +188,7 @@ NativeInstructionResult RecordNativeInstruction(HANDLE p,HANDLE thread,uint64_t 
     s.detections.push_back(std::move(d));return NativeInstructionResult::Recorded;
 }
 
-void ReviewNativeThreadEntries(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
+__declspec(noinline) void ReviewNativeThreadEntries(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
     if(cancel.load())return;auto cache=ReadJvmCodeCacheBounds(p,cancel);
     if(!cache.valid){s.notes.push_back("Headerless native-thread entry review unavailable: "+cache.reason+". No heuristic fallback or clean verdict.");return;}
     const auto processBorn=Birth(p);const DWORD pid=GetProcessId(p);if(!processBorn||!pid){s.notes.push_back("Native-thread entry review unavailable: selected process identity unavailable.");return;}

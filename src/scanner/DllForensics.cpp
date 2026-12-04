@@ -1,5 +1,8 @@
 // C++, src/scanner/DllForensics.cpp, MSVC x64 Native / Windows 10 & 11
 #include "scanner/DllForensics.hpp"
+#include "scanner/DllBackingIdentity.hpp"
+#include "scanner/DllExports.hpp"
+#include "scanner/RemoteExports.hpp"
 #include "scanner/ContextObservations.hpp"
 #include "scanner/ModuleIndicators.hpp"
 #include "scanner/UnloadEvidence.hpp"
@@ -30,9 +33,11 @@
 #include <sstream>
 #include <unordered_set>
 #include <vector>
+#include "scanner/DllTrustPolicy.hpp"
+#include "scanner/NativeLibraryReview.hpp"
 
 namespace scanner {
-namespace {
+namespace dll_review {
 
 std::string HexStr(uintptr_t val) {
     std::ostringstream oss;
@@ -81,20 +86,6 @@ typedef NTSTATUS(NTAPI* NtQueryInformationThread_t)(
 );
 constexpr ULONG kThreadQuerySetWin32StartAddress = 9;
 
-bool HasCheatNamingPattern(const std::string& lowerName) {
-    const auto filename=ModuleFilename(lowerName);
-    static const char* const kCheatPatterns[] = {
-        "vape", "driplite", "drip_", "slinky", "dreamclient", "entropy", "kuraclient", "ravenbplus", "ravenclient", "doomsday",
-        "autoclicker", "cheat", "hack", "injected", "hook_x64", "payload", "aimassist",
-        "autocrystal", "crystalaura", "grimvelocity", "velocityspoof", "reachadjust", "customreach", "reachmodule",
-        "bape_", "xenos", "injector", "bloom", "bloomclient", "dragonite", "dragoniteclient", "mapper.dll", "javainjector"
-    };
-    for (const auto* pat : kCheatPatterns) {
-        if (filename.find(pat) != std::string::npos) return true;
-    }
-    return false;
-}
-
 bool VerifyAuthenticodeSignature(const std::wstring& filePath) {
     if (filePath.empty()) return false;
     WINTRUST_FILE_INFO fileInfo{};
@@ -118,45 +109,7 @@ bool VerifyAuthenticodeSignature(const std::wstring& filePath) {
     return status == ERROR_SUCCESS;
 }
 
-bool IsKnownSystemOrDriverDll(const std::string& lowerName, const std::string& lowerPath = "") {
-    if (HasCheatNamingPattern(lowerName)) return false;
-
-    // Evasion fix #7: Never trust unverified user-writable paths merely by filename
-    if (!lowerPath.empty()) {
-        if (lowerPath.find("\\temp\\") != std::string::npos ||
-            lowerPath.find("\\users\\public\\") != std::string::npos ||
-            lowerPath.find("\\downloads\\") != std::string::npos ||
-            lowerPath.find("\\desktop\\") != std::string::npos ||
-            lowerPath.find("\\appdata\\") != std::string::npos) {
-            return false;
-        }
-    }
-
-    char sysDir[MAX_PATH] = {0};
-    if (GetSystemDirectoryA(sysDir, sizeof(sysDir))) {
-        std::string sysFile = std::string(sysDir) + "\\" + lowerName;
-        if (GetFileAttributesA(sysFile.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-        std::string wbemFile = std::string(sysDir) + "\\wbem\\" + lowerName;
-        if (GetFileAttributesA(wbemFile.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-    }
-    char winDir[MAX_PATH] = {0};
-    if (GetWindowsDirectoryA(winDir, sizeof(winDir))) {
-        std::string winFile = std::string(winDir) + "\\" + lowerName;
-        if (GetFileAttributesA(winFile.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-        std::string wowFile = std::string(winDir) + "\\SysWOW64\\" + lowerName;
-        if (GetFileAttributesA(wowFile.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-        std::string wowWbemFile = std::string(winDir) + "\\SysWOW64\\wbem\\" + lowerName;
-        if (GetFileAttributesA(wowWbemFile.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-    }
-
-    if (!lowerPath.empty() && lowerPath.find("driverstore") != std::string::npos) {
-        return true;
-    }
-
-    return false;
-}
-
-bool IsKnownBenignExtractedNative(const std::string& lowerName, const std::string& lowerPath) {
+__declspec(noinline) bool IsKnownBenignExtractedNative(const std::string& lowerName, const std::string& lowerPath) {
     if (HasCheatNamingPattern(lowerName)) return false;
 
     static const char* const kBenignExtractedLibs[] = {
@@ -198,7 +151,7 @@ bool IsKnownBenignExtractedNative(const std::string& lowerName, const std::strin
     return true;
 }
 
-bool IsJdkOrJreModule(const std::string& lowerName, const std::string& lowerPath) {
+__declspec(noinline) bool IsJdkOrJreModule(const std::string& lowerName, const std::string& lowerPath) {
     static const char* const kJdkDlls[] = {
         "jvm.dll", "java.dll", "awt.dll", "nio.dll", "net.dll", "zip.dll",
         "verify.dll", "management.dll", "management_ext.dll", "sunec.dll",
@@ -233,7 +186,7 @@ bool IsWindowsSystemLocation(const std::string& lowerPath) {
     return lowerPath.starts_with("c:\\windows\\") || lowerPath.starts_with("c:\\winnt\\");
 }
 
-bool IsSideloadableSystemDllName(const std::string& lowerName) {
+__declspec(noinline) bool IsSideloadableSystemDllName(const std::string& lowerName) {
     static const char* const kSysDlls[] = {
         "version.dll", "winmm.dll", "dxgi.dll", "d3d11.dll", "d3d9.dll",
         "d3d12.dll", "opengl32.dll", "glu32.dll", "dbghelp.dll", "uxtheme.dll",
@@ -271,141 +224,7 @@ bool ScanModuleMemoryForCheats(HANDLE process, uintptr_t base, std::string& matc
     return !marker.empty();
 }
 
-bool CheckModuleExports(HANDLE process, uintptr_t modBase, bool& hasAgentOnAttach, bool& hasAgentOnLoad, bool& hasJniGetCreatedVMs) {
-    hasAgentOnAttach = false;
-    hasAgentOnLoad = false;
-    hasJniGetCreatedVMs = false;
 
-    BYTE hdrBuf[4096] = {0};
-    SIZE_T br = 0;
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(modBase), hdrBuf, sizeof(hdrBuf), &br) || br < 512) {
-        return false;
-    }
-
-    auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(hdrBuf);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) > br) {
-        return false;
-    }
-
-    auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(hdrBuf + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        return false;
-    }
-
-    DWORD exportRva = 0;
-    DWORD exportSize = 0;
-    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        auto* opt64 = reinterpret_cast<PIMAGE_OPTIONAL_HEADER64>(&nt->OptionalHeader);
-        exportRva = opt64->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        exportSize = opt64->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-    } else if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
-        auto* opt32 = reinterpret_cast<PIMAGE_OPTIONAL_HEADER32>(&nt->OptionalHeader);
-        exportRva = opt32->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        exportSize = opt32->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-    }
-
-    if (exportRva == 0 || exportSize == 0) return false;
-
-    std::vector<BYTE> expBuf(std::min<DWORD>(exportSize, 512 * 1024));
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(modBase + exportRva), expBuf.data(), expBuf.size(), &br) || br < sizeof(IMAGE_EXPORT_DIRECTORY)) {
-        return false;
-    }
-
-    auto* expDir = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(expBuf.data());
-    DWORD numNames = expDir->NumberOfNames;
-    if (numNames == 0 || numNames > 8192) return false;
-
-    DWORD namesRva = expDir->AddressOfNames;
-    if (namesRva < exportRva || namesRva >= exportRva + exportSize) return false;
-
-    size_t namesOffsetInBuf = namesRva - exportRva;
-    if (namesOffsetInBuf + numNames * sizeof(DWORD) > expBuf.size()) return false;
-
-    auto* pNames = reinterpret_cast<const DWORD*>(expBuf.data() + namesOffsetInBuf);
-    for (DWORD i = 0; i < numNames; ++i) {
-        DWORD nameRva = pNames[i];
-        if (nameRva >= exportRva && nameRva < exportRva + exportSize) {
-            size_t nameOffset = nameRva - exportRva;
-            const char* nameStr = reinterpret_cast<const char*>(expBuf.data() + nameOffset);
-            size_t maxLen = expBuf.size() - nameOffset;
-            size_t len = strnlen(nameStr, maxLen);
-            std::string exportName(nameStr, len);
-            if (exportName == "Agent_OnAttach") hasAgentOnAttach = true;
-            if (exportName == "Agent_OnLoad") hasAgentOnLoad = true;
-            if (exportName == "JNI_GetCreatedJavaVMs") hasJniGetCreatedVMs = true;
-        }
-    }
-    return true;
-}
-
-uintptr_t GetRemoteProcAddress(HANDLE process, uintptr_t modBase, const char* procName) {
-    BYTE hdrBuf[4096] = {0};
-    SIZE_T br = 0;
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(modBase), hdrBuf, sizeof(hdrBuf), &br) || br < 512) {
-        return 0;
-    }
-    auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(hdrBuf);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS) > br) {
-        return 0;
-    }
-    auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(hdrBuf + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
-
-    DWORD exportRva = 0;
-    DWORD exportSize = 0;
-    if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
-        auto* opt64 = reinterpret_cast<PIMAGE_OPTIONAL_HEADER64>(&nt->OptionalHeader);
-        exportRva = opt64->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        exportSize = opt64->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-    } else if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC) {
-        auto* opt32 = reinterpret_cast<PIMAGE_OPTIONAL_HEADER32>(&nt->OptionalHeader);
-        exportRva = opt32->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
-        exportSize = opt32->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
-    }
-    if (exportRva == 0 || exportSize == 0) return 0;
-
-    std::vector<BYTE> expBuf(std::min<DWORD>(exportSize, 512 * 1024));
-    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(modBase + exportRva), expBuf.data(), expBuf.size(), &br) || br < sizeof(IMAGE_EXPORT_DIRECTORY)) {
-        return 0;
-    }
-    auto* expDir = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(expBuf.data());
-    DWORD numNames = expDir->NumberOfNames;
-    DWORD numFunctions = expDir->NumberOfFunctions;
-    if (numNames == 0 || numFunctions == 0 || numNames > 8192) return 0;
-
-    DWORD namesRva = expDir->AddressOfNames;
-    DWORD funcsRva = expDir->AddressOfFunctions;
-    DWORD ordsRva = expDir->AddressOfNameOrdinals;
-    if (namesRva < exportRva || namesRva >= exportRva + exportSize) return 0;
-    if (funcsRva < exportRva || funcsRva >= exportRva + exportSize) return 0;
-    if (ordsRva < exportRva || ordsRva >= exportRva + exportSize) return 0;
-
-    size_t namesOff = namesRva - exportRva;
-    size_t funcsOff = funcsRva - exportRva;
-    size_t ordsOff = ordsRva - exportRva;
-
-    if (namesOff + numNames * 4 > expBuf.size() || ordsOff + numNames * 2 > expBuf.size() || funcsOff + numFunctions * 4 > expBuf.size()) return 0;
-
-    auto* pNames = reinterpret_cast<const DWORD*>(expBuf.data() + namesOff);
-    auto* pOrds = reinterpret_cast<const WORD*>(expBuf.data() + ordsOff);
-    auto* pFuncs = reinterpret_cast<const DWORD*>(expBuf.data() + funcsOff);
-
-    for (DWORD i = 0; i < numNames; ++i) {
-        DWORD nameRva = pNames[i];
-        if (nameRva >= exportRva && nameRva < exportRva + exportSize) {
-            size_t nOffset = nameRva - exportRva;
-            const char* nStr = reinterpret_cast<const char*>(expBuf.data() + nOffset);
-            if (strcmp(nStr, procName) == 0) {
-                WORD ordinal = pOrds[i];
-                if (ordinal < numFunctions) {
-                    DWORD funcRva = pFuncs[ordinal];
-                    return modBase + funcRva;
-                }
-            }
-        }
-    }
-    return 0;
-}
 
 bool DecodePrologueHook(HANDLE process, uintptr_t funcAddr, uintptr_t& destAddr, std::string& hookType) {
     return scanner::AnalyzeFunctionPrologue(process, funcAddr, destAddr, hookType);
@@ -429,7 +248,20 @@ bool ContainsEmbeddedPeSections(const BYTE* data, size_t len) {
     return (matchCount >= 2);
 }
 
-} // namespace
+} // namespace dll_review
+using namespace dll_review;
+
+__declspec(noinline) bool CheckModuleExports(HANDLE process, uintptr_t modBase, bool& hasAgentOnAttach, bool& hasAgentOnLoad, bool& hasJniGetCreatedVMs) {
+    hasAgentOnAttach=hasAgentOnLoad=hasJniGetCreatedVMs=false;
+    const auto exports=ReadDllExports(process,modBase);if(!exports.valid)return false;
+    for(const auto& item:exports.named)if(!item.forwarded){
+        hasAgentOnAttach|=item.name=="Agent_OnAttach";
+        hasAgentOnLoad|=item.name=="Agent_OnLoad";
+        hasJniGetCreatedVMs|=item.name=="JNI_GetCreatedJavaVMs";
+    }
+    return true;
+}
+
 
 std::string DevicePathToDrivePath(const std::string& devPath) {
     if (devPath.empty()) return {};
@@ -535,7 +367,8 @@ std::string ResolveDllLocationFromMemory(HANDLE process, uintptr_t base) {
 
 void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalRecord>& journalRecords,
                      ScanSummary& summary, const std::atomic<bool>& cancel) {
-    if (!process) return;
+    if (!process || cancel.load()) return;
+    ReviewUnattributedNativeLibraries(process,pid,summary,cancel);
 
     std::unordered_set<std::string> reported;
     auto Emit = [&](const std::string& title, Severity sev, const std::string& evidence, uintptr_t addr = 0, const std::string& file = "") {
@@ -557,7 +390,11 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
     std::vector<std::pair<uintptr_t, uintptr_t>> pebModuleRanges;
     std::vector<std::string> loadedModulePaths;
     std::vector<std::pair<std::string, uintptr_t>> loadedModules;
+    struct ExportModuleExtent{std::string name;uintptr_t base,end;};
+    std::vector<ExportModuleExtent> exportModules;
     bool moduleInventoryComplete=false;
+    size_t identityChecked=0,identityUnavailable=0,identityOutsideScope=0,exportsUnavailable=0;bool identityLimited=false;
+    std::chrono::steady_clock::duration identityWork{};
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (snap != INVALID_HANDLE_VALUE) {
@@ -567,24 +404,41 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
             do {
                 uintptr_t base = reinterpret_cast<uintptr_t>(me.modBaseAddr);
                 pebModuleBases.insert(base);
-                pebModuleRanges.emplace_back(base, base + me.modBaseSize);
+                if(me.modBaseSize<=UINTPTR_MAX-base)pebModuleRanges.emplace_back(base, base + me.modBaseSize);
 
                 std::string path = Utf8FromWChar(me.szExePath, wcslen(me.szExePath));
                 std::string name = Utf8FromWChar(me.szModule, wcslen(me.szModule));
                 loadedModulePaths.push_back(path);
                 loadedModules.emplace_back(name, base);
+                if(me.modBaseSize<=UINTPTR_MAX-base)exportModules.push_back({name,base,base+me.modBaseSize});
 
                 // Check exports: JVMTI agents (Agent_OnAttach / Agent_OnLoad) and JNI VM acquisition
                 bool hasAgentOnAttach = false;
                 bool hasAgentOnLoad = false;
                 bool hasJniGetCreatedVMs = false;
-                CheckModuleExports(process, base, hasAgentOnAttach, hasAgentOnLoad, hasJniGetCreatedVMs);
+                if(!CheckModuleExports(process, base, hasAgentOnAttach, hasAgentOnLoad, hasJniGetCreatedVMs))++exportsUnavailable;
 
                 std::string lowerPath = ToLowerStr(path);
                 std::string lowerName = ToLowerStr(name);
 
+                if(IsDeclaredDllImage(process,base)){
+                if(!cancel.load()&&identityChecked<128&&identityWork<std::chrono::seconds(1)){
+                    ++identityChecked;const auto identityStarted=std::chrono::steady_clock::now();
+                    const auto identity=InspectDllBackingIdentity(process,pid,base,me.szExePath);identityWork+=std::chrono::steady_clock::now()-identityStarted;
+                    if(identity.relation==DllBackingRelation::Different){
+                        Emit("Loaded DLL backing file differs from loader path (review)",Severity::Suspicious,
+                            "Kernel-reported mapped path '"+Utf8FromWChar(identity.mappedPath.data(),identity.mappedPath.size())+
+                            "' and loader-reported path '"+path+"' resolve to different current volume/file IDs on two checks. "
+                            "Process lifetime, image mapping and kernel path were rechecked. This does not prove injection, a cheat or which metadata changed. "
+                            "Current path identities are not an attestation of the file object at original mapping time; aliases to the same file do not trigger this review.",
+                            base,Utf8FromWChar(identity.mappedPath.data(),identity.mappedPath.size()));
+                    }else if(identity.relation==DllBackingRelation::Unavailable)++identityUnavailable;
+                }else identityLimited=true;
+
+                }else ++identityOutsideScope;
+
                 if (lowerName.ends_with(".exe")) {
-                    continue; // Skip main process executable
+                    continue; // Preserve the legacy heuristic scope; identity above uses DLL headers, not names.
                 }
 
                 if (hasAgentOnAttach || hasAgentOnLoad) {
@@ -749,6 +603,7 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
         }
         CloseHandle(snap);
     }
+    summary.notes.push_back("DLL export review: "+std::to_string(exportsUnavailable)+" unavailable/unsupported observations. Complete matching header/directory rereads, image and actual-buffer extents, name terminators, ordinal and function bounds required. Forwarders are not instruction addresses. 512-KiB directory, 8192 named exports, 65536 functions and 256-KiB name-work bounds; unavailable is not absence of an export.");
     if(!moduleInventoryComplete)summary.notes.push_back("Module inventory incomplete; absence from this inventory cannot establish an unlisted image.");
 
     // Thread sampling is centralized in RunAdvancedDetections to avoid
@@ -863,26 +718,11 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
             { "ws2_32.dll", "WSASend" }
         };
 
+        size_t unresolvedHookExports=0;
         for (const auto& api : kCriticalApis) {
             if (cancel.load()) break;
-
-            uintptr_t funcAddr = 0;
-            for (const auto& [mName, mBase] : loadedModules) {
-                if (ToLowerStr(mName) == api.mod) {
-                    funcAddr = GetRemoteProcAddress(process, mBase, api.fn);
-                    break;
-                }
-            }
-            if (funcAddr == 0) {
-                HMODULE hMod = GetModuleHandleA(api.mod);
-                if (hMod) {
-                    FARPROC proc = GetProcAddress(hMod, api.fn);
-                    if (proc) {
-                        funcAddr = reinterpret_cast<uintptr_t>(proc);
-                    }
-                }
-            }
-            if (funcAddr == 0) continue;
+            const auto funcAddr=RemoteExportChain(process,exportModules,api.mod,api.fn);
+            if(!funcAddr){++unresolvedHookExports;continue;}
 
             uintptr_t destAddr = 0;
             std::string hookType;
@@ -963,6 +803,7 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                 }
             }
         }
+        summary.notes.push_back("DLL hook export resolution: "+std::to_string(unresolvedHookExports)+" target exports unavailable. Named/ordinal forwarders resolve only through the selected target module inventory with bounded chains; local-process addresses are never substituted. Missing API-set hosts and unsupported target layouts remain coverage gaps.");
     }
 
     // 5. Virtual Memory Walk: Unlinked PEB, Wiped Headers, Residual Heap DLL Paths
@@ -1190,11 +1031,8 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
                             }
                         }
                         if (stackStringWrites >= 4) {
-                            Emit("Stack-String Obfuscation in Unbacked Memory",
-                                 Severity::Detect,
-                                 "Unbacked executable memory at " + HexStr(base) + " contains dense x64 stack-string construction opcodes (" +
-                                 std::to_string(stackStringWrites) + " stack writes). Obfuscated strings assembled at runtime to evade signature scanning.",
-                                 base, "In-Memory Code @ " + HexStr(base));
+                            RecordContextObservation(summary, "Executable memory at " + HexStr(base) + " contains " +
+                                std::to_string(stackStringWrites) + " stack-write opcode patterns. Ordinary compiled/JIT code can match; no string reconstruction, obfuscation intent or injection was established");
                         }
 
                         // Check for runtime code decryption XOR loop stub
@@ -1288,6 +1126,10 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
         addr = next;
     }
 
+    summary.notes.push_back("DLL backing-identity review: "+std::to_string(identityChecked)+" modules, "+std::to_string(identityUnavailable)+
+        " unavailable/unstable file identities, "+std::to_string(identityOutsideScope)+" images without a stable DLL header"+(identityLimited?"; limit/cancellation reached":"")+
+        ". Fixed local-volume files only, redirect traversal rejected, two file-ID reads and stable process/mapping checks. 128-module/one-second work budget; missing or inaccessible paths are coverage gaps, not mismatches. Identity scope uses matching header-declared DLL images independent of extension; main executables and unavailable/changing headers are outside scope. Other legacy heuristics retain their executable-name exclusion; no directory or host-signature exemption applies to identity review.");
+
     // 6. Relocation-aware, bounded image code comparison. Neither writable
     // permissions nor a private working-set page proves external modification.
     const auto imageDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(4);
@@ -1349,11 +1191,11 @@ void RunDllForensics(HANDLE process, uint32_t pid, const std::vector<UsnJournalR
         }
         if(stableChunks){
             ++imageChanged;
-            Emit(substantial?"Substantial image code difference (review)":"Small image code difference (review)",Severity::Suspicious,
-                "Module '"+modName+"' differs from its current disk image in "+std::to_string(changedBytes)+
+            const auto evidence="Module '"+modName+"' differs from its current disk image in "+std::to_string(changedBytes)+
                 " bytes across "+std::to_string(stableChunks)+" sampled chunks after standard x64 relocation normalization. Two reads agree for each reported chunk; image header identity fields match. "
-                "Small changes are retained for review, not attributed to an injector. This is not an attested clean baseline. Legitimate instrumentation, updates, or custom loaders remain possible.",
-                firstChanged,Utf8FromWChar(modPath,wcslen(modPath)));
+                "This is not an attested clean baseline. Legitimate instrumentation, updates, or custom loaders remain possible.";
+            if(substantial)Emit("Substantial image code difference (review)",Severity::Suspicious,evidence,firstChanged,Utf8FromWChar(modPath,wcslen(modPath)));
+            else RecordContextObservation(summary,evidence+" Small differences alone do not identify an injector; backing file "+Utf8FromWChar(modPath,wcslen(modPath)));
         }
     }
     summary.notes.push_back("Image code comparison: "+std::to_string(imageCompared)+" chunks compared; "+std::to_string(imageChanged)+

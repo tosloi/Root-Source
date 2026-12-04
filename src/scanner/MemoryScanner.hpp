@@ -14,6 +14,13 @@ enum class Severity {
     Warning,
     Suspicious
 };
+#ifdef ROOT_TECHNICAL_REPORT
+struct TechnicalMemoryMatch {
+    uintptr_t address{};
+    std::string pattern,bytesHex;
+    size_t matchedBytes{};
+};
+#endif
 
 struct Detection {
     std::string timestamp;
@@ -26,12 +33,28 @@ struct Detection {
     std::string sourceFile;
     std::string evidence;
     std::string fileHash;
+    std::string ruleId,ruleSource,ruleVersion;
+    std::string signatureState,publisher,issuer,evidenceScope;
+#ifdef ROOT_TECHNICAL_REPORT
+    std::vector<TechnicalMemoryMatch> memoryMatches;
+#endif
 };
 
 struct ScanOptions {
     std::string generatedBy;
 };
 
+struct AccountReference {
+    std::string service; // minecraft or discord
+    std::string name;
+    std::string id;
+    std::string source; // Explicit provenance, never an authentication claim.
+};
+struct ScanActivity {
+    std::string code;
+    std::string status; // observed, limited, unavailable, not_checked
+    size_t count{};
+};
 struct ScanSummary {
     uint32_t pid{0};
     std::string processStartTime;
@@ -46,6 +69,11 @@ struct ScanSummary {
     std::size_t bytesSkipped{0};
     std::size_t signatureCount{0};
     std::vector<std::string> notes;
+    std::vector<AccountReference> accountReferences;
+    std::vector<ScanActivity> activity;
+#ifdef ROOT_TECHNICAL_REPORT
+    std::vector<Detection> technicalObservations;
+#endif
 };
 
 class MemoryScanner {
@@ -63,7 +91,7 @@ public:
 
 private:
     void Worker(uint32_t pid, ScanOptions options, std::string processStartTime);
-    void RegisterDetection(ScanSummary& summary, std::string key, Severity severity, uintptr_t address, uintptr_t baseAddress);
+    Detection& RegisterDetection(ScanSummary& summary, std::string key, Severity severity, uintptr_t address, uintptr_t baseAddress);
     static std::string NowTimestamp();
     static std::string ToLower(std::string value);
     static std::vector<std::string> CheckWindowsServices();

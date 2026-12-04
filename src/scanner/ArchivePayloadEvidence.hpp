@@ -1,10 +1,14 @@
 #pragma once
 #include <string_view>
+#include "scanner/CompressedResourcePrefix.hpp"
 #include <cstdint>
 #include <cstring>
 namespace scanner {
-enum class ArchivePrefixKind {None,NativeCandidate,JavaClass,Zip,Png};
+enum class ArchivePrefixKind {None,NativeCandidate,JavaClass,Zip,Png,Compressed,Base64Zip};
+inline bool HasBase64ArchivePrefix(std::string_view b){return b.starts_with("UEsD")||b.starts_with("UEsF");}
 inline ArchivePrefixKind ClassifyArchivePrefix(std::string_view bytes){
+    if(HasBase64ArchivePrefix(bytes))return ArchivePrefixKind::Base64Zip;
+    if(HasCompressedResourceHeader(bytes))return ArchivePrefixKind::Compressed;
     if(bytes.size()>=2&&bytes[0]=='M'&&bytes[1]=='Z')return ArchivePrefixKind::NativeCandidate;
     if(bytes.size()<4)return ArchivePrefixKind::None;
     const auto* p=reinterpret_cast<const unsigned char*>(bytes.data());

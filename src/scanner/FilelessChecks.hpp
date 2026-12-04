@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cctype>
 namespace scanner {
-inline std::string FilelessIndicator(std::string text) {
+__declspec(noinline) inline std::string FilelessIndicator(std::string text) {
     std::transform(text.begin(),text.end(),text.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
     auto has=[&](const char* token){return text.find(token)!=std::string::npos;};
     if(has("downloadstring") && (has("invoke-expression") || has("iex ") || has("iex(")))

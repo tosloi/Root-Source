@@ -128,6 +128,7 @@ public:
         if(!end){result.complete=false;if(result.reason.empty())result.reason="PNG end unavailable";return result;}
         if(at<b.size())Scan(b.substr(at),"PNG trailing bytes after IEND");
         std::map<std::string,std::pair<std::string,size_t>> groups;
+        std::string orderedAncillary,lastAncillaryType;size_t orderedPieces=0;bool mixedTypes=false,orderedComplete=true;
         for(const auto& chunk:chunks){
             if(!Active())break;auto type=std::string_view(chunk.type),data=chunk.data;
             if(type=="IDAT"){if(Spend(data.size()))compressedImage.append(data);continue;}
@@ -149,10 +150,21 @@ public:
             // No directory-wide or arbitrary filename-based piece guessing.
             if(type[0]>='a'&&type[0]<='z'&&type!="iCCP"&&type!="eXIf"&&type!="acTL"&&type!="fcTL"&&type!="fdAT"){
                 if(groups.size()>=32&&!groups.contains(chunk.type)){result.limited=true;result.complete=false;result.reason="ancillary group bound";continue;}
-                if(Spend(data.size())){auto& group=groups[chunk.type];group.first.append(data);++group.second;}
+                if(Spend(data.size())){
+                    auto& group=groups[chunk.type];group.first.append(data);++group.second;
+                    if(orderedComplete&&Spend(data.size())){
+                        orderedAncillary.append(data);++orderedPieces;
+                        mixedTypes|=!lastAncillaryType.empty()&&lastAncillaryType!=chunk.type;lastAncillaryType=chunk.type;
+                    }else orderedComplete=false;
+                }
             }
         }
         for(const auto& [type,group]:groups){Text(group.first,"PNG ancillary "+type+(group.second>1?" reassembled chunks":" chunk"));}
+        // File-order reassembly is only a static content hypothesis. Require a
+        // complete native layout; ordinary chunk data/text does not become a finding.
+        // Prefer the existing precise same-type route and avoid duplicate reports.
+        if(result.findings.empty()&&orderedComplete&&mixedTypes&&orderedPieces>1)
+            Text(orderedAncillary,"PNG mixed ancillary chunks in file order (static reassembly)");
         if(!compressedImage.empty()){auto expanded=Inflate(compressedImage);if(!expanded.empty())Scan(expanded,"PNG inflated IDAT stream");}
         return result;
     }

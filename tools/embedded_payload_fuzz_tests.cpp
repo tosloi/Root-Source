@@ -11,6 +11,9 @@ int main(int argc,char** argv){try{
     const auto build=std::filesystem::absolute(argv[0]).parent_path();std::ifstream file(build/"ClrPayloadCarrier.exe",std::ios::binary);
     if(!file)throw std::runtime_error("compiled CLR mutation seed missing");const std::string clrSeed((std::istreambuf_iterator<char>(file)),{});
     if(scanner::InspectClrPayloadChunks(clrSeed,cancel).findings.size()!=2)throw std::runtime_error("CLR seed does not reach reconstruction");
+    std::ifstream concatFile(build/"ClrConcatCarrier.exe",std::ios::binary);if(!concatFile)throw std::runtime_error("compiled concatenation seed missing");
+    const std::string concatSeed((std::istreambuf_iterator<char>(concatFile)),{});
+    if(scanner::InspectClrPayloadChunks(concatSeed,cancel).findings.size()!=2)throw std::runtime_error("concat seed does not reach reconstruction");
     auto next=[&](){state^=state<<13;state^=state>>17;state^=state<<5;return state;};
     const auto begin=std::chrono::steady_clock::now();size_t found=0,partial=0;
     for(unsigned iteration=0;iteration<12000;++iteration){
@@ -30,7 +33,7 @@ int main(int argc,char** argv){try{
         found+=result.findings.size();partial+=!result.complete;
         // Exercise the standalone validator on arbitrary alignments and bytes.
         if(!bytes.empty())scanner::ValidateEmbeddedPe(std::string_view(bytes).substr(next()%bytes.size()));
-        auto host=iteration%2?clrSeed:payload_fixture::HostResource(seeds[iteration%seeds.size()].second);
+        auto host=iteration%3==0?clrSeed:iteration%3==1?concatSeed:payload_fixture::HostResource(seeds[iteration%seeds.size()].second);
         switch(iteration%5){
             case 0:host.resize(next()%(host.size()+1));break;
             case 1:for(unsigned i=0;i<1+iteration%8;++i)host[next()%host.size()]=char(next());break;

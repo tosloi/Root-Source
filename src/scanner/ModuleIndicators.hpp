@@ -8,7 +8,7 @@ inline std::string_view ModuleFilename(std::string_view path) {
 }
 // Generic words and authentication-library names are not client identities.
 // Match complete identifiers so exports such as reauthenticate cannot match eauth.
-inline std::string_view SpecificModuleIndicator(std::string_view lowerBytes) {
+__declspec(noinline) inline std::string_view SpecificModuleIndicator(std::string_view lowerBytes) {
     constexpr std::string_view markers[] = {
         "vapeclient", "dripclient", "dreamclient", "kuraclient", "ravenbplus",
         "ravenclient", "bloomclient", "bloommodulebridge", "unloadbloom",

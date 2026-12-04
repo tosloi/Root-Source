@@ -1,0 +1,4 @@
+#include "scanner/NativeLoaderCapture.hpp"
+#include <iostream>
+int main(int argc,char**argv){if(argc!=2)return 2;auto pid=std::stoul(argv[1]);HANDLE p=OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ|SYNCHRONIZE,FALSE,pid);if(!p)return 3;const auto birth=scanner::LoaderBirth(p);std::atomic<bool> cancel{};auto deadline=std::chrono::steady_clock::now()+std::chrono::minutes(6);std::cout<<"ARMED PID "<<pid<<"\n"<<std::flush;
+ while(std::chrono::steady_clock::now()<deadline&&WaitForSingleObject(p,0)==WAIT_TIMEOUT&&scanner::LoaderBirth(p)==birth){auto base=scanner::FindNativeLoader(p,cancel);if(base){auto j=scanner::LoaderRecord(pid,birth,base);bool saved=scanner::SaveLoaderRecord(j);std::cout<<"CAPTURED complete native loader code; saved="<<saved<<"\n";CloseHandle(p);return saved?0:4;}Sleep(25);}CloseHandle(p);std::cout<<"No capture; target ended or six-minute bound reached.\n";return 1;}

@@ -1,7 +1,17 @@
+#ifdef ROOT_USE_VMP
+#include "scanner/UserSignatures.hpp"
+#include "protection/Integrity.hpp"
+#endif
 #include "scanner/JvmLaunchInputs.hpp"
 #include <iostream>
 #include <stdexcept>
 int main(){try{
+#ifdef ROOT_USE_VMP
+ if(!protection::Initialize()||!protection::Healthy())return 10;
+ struct StopProtection{~StopProtection(){protection::Shutdown();}} stopProtection;
+ if(scanner::UserSignatures.size()!=1005)return 11;
+#endif
+
     using namespace scanner;unsigned count=0;auto expect=[&](bool ok,const char* name){++count;if(!ok)throw std::runtime_error(name);};
     auto review=[](std::vector<std::wstring> args){return ReviewJavaArgumentPolicy(args,"owned fixture");};
     expect(review({L"-Xmx2G",L"-XX:+UseG1GC"}).findings.empty(),"ordinary runtime options clean");
@@ -41,5 +51,9 @@ int main(){try{
     expect(legacy.size()==2&&!legacy[0].file&&legacy[0].path==L"jdwp"&&legacy[1].path==L"hprof","legacy native-agent references without options");
     expect(StartupAgents({L"javaw.exe",L"-cp",L"-javaagent:classpath-name.jar"}).empty(),"agent-looking classpath operand not a startup agent");
     expect(StartupAgents({L"-jar",L"-javaagent:main-jar-name.jar"}).empty(),"main archive operand not a startup agent");
-    std::cout<<"PASS "<<count<<" Java argument policy, redaction, precedence and benign-option checks\n";return 0;
+    
+#ifdef ROOT_USE_VMP
+ if(!protection::VerifyNow()||!protection::Healthy())return 14;
+#endif
+ std::cout<<"PASS "<<count<<" Java argument policy, redaction, precedence and benign-option checks\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

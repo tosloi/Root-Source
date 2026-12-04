@@ -1,20 +1,42 @@
+#ifdef ROOT_USE_VMP
+#include "scanner/UserSignatures.hpp"
+#include "protection/Integrity.hpp"
+#endif
 #include "scanner/ContextObservations.hpp"
 #include "scanner/AttachArtifactEvidence.hpp"
 #include "scanner/JournalRecordEvidence.hpp"
 #include "scanner/ExecutionReview.hpp"
 #include "scanner/ModuleIndicators.hpp"
 #include "scanner/KnownClientEvidence.hpp"
+#include "scanner/KnownModArchives.hpp"
+#include "scanner/ReviewedCombatCohort.hpp"
+#include "report/PublicFinding.hpp"
 #include "scanner/StagerIndicators.hpp"
 #include <stdexcept>
 #include <iostream>
 int main() {
+#ifdef ROOT_USE_VMP
+ if(!protection::Initialize()||!protection::Healthy())return 10;
+ struct StopProtection{~StopProtection(){protection::Shutdown();}} stopProtection;
+ if(scanner::UserSignatures.size()!=1005)return 11;
+#endif
+
     auto expect=[](bool ok){if(!ok)throw std::runtime_error("Context attribution regression");};
+    {using Cohort=scanner::ReviewedCombatCohort;Cohort c;expect(!c.Complete());
+     for(size_t i=0;i<2;++i){const auto& id=Cohort::identities[i];c.Observe(id.bytes,id.sha256);c.Observe(id.bytes,id.sha256);expect(!c.Complete());}
+     const auto& last=Cohort::identities[2];c.Observe(last.bytes+1,last.sha256);expect(!c.Complete());
+     c.Observe(last.bytes,std::string(64,'0'));expect(!c.Complete());c.Observe(last.bytes,last.sha256);expect(c.Complete());
+     expect(!Cohort::CandidateSize(0));Cohort fake;fake.Observe(5918,"continuity");expect(!fake.Complete());}
     expect(scanner::ParseAttachArtifactPid(L".attach_pid42",L".attach_pid")==42);
     expect(scanner::ParseAttachArtifactPid(L".attach_pid4294967295",L".attach_pid")==0xffffffff);
     for(const auto* name:{L".attach_pid42junk",L".attach_pid4294967296",L".attach_pid",L".attach_pid-42",L".attach_pid0",L".ATTACH_PID42"})
         expect(!scanner::ParseAttachArtifactPid(name,L".attach_pid"));
     expect(scanner::AttachLifetimeMatches(100,100));
     expect(!scanner::AttachLifetimeMatches(100,101)&&!scanner::AttachLifetimeMatches(0,0)&&!scanner::AttachLifetimeMatches(100,0));
+    scanner::ScanSummary namespaceContext;scanner::Detection nameOnly;nameOnly.message="Whoami ghost client: me/foksha/whoami/WhoamiClient";nameOnly.address=123;
+    expect(scanner::RecordNameOnlyModMemory(namespaceContext,nameOnly));expect(namespaceContext.detections.empty()&&namespaceContext.notes.size()==1);
+    nameOnly.sourceFile="C:/mods/example.jar";expect(!scanner::RecordNameOnlyModMemory(namespaceContext,nameOnly));
+    nameOnly.sourceFile.clear();nameOnly.message="Unbacked executable PE image";expect(!scanner::RecordNameOnlyModMemory(namespaceContext,nameOnly));
     scanner::ScanSummary attachContext;
     scanner::RecordAttachArtifactContext(attachContext,42,{"live request filename"});
     expect(attachContext.detections.empty()&&attachContext.notes.size()==1);
@@ -50,7 +72,18 @@ int main() {
     expect(!scanner::RetainKnownClientMemoryObservation(clientMarker));
     expect(scanner::IsSuppliedDoomsdayArchive("bdcb9bd162125d9831878e8494046dfc9411a7625e4ca1772ba91b0f87aaae09"));
     expect(!scanner::IsSuppliedDoomsdayArchive("bdcb9bd162125d9831878e8494046dfc9411a7625e4ca1772ba91b0f87aaae00"));
-    expect(scanner::ModuleFilename("c:\\users\\king of bloom\\temp\\liblame4j.dll")=="liblame4j.dll");
+    for(const auto& item:scanner::KnownModArchives){
+        expect(scanner::FindKnownModArchive(item.sha256)==&item);
+        auto upper=std::string(item.sha256);for(auto& c:upper)if(c>='a'&&c<='f')c-=32;
+        expect(scanner::FindKnownModArchive(upper)==&item);
+        auto changed=std::string(item.sha256);changed.back()=changed.back()=='0'?'1':'0';expect(!scanner::FindKnownModArchive(changed));
+        expect(!scanner::FindKnownModArchive(item.name));
+        scanner::Detection identity;identity.message=std::string(item.name)+" archive identified (review)";identity.evidence="private address 0x123456 "+std::string(item.sha256);
+        const auto publicInfo=report::DescribeFinding(identity,identity.message);
+        expect(publicInfo.name==std::string(item.name)+" archive (review)"&&publicInfo.explanation.find("does not establish")!=std::string::npos&&publicInfo.explanation.find(item.sha256)==std::string::npos);
+    }
+    expect(!scanner::FindKnownModArchive(std::string(63,'0'))&&!scanner::FindKnownModArchive(std::string(64,'z'))&&!scanner::FindKnownModArchive(std::string(65,'0')));
+    expect(scanner::ModuleFilename("c:\\users\\ExampleUser\\temp\\liblame4j.dll")=="liblame4j.dll");
     expect(scanner::ModuleFilename("c:/users/cheat/inject/java.dll")=="java.dll");
     expect(scanner::ModuleFilename("bloomclient.dll")=="bloomclient.dll");
     const std::string stager = "http://localhost:49152/a.png DownloadData WriteProcessMemory javaw";
@@ -68,6 +101,16 @@ int main() {
     expect(scanner::SpecificModuleIndicator("bloommodulebridge") == "bloommodulebridge");
     expect(scanner::SpecificModuleIndicator("prefix/bloomclient/Class") == "bloomclient");
     expect(scanner::SpecificModuleIndicator("ravenclient") == "ravenclient");
+    for(const std::string marker:{"vapeclient","dripclient","dreamclient","kuraclient","ravenbplus",
+            "ravenclient","bloomclient","bloommodulebridge","unloadbloom","dragoniteclient",
+            "desirable.cc"}){
+        expect(scanner::SpecificModuleIndicator("/"+marker+"/") == std::string_view(marker));
+        expect(scanner::SpecificModuleIndicator("x"+marker).empty());
+        expect(scanner::SpecificModuleIndicator(marker+"x").empty());
+        expect(scanner::SpecificModuleIndicator("_"+marker).empty());
+        expect(scanner::SpecificModuleIndicator(marker+"_").empty());
+    }
+    expect(scanner::SpecificModuleIndicator("dragoniteclient.fun") == "dragoniteclient");
     using scanner::TcpObservation;
     TcpObservation java{2124,5,0x0100007f,100,0x0100007f,200};
     TcpObservation launcher{3333,5,0x0100007f,200,0x0100007f,100};
@@ -105,8 +148,8 @@ int main() {
     scanner::ScanSummary nativeSummary;
     for(const auto* path:{
         R"(C:\Program Files\TikTok LIVE Studio\1.37.2\resources\app\electron\sdk\lib\MediaSDK_V2\plugins\game_detour_64.dll)",
-        R"(C:\Users\kacpe\AppData\Local\Temp\liblame4j-290c3436fe9f7c2b8e165ddcb5ad66ce\liblame4j.dll)",
-        R"(C:\Users\kacpe\AppData\Roaming\.ogulniega\minecraft\versions\fabric-1.21.11-0.19.5\fabric-1.21.11-0.19.5-natives\shaderc.dll)",
+        R"(C:\Users\ExampleUser\AppData\Local\Temp\liblame4j-290c3436fe9f7c2b8e165ddcb5ad66ce\liblame4j.dll)",
+        R"(C:\Users\ExampleUser\AppData\Roaming\.ogulniega\minecraft\versions\fabric-1.21.11-0.19.5\fabric-1.21.11-0.19.5-natives\shaderc.dll)",
         R"(C:\Users\test\Downloads\unknown.dll)"}) {
         scanner::RecordNativeModuleObservation(nativeSummary,path);
         scanner::RecordNativeModuleObservation(nativeSummary,path);
@@ -129,8 +172,22 @@ int main() {
     expect(reportRegression.detections.empty()&&reportRegression.notes.size()==1);
     expect(scanner::RecordValidatedJavaWriter(reportRegression,22313,1,1,2,2,9988,0x28,"C:\\Fixture\\unknown.exe"));
     expect(reportRegression.detections.empty()&&reportRegression.notes.size()==2);
+    scanner::ScanSummary contextOnly;
+    scanner::Detection observation;observation.message="Installation file location present (context)";
+    observation.sourceFile="C:\\Fixture\\real\\installation.dat";
+    scanner::RecordNonVerdictObservation(contextOnly,observation);
+    expect(contextOnly.detections.empty()&&contextOnly.notes.size()==1);
+#ifdef ROOT_TECHNICAL_REPORT
+    expect(contextOnly.technicalObservations.size()==1);
+    expect(contextOnly.technicalObservations.front().sourceFile==observation.sourceFile);
+#endif
+    scanner::RecordUnlistedImage(contextOnly,0x140000000,"C:\\Fixture\\unknown.dll",true,true);
+    expect(contextOnly.detections.size()==1); // Independent image anomaly still reports.
     constexpr uint64_t hour=3600ULL*10000000,now=10*hour;
     expect(scanner::RecentExecution(now-hour,now));expect(scanner::RecentExecution(now-2*hour,now));
     expect(!scanner::RecentExecution(now-2*hour-1,now));expect(!scanner::RecentExecution(now+1,now));expect(!scanner::RecentExecution(0,now));
+#ifdef ROOT_USE_VMP
+ if(!protection::VerifyNow()||!protection::Healthy())return 12;
+#endif
     std::cout<<"PASS socket attribution, writer lifetime/rights validation, two-hour boundaries, benign context and deduplication\n";
 }

@@ -6,8 +6,7 @@
 
 namespace scanner {
 // Text capability combination only. Never an execution or target attribution verdict.
-inline bool HasInlineJavaStagerIndicators(std::string_view bytes) {
-    auto matches=[](std::string text){
+__declspec(noinline) inline bool ReviewInlineJavaStagerText(std::string text){
         for(auto& c:text)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         auto has=[&](const char* s){return text.find(s)!=text.npos;};
         const bool task=has("<usingtask")&&(has("codetaskfactory")||has("roslyncodetaskfactory"));
@@ -17,14 +16,15 @@ inline bool HasInlineJavaStagerIndicators(std::string_view bytes) {
         const bool write=has("writeprocessmemory")||has("ntwritevirtualmemory")||has("zwwritevirtualmemory")||has("ntmapviewofsection");
         const bool execute=has("createremotethread")||has("ntcreatethreadex")||has("rtlcreateuserthread")||has("queueuserapc")||has("ntqueueapcthread")||has("setthreadcontext");
         return task&&code&&target&&acquire&&write&&execute;
-    };
-    if(matches(std::string(bytes)))return true;
-    for(size_t alignment=0;alignment<2;++alignment){std::string decoded;decoded.reserve(bytes.size()/2);for(size_t i=alignment;i+1<bytes.size();i+=2)decoded+=bytes[i+1]==0&&static_cast<unsigned char>(bytes[i])<128?bytes[i]:'\0';if(matches(std::move(decoded)))return true;}
+}
+inline bool HasInlineJavaStagerIndicators(std::string_view bytes) {
+
+    if(ReviewInlineJavaStagerText(std::string(bytes)))return true;
+    for(size_t alignment=0;alignment<2;++alignment){std::string decoded;decoded.reserve(bytes.size()/2);for(size_t i=alignment;i+1<bytes.size();i+=2)decoded+=bytes[i+1]==0&&static_cast<unsigned char>(bytes[i])<128?bytes[i]:'\0';if(ReviewInlineJavaStagerText(std::move(decoded)))return true;}
     return false;
 }
 // Co-located staging indicators, not proof of execution or target attribution.
-inline bool HasLocalhostStagerIndicators(std::string_view bytes) {
-    auto matches = [](std::string text) {
+__declspec(noinline) inline bool ReviewLocalhostStagerText(std::string text){
         for (char& c : text) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         auto has = [&](const char* token) { return text.find(token) != std::string::npos; };
         bool endpoint=false;
@@ -48,8 +48,10 @@ inline bool HasLocalhostStagerIndicators(std::string_view bytes) {
             (has("ntmapviewofsection") && (has("ntcreatethreadex") || has("queueuserapc") || has("setthreadcontext")));
         const bool target = has("javaw") || has("minecraft");
         return endpoint && transfer && remoteMemory && target;
-    };
-    if (matches(std::string(bytes))) return true;
+}
+inline bool HasLocalhostStagerIndicators(std::string_view bytes) {
+
+    if (ReviewLocalhostStagerText(std::string(bytes))) return true;
     // .NET strings are UTF-16LE. Test both alignments without joining across
     // non-ASCII characters, which would manufacture marker text.
     for (size_t alignment = 0; alignment < 2; ++alignment) {
@@ -57,7 +59,7 @@ inline bool HasLocalhostStagerIndicators(std::string_view bytes) {
         decoded.reserve(bytes.size() / 2);
         for (size_t i = alignment; i + 1 < bytes.size(); i += 2)
             decoded.push_back(bytes[i + 1] == 0 && static_cast<unsigned char>(bytes[i]) < 128 ? bytes[i] : '\0');
-        if (matches(std::move(decoded))) return true;
+        if (ReviewLocalhostStagerText(std::move(decoded))) return true;
     }
     return false;
 }

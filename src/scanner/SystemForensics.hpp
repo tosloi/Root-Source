@@ -20,7 +20,7 @@ namespace scanner {
 // - Fileless Execution
 // - Generic Streamproof Application
 // - Suspicious GUI DLL
-// - Generic Vulnerable Driver
+// - Driver-name catalog context (hash/version and abuse not established)
 // - Execution Discrepancy
 // - Generic Cheat GUI / Generic GUI Renderer
 // - Generic Bypass Method (Trace prevention)

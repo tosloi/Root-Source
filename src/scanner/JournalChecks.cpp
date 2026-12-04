@@ -1,6 +1,9 @@
+#include "scanner/NativeBufferOps.hpp"
+#include "scanner/ExecutorCohorts.hpp"
 #include "scanner/JournalChecks.hpp"
 #include "scanner/JournalRecordEvidence.hpp"
 #include "scanner/JavaExecutorEvidence.hpp"
+#include "scanner/DragoniteEvidence.hpp"
 #include "scanner/UsnRecordParser.hpp"
 #include <chrono>
 #include <iterator>
@@ -71,7 +74,7 @@ std::string HexStr(uintptr_t val) {
 
 } // namespace
 
-static UsnJournalResult ScanUsnVolume(const std::wstring& root,
+__declspec(noinline) static UsnJournalResult ScanUsnVolume(const std::wstring& root,
         std::chrono::steady_clock::time_point deadline, const std::atomic<bool>& cancel) {
     UsnJournalResult result;result.journalActive=false;
     const std::string label(1,static_cast<char>(root[0]));
@@ -100,7 +103,7 @@ static UsnJournalResult ScanUsnVolume(const std::wstring& root,
         USN_REASON_RENAME_NEW_NAME|USN_REASON_DATA_OVERWRITE|USN_REASON_CLOSE;
     request.UsnJournalID=journal.UsnJournalID;request.MinMajorVersion=2;request.MaxMajorVersion=3;
     std::vector<unsigned char> buffer(64*1024);
-    size_t examined{},unsupported{},invalid{},readBytes{};bool incomplete=false;
+    size_t examined{},unsupported{},invalid{},readBytes{},historyRecords{};bool incomplete=false;
     while(request.StartUsn<journal.NextUsn&&!cancel.load()){
         if(result.records.size()>=500||readBytes>=size_t(lookback)||std::chrono::steady_clock::now()>=deadline){incomplete=true;break;}
         DWORD bytesRead{};
@@ -122,19 +125,32 @@ static UsnJournalResult ScanUsnVolume(const std::wstring& root,
             const auto rawName=Utf8FromWChar(record.name.data(),record.name.size());
             const auto name=ToLowerStr(rawName);
             std::string extension;
-            for(const auto* candidate:{".dll",".jar",".png",".exe",".xml"})if(name.ends_with(candidate)){extension=candidate;break;}
+            for(const auto* candidate:{".dll",".jar",".png",".exe",".xml",".pf",".cmd",".bat",".tpm"})if(name.ends_with(candidate)){extension=candidate;break;}
             const bool attach=name.starts_with(".attach_pid");
             if(attach)extension=".attach_pid";
             const bool stagerNamed=name.find("elypvp")!=std::string::npos||name.find("wazovski")!=std::string::npos||
                 name.find("bypass")!=std::string::npos||name.find("gen_jar")!=std::string::npos||name.find("make_dll")!=std::string::npos||
                 name.find("notifyicongenerated")!=std::string::npos||name.find("client.proxy")!=std::string::npos;
             if(extension.empty()||(extension==".xml"&&!stagerNamed))continue;
+            const bool supplemental=extension==".pf"||extension==".cmd"||extension==".bat"||extension==".tpm";
+            if(supplemental&&historyRecords>=64)continue;
             const bool deleted=(record.reason&USN_REASON_FILE_DELETE)!=0;
             const bool renamed=(record.reason&(USN_REASON_RENAME_OLD_NAME|USN_REASON_RENAME_NEW_NAME))!=0;
             if(!deleted&&!renamed&&!(attach&&(record.reason&USN_REASON_FILE_CREATE)))continue;
             UsnJournalRecord stored;stored.volume=volume;stored.fileName=rawName;stored.extension=extension;
             stored.reason=record.reason;stored.timestamp=record.timestamp;stored.timestampStr=FormatTimestamp(record.timestamp);
-            stored.isDeleted=deleted;stored.isRenamed=renamed;result.records.push_back(std::move(stored));
+            stored.isDeleted=deleted;stored.isRenamed=renamed;
+            // Resolve only the parent identity of .pf records. A suffix alone
+            // cannot establish that a record came from Windows Prefetch.
+            if(extension==".pf"&&result.records.size()<500){
+                FILE_ID_DESCRIPTOR id{};id.dwSize=sizeof(id);id.Type=record.parentId128?ExtendedFileIdType:FileIdType;
+                if(record.parentId128)std::memcpy(&id.ExtendedFileId,record.parentId.data(),16);
+                else std::memcpy(&id.FileId,record.parentId.data(),8);
+                HANDLE parent=OpenFileById(hVol,&id,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,FILE_FLAG_BACKUP_SEMANTICS);
+                if(parent!=INVALID_HANDLE_VALUE){wchar_t path[32768]{};DWORD len=GetFinalPathNameByHandleW(parent,path,32768,FILE_NAME_NORMALIZED|VOLUME_NAME_DOS);
+                    if(len&&len<32768)stored.parentPath=Utf8FromWChar(path,len);CloseHandle(parent);}
+            }
+            if(supplemental)++historyRecords;result.records.push_back(std::move(stored));
         }
         if(invalid)break;
         if(offset<bytesRead){incomplete=true;break;}
@@ -150,7 +166,7 @@ static UsnJournalResult ScanUsnVolume(const std::wstring& root,
     return result;
 }
 
-UsnJournalResult ScanUsnJournal(const std::string& processStartTime,const std::atomic<bool>& cancel){
+__declspec(noinline) UsnJournalResult ScanUsnJournal(const std::string& processStartTime,const std::atomic<bool>& cancel){
     (void)processStartTime; // Human-readable launch time cannot safely establish a record identity link.
     UsnJournalResult result;result.journalActive=false;
     const auto overallDeadline=std::chrono::steady_clock::now()+std::chrono::seconds(6);
@@ -179,7 +195,7 @@ UsnJournalResult ScanUsnJournal(const std::string& processStartTime,const std::a
     return result;
 }
 
-void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJournalRecord>& journalRecords,
+__declspec(noinline) void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJournalRecord>& journalRecords,
                            ScanSummary& summary, const std::atomic<bool>& cancel) {
     if (!process) return;
 
@@ -192,7 +208,9 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
     std::unordered_set<uintptr_t> reportedUnbackedPes;
     std::unordered_set<std::string> detectedInjectedJars;
     std::unordered_set<uintptr_t> checkedAllocBases;
-    size_t ordinaryClasses = 0, executorCandidates = 0, executorBytes = 0;
+    size_t ordinaryClasses = 0, executorCandidates = 0, executorBytes = 0, classCapabilityFindings = 0;
+    ExecutorCohorts executorCohorts;
+    DragoniteCohorts dragoniteCohorts;
     bool executorLimited = false;
 
     // 1. Scan memory for unbacked executable PE images (Manual Mapping / Reflective DLL injection)
@@ -656,7 +674,13 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
             std::vector<BYTE> chunk(scanLimit);
             SIZE_T bytesRead = 0;
             if (ReadProcessMemory(process, mbi.BaseAddress, chunk.data(), chunk.size(), &bytesRead) && bytesRead >= 30) {
-                for (size_t i = 0; i + 30 < bytesRead; ++i) {
+                // Keep rule predicates and emission in the protected routine.
+                // Native code skips only offsets that cannot begin either format.
+                const auto candidates=std::span<const unsigned char>(chunk.data(),static_cast<size_t>(bytesRead));
+                const size_t candidateEnd=bytesRead>30?static_cast<size_t>(bytesRead)-30:0;
+                for (size_t i=detail::FindBufferCandidate(candidates,0,candidateEnd,{{0x50,0x4b,0x03,0x04},{0xca,0xfe,0xba,0xbe}});
+                     i!=detail::NoBufferCandidate;
+                     i=detail::FindBufferCandidate(candidates,i+1,candidateEnd,{{0x50,0x4b,0x03,0x04},{0xca,0xfe,0xba,0xbe}})) {
                     // 2a. In-Memory JAR archive check (PK\x03\x04)
                     if (chunk[i] == 0x50 && chunk[i + 1] == 0x4B && chunk[i + 2] == 0x03 && chunk[i + 3] == 0x04) {
                         uint16_t nameLen = *reinterpret_cast<uint16_t*>(&chunk[i + 26]);
@@ -707,7 +731,7 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                         // class, typed entry points or reachable loader calls, and stable bytes.
                         const size_t candidateSize = (std::min<size_t>)(bytesRead-i, 128*1024);
                         const std::string candidate(reinterpret_cast<const char*>(chunk.data()+i),candidateSize);
-                        if(candidate.find("com/vora/agent/")!=std::string::npos) {
+                        if(RouteExecutorClassBytes(candidate)) {
                             if(executorCandidates>=64 || candidateSize>4*1024*1024-executorBytes)executorLimited=true;
                             else {
                                 ++executorCandidates;executorBytes+=candidateSize;
@@ -715,17 +739,28 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
                                     size_t codeBudget=128*1024,literalBudget=0,builderBudget=0;
                                     const auto parsed=class_analysis::ParseClass(candidate,codeBudget,literalBudget,builderBudget);
                                     const auto evidence=VoraClassEvidence(parsed);
-                                    if(!evidence.empty() && parsed.extent && parsed.extent<=candidate.size()) {
+                                    if(parsed.extent && parsed.extent<=candidate.size()) {
                                         std::vector<unsigned char> stable(parsed.extent);SIZE_T stableRead=0;
                                         if(ReadProcessMemory(process,reinterpret_cast<const void*>(base+i),stable.data(),stable.size(),&stableRead)&&
-                                           stableRead==stable.size()&&!memcmp(stable.data(),candidate.data(),stable.size())&&
-                                           detectedInjectedJars.insert("vora:"+parsed.internalName).second) {
+                                           stableRead==stable.size()&&!memcmp(stable.data(),candidate.data(),stable.size())) {
+                                            dragoniteCohorts.Observe(parsed);executorCohorts.Observe(parsed);
+                                            for(const auto& method:parsed.code)for(const auto& review:JvmAdditionalInjectionReviews(method.calls)){
+                                                if(classCapabilityFindings>=32){executorLimited=true;continue;}
+                                                if(!detectedInjectedJars.insert("class-capability:"+parsed.internalName+":"+method.method+":"+review).second)continue;
+                                                ++classCapabilityFindings;Detection capability;
+                                                capability.message="Class bytes observed: "+review;capability.severity=Severity::Suspicious;capability.address=base+i;capability.baseAddress=base;capability.hits=1;
+                                                capability.evidence="Two matching reads of the complete class "+parsed.internalName+", method "+method.method+
+                                                    ", contain typed, branch-reachable invocation sites for this loading/transformation combination. Unused constants do not count. Receiver/data flow, feasible branches, JVM definition, execution, agent attachment and cheating were not established. Class bytes may be an unused cache copy or legitimate instrumentation.";
+                                                summary.detections.push_back(std::move(capability));
+                                            }
+                                            if(!evidence.empty()&&detectedInjectedJars.insert("vora:"+parsed.internalName).second){
                                             Detection d;d.message="Vora executor class bytes observed (review): "+parsed.internalName;
                                             d.severity=Severity::Suspicious;d.address=base+i;d.baseAddress=base;d.hits=1;
                                             d.sourceFile="Process memory @ "+HexStr(base+i);
                                             d.evidence="Two matching reads of a complete class structure: "+evidence+
                                                 ". Class bytes do not prove that the JVM defined or executed this class, attached an agent, or ran a script.";
                                             summary.detections.push_back(std::move(d));
+                                            }
                                         }
                                     }
                                 }catch(const std::exception&){}
@@ -828,6 +863,20 @@ void CheckMemoryInjections(HANDLE process, uint32_t pid, const std::vector<UsnJo
 
     }
 
+    if(!cancel)for(const auto& cohort:executorCohorts.Findings()){
+        if(cohort.front().starts_with("com/vora/agent/"))continue;
+        std::string components;for(const auto& name:cohort)components+=name+"; ";
+        Detection d;d.message="Executor agent class cohort bytes observed (review)";d.severity=Severity::Suspicious;d.hits=1;
+        d.evidence="Matching rereads of complete class-file records form an internally consistent bootstrap and script loader/dispatcher cohort: "+components+
+            "Typed declarations, property namespace and reachable calls were checked. These can be cached or unused class bytes; JVM definition, execution, agent attachment, script execution and cheating were not established.";
+        summary.detections.push_back(std::move(d));
+    }
+    if(!cancel&&dragoniteCohorts.CompleteRuntimeCore()){
+        Detection d;d.message="Dragonite loader class cohort bytes observed (review)";d.severity=Severity::Suspicious;d.hits=1;
+        d.evidence="Matching rereads of complete device-identity, downloader and memory-mount class records share the supplied Dragonite loader namespace, typed declarations and marker combination. Standalone CLI and update-helper classes are not required in memory. These may be cached or unused class bytes. JVM definition, active license, payload download, class replacement, execution and cheating were not established. Ordinary Fabric compatibility class names alone do not match.";
+        summary.detections.push_back(std::move(d));
+    }
+    if(executorCohorts.limited)executorLimited=true;
     summary.notes.push_back("Executor class-byte review: "+std::to_string(executorCandidates)+" routed candidates, "+std::to_string(executorBytes)+
         " bytes parsed; first 64 KiB of readable private regions sized 1 KiB to 32 MiB only. Full class must fit the sampled bytes. " +
         (executorLimited?std::string("Candidate/work limit reached; coverage incomplete."):std::string("Maximum 64 candidates and 4 MiB parsing work; absence is not proof of no agent.")));

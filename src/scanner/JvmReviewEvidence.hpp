@@ -9,7 +9,7 @@
 #include "scanner/JavaOptionSyntax.hpp"
 namespace scanner {
 struct StartupAgent { std::wstring kind,path; bool file{}; };
-inline std::vector<StartupAgent> StartupAgents(const std::vector<std::wstring>& args) {
+__declspec(noinline) inline std::vector<StartupAgent> StartupAgents(const std::vector<std::wstring>& args) {
     std::vector<StartupAgent> out;
     for(size_t i=0;i<args.size();++i){const auto& arg=args[i];
         if(arg==L"-jar"||arg==L"-m"||arg==L"--module"||arg==L"--"||arg.starts_with(L"--module="))break;

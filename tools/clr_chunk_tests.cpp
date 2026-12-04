@@ -20,6 +20,13 @@ int main(int argc,char** argv){try{
     expect(result.findings[0].parts>1&&result.findings[0].payload.route.find("Base64 native file")!=std::string::npos,"native pieces retain declared array relationship");
     expect(result.findings[1].parts>1&&result.findings[1].payload.route.find("reassembled chunks")!=std::string::npos,"nested PNG chunks validated");
     expect(result.findings[0].method==result.findings[1].method&&result.findings[0].field!=result.findings[1].field,"method and distinct field identities retained");
+    const auto concatenated=InspectClrPayloadChunks(read("ClrConcatCarrier.exe"),cancel);
+    expect(concatenated.managed&&concatenated.complete&&concatenated.arrays==2&&concatenated.findings.size()==2,"compiled typed string concatenations reconstructed");
+    for(const auto& finding:concatenated.findings)expect(finding.payload.route.find("typed literal String.Concat")!=std::string::npos,"literal concat route retained");
+    {auto wrong=read("ClrConcatCarrier.exe");const auto at=wrong.find(std::string("\0Concat\0",8));expect(at!=std::string::npos,"compiled concat method reference found");wrong.replace(at+1,6,"Ignore");
+     const auto rejected=InspectClrPayloadChunks(wrong,cancel);expect(rejected.managed&&!rejected.complete&&rejected.findings.empty(),"unrecognized same-signature call is not folded");}
+    const auto concatBenign=InspectClrPayloadChunks(read("ClrConcatBenignCarrier.exe"),cancel);
+    expect(concatBenign.managed&&concatBenign.complete&&concatBenign.findings.empty(),"ordinary compiled concatenations and image remain clean");
     const auto clean=InspectClrPayloadChunks(benign,cancel);expect(clean.managed&&clean.complete&&clean.findings.empty(),"ordinary strings and benign encoded PNG clean");
     const auto unsupported=InspectClrPayloadChunks(dynamic,cancel);expect(unsupported.managed&&!unsupported.complete&&unsupported.findings.empty(),"dynamic expressions visibly unsupported");
     cancel=true;const auto stopped=InspectClrPayloadChunks(payload,cancel);cancel=false;expect(stopped.managed&&!stopped.complete&&stopped.findings.empty(),"cancelled CLR review incomplete");

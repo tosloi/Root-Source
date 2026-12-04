@@ -7,7 +7,7 @@ namespace scanner {
 // Operates on already ordered launcher tokens, never raw substring searches.
 // These are current option declarations, not attested effective runtime state.
 struct JavaArgumentReview {std::vector<Detection> findings;std::vector<std::string> notes;};
-inline JavaArgumentReview ReviewJavaArgumentPolicy(const std::vector<std::wstring>& words,const std::string& source,bool launcherOptions=true){
+__declspec(noinline) inline JavaArgumentReview ReviewJavaArgumentPolicy(const std::vector<std::wstring>& words,const std::string& source,bool launcherOptions=true){
     JavaArgumentReview out;int verification=-1,localVerification=-1,attach=-1,dynamic=-1,self=-1;bool debug=false,legacyDebug=false;
     auto jdwp=[](const std::wstring& option,const std::wstring& prefix,wchar_t delimiter){
         return option==prefix||(option.starts_with(prefix)&&option.size()>prefix.size()&&option[prefix.size()]==delimiter);

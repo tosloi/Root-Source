@@ -4,11 +4,29 @@
 #include <psapi.h>
 #include <sstream>
 namespace scanner {
+MainImageFileRelation CompareMainImageFiles(const std::wstring& expected,const std::wstring& mapped){
+    auto open=[](const std::wstring& path){
+        // Native paths come from the kernel. Do not guess 8.3 expansions or trust an application name.
+        const auto name=path.starts_with(L"\\Device\\")?std::wstring(L"\\\\?\\GLOBALROOT")+path:path;
+        if(!path.starts_with(L"\\Device\\")&&!(path.size()>2&&path[1]==L':'&&path[2]==L'\\'))return INVALID_HANDLE_VALUE;
+        return CreateFileW(name.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+            nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    };
+    struct File{HANDLE h;~File(){if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);}}a{open(expected)},b{open(mapped)};
+    FILE_ID_INFO one{},two{};
+    if(a.h==INVALID_HANDLE_VALUE||b.h==INVALID_HANDLE_VALUE||
+       !GetFileInformationByHandleEx(a.h,FileIdInfo,&one,sizeof(one))||
+       !GetFileInformationByHandleEx(b.h,FileIdInfo,&two,sizeof(two)))return MainImageFileRelation::Unavailable;
+    return one.VolumeSerialNumber==two.VolumeSerialNumber&&
+        memcmp(one.FileId.Identifier,two.FileId.Identifier,sizeof(one.FileId.Identifier))==0?
+        MainImageFileRelation::Same:MainImageFileRelation::Different;
+}
+
 bool MainImagePathMismatch(std::wstring expected,std::wstring mapped,bool stable,bool imageBacked){
     if(!stable||!imageBacked||expected.empty()||mapped.empty()||!expected.starts_with(L"\\Device\\")||!mapped.starts_with(L"\\Device\\"))return false;
     return _wcsicmp(expected.c_str(),mapped.c_str())!=0;
 }
-void ReviewMainImageIdentity(HANDLE process,ScanSummary& s,const std::atomic<bool>& cancel,bool compareCode){
+__declspec(noinline) void ReviewMainImageIdentity(HANDLE process,ScanSummary& s,const std::atomic<bool>& cancel,bool compareCode){
     if(cancel.load())return;
     auto birth=[](HANDLE p){FILETIME c{},e{},k{},u{};return GetProcessTimes(p,&c,&e,&k,&u)?(uint64_t(c.dwHighDateTime)<<32)|c.dwLowDateTime:uint64_t{};};
     auto read=[&](uintptr_t a,void* dst,size_t size){SIZE_T got{};return a&&ReadProcessMemory(process,reinterpret_cast<void*>(a),dst,size,&got)&&got==size;};
@@ -37,8 +55,14 @@ void ReviewMainImageIdentity(HANDLE process,ScanSummary& s,const std::atomic<boo
     }else if(MainImagePathMismatch(haveExpected?std::wstring(expected.data(),expectedLength):std::wstring{},mappedLength?std::wstring(mapped.data(),mappedLength):std::wstring{},stable,page.Type==MEM_IMAGE)){
         std::vector<wchar_t> repeatedName(32768);DWORD length=GetMappedFileNameW(process,reinterpret_cast<void*>(base),repeatedName.data(),32768);
         std::vector<wchar_t> repeatedExpected(32768);DWORD eLength=32768;
-        if(length==mappedLength&&_wcsicmp(repeatedName.data(),mapped.data())==0&&QueryFullProcessImageNameW(process,1,repeatedExpected.data(),&eLength)&&eLength==expectedLength&&_wcsicmp(repeatedExpected.data(),expected.data())==0)
-            reason="Kernel-recorded native process image '"+utf8(std::wstring(expected.data(),expectedLength))+"' differs from the stable backing image at the PEB main-image base: '"+utf8(std::wstring(mapped.data(),mappedLength))+"'.";
+        const auto identity=CompareMainImageFiles(std::wstring(expected.data(),expectedLength),std::wstring(mapped.data(),mappedLength));
+        if(length==mappedLength&&_wcsicmp(repeatedName.data(),mapped.data())==0&&QueryFullProcessImageNameW(process,1,repeatedExpected.data(),&eLength)&&eLength==expectedLength&&_wcsicmp(repeatedExpected.data(),expected.data())==0){
+            if(identity==MainImageFileRelation::Different&&CompareMainImageFiles(repeatedExpected.data(),repeatedName.data())==identity)
+                reason="Kernel-recorded native process image '"+utf8(std::wstring(expected.data(),expectedLength))+"' differs from the stable backing image at the PEB main-image base: '"+utf8(std::wstring(mapped.data(),mappedLength))+"'. Both paths resolved to distinct volume/file IDs on repeated comparison.";
+            else s.notes.push_back(identity==MainImageFileRelation::Same?
+                "Context only: different main-image path spellings resolved to the same volume/file ID; no replacement finding.":
+                "Main-image path spellings differ, but distinct file identities were not verified; retained as coverage context.");
+        }
     }
     if(!reason.empty()){
         Detection d;d.message="Main executable image identity differs from live mapping (review)";d.severity=Severity::Suspicious;d.hits=1;d.address=d.baseAddress=base;d.sourceFile=utf8(source.data());

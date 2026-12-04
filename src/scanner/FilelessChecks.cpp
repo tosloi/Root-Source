@@ -25,7 +25,7 @@ uint32_t Number(const EVT_VARIANT& v){
     return 0;
 }
 }
-void CheckFilelessEvents(ScanSummary& summary,const std::atomic<bool>& cancel) {
+__declspec(noinline) void CheckFilelessEvents(ScanSummary& summary,const std::atomic<bool>& cancel) {
     const wchar_t* fields[]={L"Event/System/EventRecordID",L"Event/System/TimeCreated/@SystemTime",L"Event/System/EventID",
         L"Event/System/Execution/@ProcessID",L"Event/System/Computer",L"Event/EventData/Data[@Name='ScriptBlockId']",
         L"Event/EventData/Data[@Name='MessageNumber']",L"Event/EventData/Data[@Name='MessageTotal']",L"Event/EventData/Data[@Name='ScriptBlockText']"};

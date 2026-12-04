@@ -1,1012 +1,1036 @@
 #pragma once
+#include "protection/ProtectedString.hpp"
 #include <string>
 #include <vector>
+#include <stdexcept>
 namespace scanner {
-inline const std::vector<std::string> UserSignatures = {
-    "AimAssist",
-    "AnchorTweaks",
-    "AutoAnchor",
-    "AutoCrystal",
-    "AutoDoubleHand",
-    "AutoHitCrystal",
-    "AutoPot",
-    "AutoTotem",
-    "AutoArmor",
-    "InventoryTotem",
-    "LegitTotem",
-    "PingSpoof",
-    "SelfDestruct",
-    "ShieldBreaker",
-    "TriggerBot",
-    "AxeSpam",
-    "WebMacro",
-    "FastPlace",
-    "WalskyOptimizer",
-    "WalksyOptimizer",
-    "walsky.optimizer",
-    "WalksyCrystalOptimizerMod",
-    "Donut",
-    "Replace Mod",
-    "ShieldDisabler",
-    "SilentAim",
-    "Totem Hit",
-    "Wtap",
-    "FakeLag",
-    "BlockESP",
-    "dev.krypton",
-    "dev/krypton",
-    "skid.krypton",
-    "skid/krypton",
-    "Virgin",
-    "AntiMissClick",
-    "LagReach",
-    "PopSwitch",
-    "ChestSteal",
-    "AntiBot",
-    "ElytraSwap",
-    "FastXP",
-    "FastExp",
-    "Refill",
-    "AirAnchor",
-    "jnativehook",
-    "FakeInv",
-    "HoverTotem",
-    "AutoClicker",
-    "AutoFirework",
-    "PackSpoof",
-    "catlean",
-    "Argon",
-    "AuthBypass",
-    "Asteria",
-    "Prestige",
-    "AutoEat",
-    "AutoMine",
-    "MaceSwap",
-    "Macro198",
-    "DoubleAnchor",
-    "AnchorAction",
-    "AutoTPA",
-    "BaseFinder",
-    "Xenon",
-    "gypsy",
-    "Grim",
-    "org.chainlibs.module.impl.modules.Crystal.Y",
-    "org.chainlibs.module.impl.modules.Crystal.bF",
-    "org.chainlibs.module.impl.modules.Crystal.bM",
-    "org.chainlibs.module.impl.modules.Crystal.bY",
-    "org.chainlibs.module.impl.modules.Crystal.bq",
-    "org.chainlibs.module.impl.modules.Crystal.cv",
-    "org.chainlibs.module.impl.modules.Crystal.o",
-    "org.chainlibs.module.impl.modules.Blatant.I",
-    "org.chainlibs.module.impl.modules.Blatant.bR",
-    "org.chainlibs.module.impl.modules.Blatant.bx",
-    "org.chainlibs.module.impl.modules.Blatant.cj",
-    "org.chainlibs.module.impl.modules.Blatant.dk",
-    "lambda$arePeopleAimingAtBlock$6",
-    "lambda$arePeopleAimingAtBlock$7",
-    "lambda$drawUnboundModules$0",
-    "lambda$dumpInventory$3",
-    "lambda$ensureXpInHotbarSlot$1",
-    "lambda$findTarget$0",
-    "lambda$findTarget$1",
-    "lambda$getHitResult$2",
-    "lambda$getModule$1",
-    "lambda$getModulesByCategory$0",
-    "lambda$handlePearl$12",
-    "lambda$handlePearl$13",
-    "lambda$handlePearl$14",
-    "lambda$handlePearl$15",
-    "lambda$handlePearlBuy$8",
-    "lambda$handleXPBuy$7",
-    "lambda$isSimulatedClick$1",
-    "lambda$mineSpawners$1",
-    "lambda$mouseClick$0",
-    "lambda$mouseClicked$1",
-    "lambda$nearbyCrystals$5",
-    "lambda$rotateTo$7",
-    "imgui.gl3",
-    "imgui.glfw",
-    "BowAim",
-    "Criticals",
-    "Fakenick",
-    "FakeItem",
-    "invsee",
-    "ItemExploit",
-    "Hellion",
-    "LicenseCheckMixin",
-    "ClientPlayerInteractionManagerAccessor",
-    "ClientPlayerEntityMixim",
-    "dev.gambleclient",
-    "dev.virel",
-    "orchard",
-    "obfuscatedAuth",
-    "phantom-refmap.json",
-    "xyz.greaj",
-    "じ.class",
-    "ふ.class",
-    "ぶ.class",
-    "ぷ.class",
-    "た.class",
-    "ね.class",
-    "そ.class",
-    "な.class",
-    "ど.class",
-    "ぐ.class",
-    "ず.class",
-    "で.class",
-    "つ.class",
-    "べ.class",
-    "せ.class",
-    "と.class",
-    "み.class",
-    "び.class",
-    "す.class",
-    "の.class",
-    "auto crystal",
-    "auto.crystal",
-    "auto!crystal",
-    "auto?crystal",
-    "auto-crystal",
-    "cw crystal",
-    "dontPlaceCrystal",
-    "dontBreakCrystal",
-    "canPlaceCrystalServer",
-    "healPotSlot",
-    "ＡｕｔｏＣｒｙｓｔａｌ",
-    "Ａｕｔｏ Ｃｒｙｓｔａｌ",
-    "ＡｕｔｏＨｉｔＣｒｙｓｔａｌ",
-    "auto anchor",
-    "HasAnchor",
-    "anchor macro",
-    "Places two anchors for massive damage",
-    "safe anchor",
-    "safeanchor",
-    "ＡｕｔｏＡｎｃｈｏｒ",
-    "Ａｕｔｏ Ａｎｃｈｏｒ",
-    "ＤｏｕｂｌｅＡｎｃｈｏｒ",
-    "Ｄｏｕｂｌｅ Ａｎｃｈｏｒ",
-    "ＳａｆｅＡｎｃｈｏｒ",
-    "Ｓａｆｅ Ａｎｃｈｏｒ",
-    "Ａｎｃｈｏｒ Ｍａｃｒｏ",
-    "anchorMacro",
-    "Auto_Crystal",
-    "Auto_Crystal_v2",
-    "Auto_Crystal_Plus",
-    "Auto_Crystal_Pro",
-    "Auto_Hit_Crystal",
-    "Auto_HitCrystal",
-    "Auto_Anchor",
-    "Double_Anchor",
-    "Anchor_Macro",
-    "Safe_Anchor",
-    "Air_Anchor",
-    "Has_Anchor",
-    "Anchor_Tweaks",
-    "Safe_Anchor_Plus",
-    "Double_Anchor_2",
-    "Anchor_Macro_2",
-    "Auto_Anchor_Plus",
-    "Air_Anchor_Plus",
-    "AnchorMacro_2",
-    "Anchor_Macro_v2",
-    "Auto_anchor_v2",
-    "Auto_Crystal_Alt",
-    "Crystal_Auto",
-    "Anchor_Safe",
-    "Anchor_Pro",
-    "Auto_Anchor_Alt",
-    "auto totem",
-    "Auto_Totem",
-    "auto_pot_refill",
-    "key_pearl",
-    "trigger_bot",
-    "damagetick",
-    "POST_CYCLE_DELAY",
-    "PLACE_OBI",
-    "WAIT_OBI",
-    "REFILLING",
-    "PLANTING",
-    "BONEMEALING",
-    "hover totem",
-    "Hover_Totem",
-    "ＡｕｔｏＴｏｔｅｍ",
-    "Ａｕｔｏ Ｔｏｔｅｍ",
-    "ＨｏｖｅｒＴｏｔｅｍ",
-    "Ｈｏｖｅｒ Ｔｏｔｅｍ",
-    "ＩｎｖｅｎｔｏｒｙＴｏｔｅｍ",
-    "Ａｕｔｏ Ｉｎｖｅｎｔｏｒｙ Ｔｏｔｅｍ",
-    "Ａｕｔｏ Ｔｏｔｅｍ Ｈｉｔ",
-    "AutoTotem_Hit",
-    "auto_totem_hit",
-    "auto pot",
-    "Auto_pot",
-    "Auto_Pot_Hit",
-    "Auto_Pot_Slot",
-    "Auto_Pot_Use",
-    "Auto_Pot_Auto",
-    "Auto_Pot_Bot",
-    "auto armor",
-    "Auto_Armor",
-    "Auto_Armor_Equip",
-    "Auto_Armor_Swap",
-    "Auto_Armor_Set",
-    "Auto_Armor_Bot",
-    "Auto_Crystal_Bot",
-    "Auto_Crystal_Assist",
-    "Auto_Crystal_Helper",
-    "Silent Rotations",
-    "SilentRotations",
-    "Silent_Rotations",
-    "Silent_Rotation",
-    "Silent_Rotations_Mode",
-    "Silent_Rotate",
-    "ＡｕｔｏＰｏｔ",
-    "Ａｕｔｏ Ｐｏｔ",
-    "Ａｕｔｏ Ｐｏｔ Ｒｅｆｉｌｌ",
-    "AutoPotRefill",
-    "ＡｕｔｏＡｒｍｏｒ",
-    "Ａｕｔｏ Ａｒｍｏｒ",
-    "preventSwordBlockBreaking",
-    "preventSwordBlockAttack",
-    "ＳｈｉｅｌｄＤｉｓａｂｌｅｒ",
-    "Ｓｈｉｅｌｄ Ｄｉｓａｂｌｅｒ",
-    "Breaking shield with axe...",
-    "auto double hand",
-    "ＡｕｔｏＤｏｕｂｌｅＨａｎｄ",
-    "Ａｕｔｏ Ｄｏｕｂｌｅ Ｈａｎｄ",
-    "ＡｕｔｏＣｌｉｃｋｅｒ",
-    "Failed to switch to mace after axe!",
-    "AutoMace",
-    "Auto_Mace",
-    "AutoNethPot",
-    "AutoDtap",
-    "SpearSwap",
-    "ＡｕｔｏＭａｃｅ",
-    "Ａｕｔｏ Ｍａｃｅ",
-    "ＭａｃｅＳｗａｐ",
-    "Ｍａｃｅ Ｓｗａｐ",
-    "Ｓｐｅａｒ Ｓｗａｐ",
-    "Ａｕｔｏｍａｔｉｃａｌｌｙ ａｘｅ ａｎｄ ｍａｃｅ ｓｈｉｅｌｄｅｄ ｐｌａｙｅｒｓ",
-    "Ｓｔｕｎ Ｓｌａｍ",
-    "StunSlam",
-    "axe spam",
-    "EndCrystalItemMixin",
-    "attackRegisteredThisClick",
-    "aim assist",
-    "Aim_assist",
-    "Aim.assist",
-    "Aim!assist",
-    "Aim?assist",
-    "Aim-assist",
-    "Aim:assist",
-    "Aim/assist",
-    "Aim|assist",
-    "Aim~assist",
-    "Aim*assist",
-    "trigger bot",
-    "ＡｉｍＡｓｓｉｓｔ",
-    "Ａｉｍ Ａｓｓｉｓｔ",
-    "ＴｒｉｇｇｅｒＢｏｔ",
-    "Ｔｒｉｇｇｅｒ Ｂｏｔ",
-    "Ｓｉｌｅｎｔ Ｒｏｔａｔｉｏｎｓ",
-    "swapBackToOriginalSlot",
-    "ping spoof",
-    "ＦａｋｅＬａｇ",
-    "Ｆａｋｅ Ｌａｇ",
-    "fakePunch",
-    "Fake Punch",
-    "Ｆａｋｅ Ｐｕｎｃｈ",
-    "web macro",
-    "AntiWeb",
-    "AutoWeb",
-    "Anti_trap",
-    "Ａｎｔｉ Ｗｅｂ",
-    "ＡｕｔｏＷｅｂ",
-    "Ｐｌａｃｅｓ Ｗｅｂｓ Ｏｎ Ｅｎｅｍｉｅｓ",
-    "lvstrng",
-    "dqrkis",
-    "self destruct",
-    "Ｗａｌｋｓｙ Ｏｐｔｉｍｉｚｅｒ",
-    "autoCrystalPlaceClock",
-    "NoJumpDelay",
-    "ＥｌｙｔｒａＳｗａｐ",
-    "Ｅｌｙｔｒａ Ｓｗａｐ",
-    "FreezePlayer",
-    "Ｆｒｅｅｃａｍ",
-    "Ｍｏｖｅ ｆｒｅｅｌｙ ｔｈｒｏｕｇｈ ｗａｌｌｓ",
-    "Ｎｏ Ｃｌｉｐ",
-    "Ｆｒｅｅｚｅ Ｐｌａｙｅｒ",
-    "LWFH Crystal",
-    "ＬＷＦＨ Ｃｒｙｓｔａｌ",
-    "KeyPearl",
-    "LootYeeter",
-    "ＫｅｙＰｅａｒｌ",
-    "Ｋｅｙ Ｐｅａｒｌ",
-    "Ｌｏｏｔ Ｙｅｅｔｅｒ",
-    "Ｆａｓｔ Ｐｌａｃｅ",
-    "Ｐｌａｃｅ ｂｌｏｃｋｓ ｆａｓｔｅｒ",
-    "AutoBreach",
-    "Ａｕｔｏ Ｂｒｅａｃｈ",
-    "setBlockBreakingCooldown",
-    "getBlockBreakingCooldown",
-    "blockBreakingCooldown",
-    "onBlockBreaking",
-    "setItemUseCooldown",
-    "setSelectedSlot",
-    "invokeDoAttack",
-    "invokeDoItemUse",
-    "invokeOnMouseButton",
-    "onPushOutOfBlocks",
-    "onIsGlowing",
-    "Automatically switches to sword when hitting with totem",
-    "arrayOfString",
-    "POT_CHEATS",
-    "JDWP.VirtualMachine.AllModules",
-    "Dqrkis Client",
-    "Entity.isGlowing",
-    "Activate Key",
-    "Ａｃｔｉｖａｔｅ Ｋｅｙ",
-    "Click Simulation",
-    "Ｃｌｉｃｋ Ｓｉｍｕｌａｔｉｏｎ",
-    "On RMB",
-    "Ｏｎ ＲＭＢ",
-    "No Count Glitch",
-    "Ｎｏ Ｃｏｕｎｔ Ｇｌｉｔｃｈ",
-    "No Bounce",
-    "NoBounce",
-    "Ｎｏ Ｂｏｕｎｃｅ",
-    "ＮｏＢｏｕｎｃｅ",
-    "No_Bounce",
-    "Ｒｅｍｏｖｅｓ ｔｈｅ ｃｒｙｓｔａｌ ｂｏｕｎｃｅ ｂａｎｄ ａｎｉｍａｔｉｏｎ",
-    "Place Delay",
-    "Ｐｌａｃｅ Ｄｅｌａｙ",
-    "Place_Delay",
-    "Break Delay",
-    "Ｂｒｅａｋ Ｄｅｌａｙ",
-    "Break_Delay",
-    "Fast Mode",
-    "Ｆａｓｔ Ｍｏｄｅ",
-    "Place Chance",
-    "Ｐｌａｃｅ Ｃｈａｎｃｅ",
-    "Place_Chance",
-    "place_change",
-    "Break Chance",
-    "Ｂｒｅａｋ Ｃｈａｎｃｅ",
-    "Break_Chance",
-    "break_change",
-    "Stop On Kill",
-    "Ｓｔｏｐ Ｏｎ Ｋｉｌｌ",
-    "Stop_On_Kill",
-    "Ｄａｍａｇｅ Ｔｉｃｋ",
-    "Damage_Tick",
-    "damage_ticket",
-    "Anti Weakness",
-    "Ａｎｔｉ Ｗｅａｋｎｅｓｓ",
-    "Anti_Weakness",
-    "Particle Chance",
-    "Ｐａｒｔｉｃｌｅ Ｃｈａｎｃｅ",
-    "Trigger Key",
-    "Ｔｒｉｇｇｅｒ Ｋｅｙ",
-    "Switch Delay",
-    "Ｓｗｉｔｃｈ Ｄｅｌａｙ",
-    "Switch_Delay",
-    "Totem Slot",
-    "Ｔｏｔｅｍ Ｓｌｏｔ",
-    "Totem_Slot",
-    "Smooth Rotations",
-    "Ｓｍｏｏｔｈ Ｒｏｔａｔｉｏｎｓ",
-    "Rotation Speed",
-    "Ｒｏｔａｔｉｏｎ Ｓｐｅｅｄ",
-    "Rotation_Speed",
-    "Use Easing",
-    "Ｕｓｅ Ｅａｓｉｎｇ",
-    "Use_Easing",
-    "Easing Strength",
-    "Ｅａｓｉｎｇ Ｓｔｒｅｎｇｔｈ",
-    "Easing_Strength",
-    "While Use",
-    "Ｗｈｉｌｅ Ｕｓｅ",
-    "While_Use",
-    "Ｓｔｏｐ ｏｎ Ｋｉｌｌ",
-    "Glowstone Delay",
-    "Ｇｌｏｗｓｔｏｎｅ Ｄｅｌａｙ",
-    "Glowstone Chance",
-    "Ｇｌｏｗｓｔｏｎｅ Ｃｈａｎｃｅ",
-    "Explode Delay",
-    "Ｅｘｐｌｏｄｅ Ｄｅｌａｙ",
-    "Explode_Delay",
-    "Explode Chance",
-    "Ｅｘｐｌｏｄｅ Ｃｈａｎｃｅ",
-    "Explode_Chance",
-    "Explode Slot",
-    "Ｅｘｐｌｏｄｅ Ｓｌｏｔ",
-    "Explode_Slot",
-    "Only Charge",
-    "Ｏｎｌｙ Ｃｈａｒｇｅ",
-    "Reach Distance",
-    "Ｒｅａｃｈ Ｄｉｓｔａｎｃｅ",
-    "Min Height",
-    "Ｍｉｎ Ｈｅｉｇｈｔ",
-    "Min Fall Speed",
-    "Ｍｉｎ Ｆａｌｌ Ｓｐｅｅｄ",
-    "Attack Delay",
-    "Ａｔｔａｃｋ Ｄｅｌａｙ",
-    "Breach Delay",
-    "Ｂｒｅａｃｈ Ｄｅｌａｙ",
-    "Require Elytra",
-    "Ｒｅｑｕｉｒｅ Ｅｌｙｔｒａ",
-    "Auto Switch Back",
-    "Ａｕｔｏ Ｓｗｉｔｃｈ Ｂａｃｋ",
-    "Check Line of Sight",
-    "Ｃｈｅｃｋ Ｌｉｎｅ ｏｆ Ｓｉｇｈｔ",
-    "Only When Falling",
-    "Ｏｎｌｙ Ｗｈｅｎ Ｆａｌｌｉｎｇ",
-    "Require Crit",
-    "Ｒｅｑｕｉｒｅ Ｃｒｉｔ",
-    "Show Status Display",
-    "Ｓｈｏｗ Ｓｔａｔｕｓ Ｄｉｓｐｌａｙ",
-    "Stop On Crystal",
-    "Ｓｔｏｐ Ｏｎ Ｃｒｙｓｔａｌ",
-    "Check Shield",
-    "Ｃｈｅｃｋ Ｓｈｉｅｌｄ",
-    "On Pop",
-    "Ｏｎ Ｐｏｐ",
-    "Predict Damage",
-    "Ｐｒｅｄｉｃｔ Ｄａｍａｇｅ",
-    "On Ground",
-    "Ｏｎ Ｇｒｏｕｎｄ",
-    "Check Players",
-    "Ｃｈｅｃｋ Ｐｌａｙｅｒｓ",
-    "Predict Crystals",
-    "Ｐｒｅｄｉｃｔ Ｃｒｙｓｔａｌｓ",
-    "Check Aim",
-    "Ｃｈｅｃｋ Ａｉｍ",
-    "Check Items",
-    "Ｃｈｅｃｋ Ｉｔｅｍｓ",
-    "Activates Above",
-    "Ａｃｔｉｖａｔｅｓ Ａｂｏｖｅ",
-    "Blatant",
-    "Ｂｌａｔａｎｔ",
-    "Force Totem",
-    "Ｆｏｒｃｅ Ｔｏｔｅｍ",
-    "Stay Open For",
-    "Ｓｔａｙ Ｏｐｅｎ Ｆｏｒ",
-    "Auto Inventory Totem",
-    "Only On Pop",
-    "Ｏｎｌｙ Ｏｎ Ｐｏｐ",
-    "Vertical Speed",
-    "Ｖｅｒｔｉｃａｌ Ｓｐｅｅｄ",
-    "Swap Speed",
-    "Ｓｗａｐ Ｓｐｅｅｄ",
-    "Strict One-Tick",
-    "Ｓｔｒｉｃｔ Ｏｎｅ－Ｔｉｃｋ",
-    "Mace Priority",
-    "Ｍａｃｅ Ｐｒｉｏｒｉｔｙ",
-    "Min Totems",
-    "Ｍｉｎ Ｔｏｔｅｍｓ",
-    "Min Pearls",
-    "Ｍｉｎ Ｐｅａｒｌｓ",
-    "Totem First",
-    "Ｔｏｔｅｍ Ｆｉｒｓｔ",
-    "Drop Interval",
-    "Ｄｒｏｐ Ｉｎｔｅｒｖａｌ",
-    "Random Pattern",
-    "Ｒａｎｄｏｍ Ｐａｔｔｅｒｎ",
-    "Loot Yeeter",
-    "Stay_Open_For_Loot_Yeeter",
-    "Stay_Open_For_Loot_Yeater",
-    "Horizontal Aim Speed",
-    "Ｈｏｒｉｚｏｎｔａｌ Ａｉｍ Ｓｐｅｅｄ",
-    "Vertical Aim Speed",
-    "Ｖｅｒｔｉｃａｌ Ａｉｍ Ｓｐｅｅｄ",
-    "Include Head",
-    "Ｉｎｃｌｕｄｅ Ｈｅａｄ",
-    "Web Delay",
-    "Ｗｅｂ Ｄｅｌａｙ",
-    "Holding Web",
-    "Ｈｏｌｄｉｎｇ Ｗｅｂ",
-    "Not When Affects Player",
-    "Ｎｏｔ Ｗｈｅｎ Ａｆｆｅｃｔｓ Ｐｌａｙｅｒ",
-    "Hit Delay",
-    "Ｈｉｔ Ｄｅｌａｙ",
-    "Ｓｗｉｔｃｈ Ｂａｃｋ",
-    "Require Hold Axe",
-    "Ｒｅｑｕｉｒｅ Ｈｏｌｄ Ａｘｅ",
-    "placeInterval",
-    "breakInterval",
-    "stopOnKill",
-    "activateOnRightClick",
-    "holdCrystal",
-    "ｐｌａｃｅＩｎｔｅｒｖａｌ",
-    "ｂｒｅａｋＩｎｔｅｒｖａｌ",
-    "ｓｔｏｐＯｎＫｉｌｌ",
-    "ａｃｔｉｖａｔｅＯｎＲｉｇｈｔＣｌｉｃｋ",
-    "ｄａｍａｇｅｔｉｃｋ",
-    "ｈｏｌｄＣｒｙｓｔａｌ",
-    "ｆａｋｅＰｕｎｃｈ",
-    "Ｒｅｆｉｌｌｓ ｙｏｕｒ ｈｏｔｂａｒ ｗｉｔｈ ｐｏｔｉｏｎｓ",
-    "Ｋｅｐｓ ｙｏｕ ｓｐｒｉｎｔｉｎｇ ａｔ ａｌｌ ｔｉｍｅｓ",
-    "Ｐｌａｃｅｓ ａｎｃｈｏｒ， ｃｈａｒｇｅｓ ｉｔ， ｐｒｏｔｅｃｔｓ ｙｏｕ， ａｎｄ ｅｘｐｌｏｄｅｓ",
-    "Ａｕｔｏ ｓｗａｐ ｔｏ ｓｐｅａｒ ｏｎ ａｔｔａｃｋ",
-    "Macro Key",
-    "Ｍａｃｒｏ Ｋｅｙ",
-    "KillAura",
-    "ClickAura",
-    "MultiAura",
-    "ForceField",
-    "LegitAura",
-    "AimBot",
-    "AutoAim",
-    "AimLock",
-    "HeadSnap",
-    "CrystalAura",
-    "AnchorAura",
-    "AnchorFill",
-    "AnchorPlace",
-    "BedAura",
-    "AutoBed",
-    "BedBomb",
-    "BedPlace",
-    "BowAimbot",
-    "BowSpam",
-    "AutoBow",
-    "AutoCrit",
-    "CritBypass",
-    "AlwaysCrit",
-    "CriticalHit",
-    "ReachHack",
-    "ExtendReach",
-    "LongReach",
-    "HitboxExpand",
-    "GrimVelocity",
-    "GrimDisabler",
-    "VelocitySpoof",
-    "OffhandTotem",
-    "TotemSwitch",
-    "AutoWeapon",
-    "AutoSword",
-    "AutoCity",
-    "Burrow",
-    "SelfTrap",
-    "HoleFiller",
-    "AntiSurround",
-    "AntiBurrow",
-    "TargetStrafe",
-    "AutoGap",
-    "AutoPearl",
-    "FlyHack",
-    "CreativeFlight",
-    "BoatFly",
-    "PacketFly",
-    "AirJump",
-    "SpeedHack",
-    "BHop",
-    "BunnyHop",
-    "AntiFall",
-    "NoFallDamage",
-    "SafeFall",
-    "StepHack",
-    "FastClimb",
-    "AutoStep",
-    "HighStep",
-    "WaterWalk",
-    "LiquidWalk",
-    "LavaWalk",
-    "NoSlow",
-    "NoSlowdown",
-    "NoWeb",
-    "NoSoulSand",
-    "WallHack",
-    "ElytraSpeed",
-    "InstantElytra",
-    "ScaffoldWalk",
-    "FastBridge",
-    "BuildHelper",
-    "AutoBridge",
-    "Nuker",
-    "NukerLegit",
-    "InstantBreak",
-    "GhostHand",
-    "NoSwing",
-    "PlaceAssist",
-    "AirPlace",
-    "AutoPlace",
-    "InstantPlace",
-    "PlayerESP",
-    "MobESP",
-    "ItemESP",
-    "StorageESP",
-    "ChestESP",
-    "Tracers",
-    "NameTagsHack",
-    "XRayHack",
-    "OreFinder",
-    "CaveFinder",
-    "OreESP",
-    "NewChunks",
-    "ChunkBorders",
-    "TunnelFinder",
-    "TargetHUD",
-    "ReachDisplay",
-    "DoubleClicker",
-    "JitterClick",
-    "ButterflyClick",
-    "CPSBoost",
-    "ChestStealer",
-    "InvManager",
-    "InvMovebypass",
-    "AutoSprint",
-    "AntiAFK",
-    "AutoRespawn",
-    "FakeLatency",
-    "FakePing",
-    "SpoofRotation",
-    "PositionSpoof",
-    "GameSpeed",
-    "SpeedTimer",
-    "GrimBypass",
-    "VulcanBypass",
-    "MatrixBypass",
-    "AACBypass",
-    "VerusDisabler",
-    "IntaveBypass",
-    "WatchdogBypass",
-    "PacketMine",
-    "PacketWalk",
-    "PacketSneak",
-    "PacketCancel",
-    "PacketDupe",
-    "PacketSpam",
-    "HideClient",
-    "SessionStealer",
-    "TokenLogger",
-    "TokenGrabber",
-    "DiscordToken",
-    "RemoteAccess",
-    "ReverseShell",
-    "C2Server",
-    "Backdoor",
-    "KeyLogger",
-    "StashFinder",
-    "TrailFinder",
-    "imgui.binding",
-    "GlobalScreen",
-    "NativeKeyListener",
-    "client-refmap.json",
-    "cheat-refmap.json",
-    "aHR0cDovL2FwaS5ub3ZhY2xpZW50LmxvbC93ZWJob29rLnR4dA==",
-    "meteordevelopment",
-    "cc/novoline",
-    "com/alan/clients",
-    "club/maxstats",
-    "wtf/moonlight",
-    "me/zeroeightsix/kami",
-    "net/ccbluex",
-    "today/opai",
-    "net/minecraft/injection",
-    "org/chainlibs/module/impl/modules",
-    "xyz/greaj",
-    "com/cheatbreaker",
-    "com/moonsworth",
-    "doomsdayclient",
-    "doomsday.jar",
-    "novaclient",
-    "api.novaclient.lol",
-    "vape.gg",
-    "vapeclient",
-    "VapeLite",
-    "intent.store",
-    "IntentClient",
-    "rise.today",
-    "riseclient.com",
-    "meteor-client",
-    "meteorclient",
-    "meteordevelopment.meteorclient",
-    "liquidbounce",
-    "fdp-client",
-    "net.ccbluex",
-    "novoware",
-    "novoclient",
-    "aristois",
-    "impactclient",
-    "azura",
-    "pandaware",
-    "skilled",
-    "moonClient",
-    "astolfo",
-    "futureClient",
-    "konas",
-    "rusherhack",
-    "inertia",
-    "exhibition",
-    "ArgonClient",
-    "argon client",
-    "AsteriaClient",
-    "asteria client",
-    "CatleanClient",
-    "catlean client",
-    "GrimClient",
-    "grim client",
-    "GypsyClient",
-    "gypsy client",
-    "PrestigeClient",
-    "prestige client",
-    "prestigeclient.vip",
-    "VirginClient",
-    "virgin client",
-    "XenonClient",
-    "xenon client",
-    "ahc.class",
-    "strafe",
-    "s3lfd3struct",
-    "playerreach",
-    "autoclick",
-    "doomsdayclient.com",
-    "hotbarswap",
-    "switchdelay",
-    "switch_delay_ms",
-    "auto_inventory_totem",
-    "crystal_aura",
-    "crystal_aura_plus",
-    "crystal_bot",
-    "crystal_assist",
-    "anchor_macro_v3",
-    "auto_hit_crystal_v2",
-    "auto_hit_crystal_plus",
-    "crystal_switch",
-    "crystal_manager",
-    "anti_web",
-    "auto_double_hand",
-    "auto_dtap",
-    "auto_neth_pot",
-    "auto_web",
-    "AXE_SWAPPED",
-    "bottle_throw",
-    "BREAK_CRYSTAL",
-    "P.laces two anchors for massive damage",
-    "Switch Target Key",
-    "CLICK_CHEST_SLOT",
-    "CLICK_CONFIRM_SLOT",
-    "CLICK_SLOT_51",
-    "CLICK_TARGET_ITEM",
-    "CLICKING_CONFIRM",
-    "CLICKING_DROP_ALL",
-    "CLICKING_NEXT_PAGE",
-    "CLICKING_SLOT_46",
-    "CLICKING_SLOT_50",
-    "DOUBLE_ESCAPE",
-    "DOUBLE_RIGHTCLICK_FIRST",
-    "DOUBLE_RIGHTCLICK_SECOND",
-    "fast_place",
-    "KEYBIND_CHANGE",
-    "loot_yeeter",
-    "LOOTING_BONES",
-    "LOW_TOTEM",
-    "mace_swap",
-    "MACE_SWAPPED",
-    "macro_198",
-    "MODULE_DISABLED",
-    "MODULE_ENABLED",
-    "OFFHAND_XP",
-    "PLACE_CRYSTAL",
-    "quick_strike",
-    "REOFFHAND_TOTEM",
-    "ROTATE_BACK",
-    "ROTATE_DOWN",
-    "ROTATING_BACK",
-    "ROTATING_DOWN",
-    "shield_disabler",
-    "stun_slam",
-    "TARGET_ORDERS",
-    "THROW_XP",
-    "totem_offhand",
-    "walksy_optimizer",
-    "isDeadBodyNearby",
-    "Anch0r Macr0",
-    "Aut0H1tCryst4l",
-    "L3g1t R3t0t3m",
-    "hookCancelBlockBreaking",
-    "onSwapLastAttackedTicksReset",
-    "redirectSelectedSlot",
-    "getHandSwingDuration",
-    "onBeginRenderTick",
-    "PlayerMoveC2SPacketAccessor",
-    "clickSimulation",
-    "switchChance",
-    "placeChance",
-    "glowstoneDelay",
-    "glowstoneChance",
-    "explodeDelay",
-    "explodeChance",
-    "explodeSlot",
-    "antiWeakness",
-    "breakChance",
-    "breakDelay",
-    "stopOnCrystal",
-    "processCrystal",
-    "swapToWeapon",
-    "isObsidianOrBedrock",
-    "isValidCrystalPosition",
-    "processAnchorPvP",
-    "isValidAnchorPosition",
-    "speedPotSlot",
-    "strengthPotSlot",
-    "shield breaker",
-    "pushOutOfBlocks",
-    "getSelectedSlot",
-    "getVisualAttackCooldownProgressPerTick",
-    "StringObfuscator",
-    "onShouldRenderBlockOutline",
-    "predictCrystals",
-    "noOffhandTotem",
-    "getNearByCrystals",
-    "slotExplode",
-    "needToPlaceRails",
-    "findTotemSlot",
-    "crystalPlaceClock",
-    "CrystalTwiceClock",
-    "mainHandStack",
-    "attackInAir",
-    "attackOnJump",
-    "onDestruct",
-    "getGlowstoneChance",
-    "isAutoCharge",
-    "getPlaceChance",
-    "getSwitchDelay",
-    "getGlowstoneDelay",
-    "getExplodeDelay",
-    "getExplodeSlotIndex",
-    "getPlaceDelayTicks",
-    "getBreakDelayTicks",
-    "isSpawnersEnabled",
-    "isShulkersEnabled",
-    "onModuleDisabled",
-    "switchToBestTool",
-    "switchToBestWeapon",
-    "isLootProtect",
-    "getMinHunger",
-    "isTracersEnabled",
-    "getSelectedBlocks",
-    "isChestsEnabled",
-    "inventoryToMenuSlot",
-    "throwPearl",
-    "isLeftHoldOnly",
-    "TrilliumSolutions",
-    "Ａ．ｕｔｏ Ｃｒｙｓｔａｌ",
-    "Ａ．ｕｔｏＣｒｙｓｔａｌＬＶ２",
-    "Ａ．ｕｔｏ Ｈｉｔ Ｃｒｙｓｔａｌ",
-    "Ａ．ｎｃｈｏｒ Ｍａｃｒｏ",
-    "Ａ．ｎｃｈｏｒ Ｍａｃｒｏ Ｖ２",
-    "Ｄ．ｏｕｂｌｅ Ａｎｃｈｏｒ",
-    "Ｓ．ａｆｅＡｎｃｈｏｒ",
-    "Ａ．ｕｔｏ Ｔｏｔｅｍ Ｈｉｔ",
-    "Ｈ．ｏｖｅｒ Ｔｏｔｅｍ",
-    "Ａ．ｕｔｏ Ｉｎｖｅｎｔｏｒｙ Ｔｏｔｅｍ",
-    "Ｆ．ｏｒｃｅ Ｔｏｔｅｍ",
-    "Ｔ．ｏｔｅｍ Ｆｉｒｓｔ",
-    "Ｔ．ｏｔｅｍ Ｏｆｆｈａｎｄ",
-    "Ｔ．ｏｔｅｍ Ｓｌｏｔ",
-    "Ｈ．ｏｖｅｒ",
-    "Ｗ．ｏｒｋ Ｗｉｔｈ Ｔｏｔｅｍ",
-    "Ａ．ｕｔｏ Ｄｏｕｂｌｅ Ｈａｎｄ",
-    "Ａ．ｃｔｉｖａｔｅ Ｋｅｙ",
-    "Ｗ．ｈｉｌｅ Ｕｓｅ",
-    "Ｓ．ｔｏｐ ｏｎ Ｋｉｌｌ",
-    "Ｃ．ｌｉｃｋ Ｓｉｍｕｌａｔｉｏｎ",
-    "Ｓ．ｗｉｔｃｈ Ｄｅｌａｙ",
-    "Ｓ．ｗｔｃｈ Ｃｈａｎｃｅ",
-    "Ｐ．ｌａｃｅ Ｃｈａｎｃｅ",
-    "Ｇ．ｌｏｗｓｔｏｎｅ Ｄｅｌａｙ",
-    "Ｇ．ｌｏｗｓｔｏｎｅ Ｃｈａｎｃｅ",
-    "Ｅ．ｘｐｌｏｄｅ Ｄｅｌａｙ",
-    "Ｅ．ｘｐｌｏｄｅ Ｃｈａｎｃｅ",
-    "Ｅ．ｘｐｌｏｄｅ Ｓｌｏｔ",
-    "Ｏ．ｎｌｙ Ｏｗｎ",
-    "Ｏ．ｎｌｙ Ｃｈａｒｇｅ",
-    "Ｒ．ａｎｄｏｍ Ｇｌｏｗｓｔｏｎｅ",
-    "7hr0w P0t",
-    "tr1gg3rb0t",
-    "trigg3rb0t",
-    "D0uble4nch0r",
-    "D0ubl34nch0r",
-    "4nch0rM4cr0",
-    "Anch0rMacr0",
-    "Anc0rM4cr0",
-    "M4c3 Sw4p",
-    "Mac3 Sw4p",
-    "тriggerbot",
-    "tr​iggerbot",
-    "ｔｒｉｇｇｅｒｂｏｔ",
-    "кillaura",
-    "ki​llaura",
-    "ｋｉｌｌａｕｒａ",
-    "ѕelfdеstruct",
-    "ｓｅｌｆｄｅｓｔｒｕｃｔ",
-    "ｓｔｒａｆｅ",
-    "ａｉｍａｓｓｉｓｔ",
-    "ａｉｍ ａｓｓｉｓｔ",
-    "jumрreset",
-    "ｊｕｍｐｒｅｓｅｔ",
-    "ｆａｋｅｌａｇ",
-    "autосlick",
-    "ａｕｔｏｃｌｉｃｋ",
-    "ａｕｔｏ ｃｌｉｃｋ",
-    "hotbаrswap",
-    "ｈｏｔｂａｒｓｗａｐ",
-    "swіtchDеlаy",
-    "ｓｗｉｔｃｈＤｅｌａｙ",
-    "ｓａｆｅ ａｎｃｈｏｒ",
-    "ａｕｔｏ ｃｒｙｓｔａｌ",
-    "ａｎｃｈｏｒ ｍａｃｒｏ",
-    "ａｕｔｏ ｔｏｔｅｍ",
-    "ａｕｔｏｔｏｔｅｍ",
-    "ｐｌａｙｅｒｒｅａｃｈ",
-    "ａｕｔｏｔｏtｅｍ",
-    "A.ssists your aim towards targets smoothly",
-    "A.utomatically hit-crystals for you",
-    "P.laces webs at enemies feet automatically",
-    "Automatically attacks while falling with mace.",
-    "Mace mode activated - searching for targets...",
-    "C.ombat macro for 1.9.8 style gameplay",
-    "B.reaks webs around you instantly",
-    "Renders custom nametags above players",
-    "T.hrows exp bottles quickly while holding right click",
-    "A.ttacks instantly when enemy pops a totem",
-    "A.ttacks with an axe to disable enemy shields",
-    "A.utomatically places a totem in your offhand",
-    "Removes the crystal bounce animation",
-    "H.overs a totem in inventory for quick access",
-    "M.oves totems to your offhand from inventory",
-    "T.hrows an ender pearl instantly on key press",
-    "T.hrows away junk items from your inventory",
-    "Macing target for high damage!",
-    "No axe found - using mace only",
-    "D.ouble anchor module",
-    "Advanced placement macro",
-    "Standard placement macro",
-    "A.utomatically axe and mace shielded players",
-    "Accent: dqrkis purple",
-    "F.orce Totem",
-    "GUI Key: F12",
-    "P.redict Crystals",
-    "http://51.38.134.200:3000/api/verify",
-    "http://51.38.134.200:3000/apo/launch",
-    "Work With Totem",
-    "Action Speed (ms)",
-    "C.lick Simulation",
-    "D.amage Tick",
-    "O.nly Axe",
-    "P.article Chance",
-    "P.lace blocks ",
-    "P.redict ",
-    "R.andom Delay Min",
-    "S.how",
-    "S.how Health",
-    "S.tay Open For",
-    "S.top On Kill",
-    "Sword Swap",
-    "W.hile Ascen",
-    "Search modules...",
-    "dqrkis.xyz",
-    "dqris.xyz",
-    "ecnereffiDelnAteG",
-    "snoitatoRteG",
-    "noitisoPmorFnoitatoRteG",
-    "voFniSi",
-    "delBanesI",
-    "esabPiDisa",
-    "atleDnoitatoR",
-    "WhoamiClient",
-    "PandoraClientScreen",
-    "ReachAdjust",
-    "aaFov",
-    "smoothAim",
-    "StringCrypter",
-    "ModzikSubsystem",
-    "SnapAim",
-    "SmoothLook",
-    "TargetTracker",
-    "AimAssistHandler",
-    "TriggerbotHandler"
-};
+namespace signature_data {
+// Generic length-prefixed string decoder; the protected payload owns rule data.
+inline std::vector<std::string> Decode(std::string data) {
+    std::vector<std::string> out;size_t pos=0;
+    while(pos<data.size()) {
+        size_t length=0,digits=0;
+        while(pos<data.size()&&data[pos]!=':') {
+            const unsigned digit=static_cast<unsigned char>(data[pos++])-'0';
+            if(digit>9||length>(data.size()-digit)/10)throw std::runtime_error("Invalid protected catalog length");
+            length=length*10+digit;++digits;
+        }
+        if(!digits||pos==data.size())throw std::runtime_error("Incomplete protected catalog");
+        ++pos;if(length>data.size()-pos||out.size()>=4096)throw std::runtime_error("Protected catalog bounds exceeded");
+        out.emplace_back(data.data()+pos,length);pos+=length;
+    }
+    return out;
+}
+}
+// One SDK object avoids a decrypt/allocate/free cycle for each individual rule.
+// Entries and ordering are checked against the pre-migration compiled fingerprint.
+// One COMDAT payload prevents discarded inline initializers from leaving plain duplicate blobs.
+inline constexpr char UserSignaturePayload[]=
+    "9:" "AimAssist"
+    "12:" "AnchorTweaks"
+    "10:" "AutoAnchor"
+    "11:" "AutoCrystal"
+    "14:" "AutoDoubleHand"
+    "14:" "AutoHitCrystal"
+    "7:" "AutoPot"
+    "9:" "AutoTotem"
+    "9:" "AutoArmor"
+    "14:" "InventoryTotem"
+    "10:" "LegitTotem"
+    "9:" "PingSpoof"
+    "12:" "SelfDestruct"
+    "13:" "ShieldBreaker"
+    "10:" "TriggerBot"
+    "7:" "AxeSpam"
+    "8:" "WebMacro"
+    "9:" "FastPlace"
+    "15:" "WalskyOptimizer"
+    "15:" "WalksyOptimizer"
+    "16:" "walsky.optimizer"
+    "25:" "WalksyCrystalOptimizerMod"
+    "5:" "Donut"
+    "11:" "Replace Mod"
+    "14:" "ShieldDisabler"
+    "9:" "SilentAim"
+    "9:" "Totem Hit"
+    "4:" "Wtap"
+    "7:" "FakeLag"
+    "8:" "BlockESP"
+    "11:" "dev.krypton"
+    "11:" "dev/krypton"
+    "12:" "skid.krypton"
+    "12:" "skid/krypton"
+    "6:" "Virgin"
+    "13:" "AntiMissClick"
+    "8:" "LagReach"
+    "9:" "PopSwitch"
+    "10:" "ChestSteal"
+    "7:" "AntiBot"
+    "10:" "ElytraSwap"
+    "6:" "FastXP"
+    "7:" "FastExp"
+    "6:" "Refill"
+    "9:" "AirAnchor"
+    "11:" "jnativehook"
+    "7:" "FakeInv"
+    "10:" "HoverTotem"
+    "11:" "AutoClicker"
+    "12:" "AutoFirework"
+    "9:" "PackSpoof"
+    "7:" "catlean"
+    "5:" "Argon"
+    "10:" "AuthBypass"
+    "7:" "Asteria"
+    "8:" "Prestige"
+    "7:" "AutoEat"
+    "8:" "AutoMine"
+    "8:" "MaceSwap"
+    "8:" "Macro198"
+    "12:" "DoubleAnchor"
+    "12:" "AnchorAction"
+    "7:" "AutoTPA"
+    "10:" "BaseFinder"
+    "5:" "Xenon"
+    "5:" "gypsy"
+    "4:" "Grim"
+    "43:" "org.chainlibs.module.impl.modules.Crystal.Y"
+    "44:" "org.chainlibs.module.impl.modules.Crystal.bF"
+    "44:" "org.chainlibs.module.impl.modules.Crystal.bM"
+    "44:" "org.chainlibs.module.impl.modules.Crystal.bY"
+    "44:" "org.chainlibs.module.impl.modules.Crystal.bq"
+    "44:" "org.chainlibs.module.impl.modules.Crystal.cv"
+    "43:" "org.chainlibs.module.impl.modules.Crystal.o"
+    "43:" "org.chainlibs.module.impl.modules.Blatant.I"
+    "44:" "org.chainlibs.module.impl.modules.Blatant.bR"
+    "44:" "org.chainlibs.module.impl.modules.Blatant.bx"
+    "44:" "org.chainlibs.module.impl.modules.Blatant.cj"
+    "44:" "org.chainlibs.module.impl.modules.Blatant.dk"
+    "31:" "lambda$arePeopleAimingAtBlock$6"
+    "31:" "lambda$arePeopleAimingAtBlock$7"
+    "27:" "lambda$drawUnboundModules$0"
+    "22:" "lambda$dumpInventory$3"
+    "29:" "lambda$ensureXpInHotbarSlot$1"
+    "19:" "lambda$findTarget$0"
+    "19:" "lambda$findTarget$1"
+    "21:" "lambda$getHitResult$2"
+    "18:" "lambda$getModule$1"
+    "29:" "lambda$getModulesByCategory$0"
+    "21:" "lambda$handlePearl$12"
+    "21:" "lambda$handlePearl$13"
+    "21:" "lambda$handlePearl$14"
+    "21:" "lambda$handlePearl$15"
+    "23:" "lambda$handlePearlBuy$8"
+    "20:" "lambda$handleXPBuy$7"
+    "25:" "lambda$isSimulatedClick$1"
+    "21:" "lambda$mineSpawners$1"
+    "19:" "lambda$mouseClick$0"
+    "21:" "lambda$mouseClicked$1"
+    "23:" "lambda$nearbyCrystals$5"
+    "17:" "lambda$rotateTo$7"
+    "9:" "imgui.gl3"
+    "10:" "imgui.glfw"
+    "6:" "BowAim"
+    "9:" "Criticals"
+    "8:" "Fakenick"
+    "8:" "FakeItem"
+    "6:" "invsee"
+    "11:" "ItemExploit"
+    "7:" "Hellion"
+    "17:" "LicenseCheckMixin"
+    "38:" "ClientPlayerInteractionManagerAccessor"
+    "23:" "ClientPlayerEntityMixim"
+    "16:" "dev.gambleclient"
+    "9:" "dev.virel"
+    "7:" "orchard"
+    "14:" "obfuscatedAuth"
+    "19:" "phantom-refmap.json"
+    "9:" "xyz.greaj"
+    "9:" "\xe3\x81\x98\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xb5\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xb6\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xb7\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\x9f\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xad\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\x9d\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xaa\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xa9\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\x90\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\x9a\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xa7\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xa4\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xb9\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\x9b\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xa8\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xbf\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xb3\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\x99\x2e\x63\x6c\x61\x73\x73"
+    "9:" "\xe3\x81\xae\x2e\x63\x6c\x61\x73\x73"
+    "12:" "auto crystal"
+    "12:" "auto.crystal"
+    "12:" "auto!crystal"
+    "12:" "auto?crystal"
+    "12:" "auto-crystal"
+    "10:" "cw crystal"
+    "16:" "dontPlaceCrystal"
+    "16:" "dontBreakCrystal"
+    "21:" "canPlaceCrystalServer"
+    "11:" "healPotSlot"
+    "33:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "34:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "42:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xa8\xef\xbd\x89\xef\xbd\x94\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "11:" "auto anchor"
+    "9:" "HasAnchor"
+    "12:" "anchor macro"
+    "37:" "Places two anchors for massive damage"
+    "11:" "safe anchor"
+    "10:" "safeanchor"
+    "30:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "31:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "36:" "\xef\xbc\xa4\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "37:" "\xef\xbc\xa4\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\x20\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "30:" "\xef\xbc\xb3\xef\xbd\x81\xef\xbd\x86\xef\xbd\x85\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "31:" "\xef\xbc\xb3\xef\xbd\x81\xef\xbd\x86\xef\xbd\x85\x20\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "34:" "\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92\x20\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x92\xef\xbd\x8f"
+    "11:" "anchorMacro"
+    "12:" "Auto_Crystal"
+    "15:" "Auto_Crystal_v2"
+    "17:" "Auto_Crystal_Plus"
+    "16:" "Auto_Crystal_Pro"
+    "16:" "Auto_Hit_Crystal"
+    "15:" "Auto_HitCrystal"
+    "11:" "Auto_Anchor"
+    "13:" "Double_Anchor"
+    "12:" "Anchor_Macro"
+    "11:" "Safe_Anchor"
+    "10:" "Air_Anchor"
+    "10:" "Has_Anchor"
+    "13:" "Anchor_Tweaks"
+    "16:" "Safe_Anchor_Plus"
+    "15:" "Double_Anchor_2"
+    "14:" "Anchor_Macro_2"
+    "16:" "Auto_Anchor_Plus"
+    "15:" "Air_Anchor_Plus"
+    "13:" "AnchorMacro_2"
+    "15:" "Anchor_Macro_v2"
+    "14:" "Auto_anchor_v2"
+    "16:" "Auto_Crystal_Alt"
+    "12:" "Crystal_Auto"
+    "11:" "Anchor_Safe"
+    "10:" "Anchor_Pro"
+    "15:" "Auto_Anchor_Alt"
+    "10:" "auto totem"
+    "10:" "Auto_Totem"
+    "15:" "auto_pot_refill"
+    "9:" "key_pearl"
+    "11:" "trigger_bot"
+    "10:" "damagetick"
+    "16:" "POST_CYCLE_DELAY"
+    "9:" "PLACE_OBI"
+    "8:" "WAIT_OBI"
+    "9:" "REFILLING"
+    "8:" "PLANTING"
+    "11:" "BONEMEALING"
+    "11:" "hover totem"
+    "11:" "Hover_Totem"
+    "27:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "28:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "30:" "\xef\xbc\xa8\xef\xbd\x8f\xef\xbd\x96\xef\xbd\x85\xef\xbd\x92\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "31:" "\xef\xbc\xa8\xef\xbd\x8f\xef\xbd\x96\xef\xbd\x85\xef\xbd\x92\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "42:" "\xef\xbc\xa9\xef\xbd\x8e\xef\xbd\x96\xef\xbd\x85\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x99\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "56:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa9\xef\xbd\x8e\xef\xbd\x96\xef\xbd\x85\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x99\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "38:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\x20\xef\xbc\xa8\xef\xbd\x89\xef\xbd\x94"
+    "13:" "AutoTotem_Hit"
+    "14:" "auto_totem_hit"
+    "8:" "auto pot"
+    "8:" "Auto_pot"
+    "12:" "Auto_Pot_Hit"
+    "13:" "Auto_Pot_Slot"
+    "12:" "Auto_Pot_Use"
+    "13:" "Auto_Pot_Auto"
+    "12:" "Auto_Pot_Bot"
+    "10:" "auto armor"
+    "10:" "Auto_Armor"
+    "16:" "Auto_Armor_Equip"
+    "15:" "Auto_Armor_Swap"
+    "14:" "Auto_Armor_Set"
+    "14:" "Auto_Armor_Bot"
+    "16:" "Auto_Crystal_Bot"
+    "19:" "Auto_Crystal_Assist"
+    "19:" "Auto_Crystal_Helper"
+    "16:" "Silent Rotations"
+    "15:" "SilentRotations"
+    "16:" "Silent_Rotations"
+    "15:" "Silent_Rotation"
+    "21:" "Silent_Rotations_Mode"
+    "13:" "Silent_Rotate"
+    "21:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xb0\xef\xbd\x8f\xef\xbd\x94"
+    "22:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xb0\xef\xbd\x8f\xef\xbd\x94"
+    "41:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xb0\xef\xbd\x8f\xef\xbd\x94\x20\xef\xbc\xb2\xef\xbd\x85\xef\xbd\x86\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x8c"
+    "13:" "AutoPotRefill"
+    "27:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xa1\xef\xbd\x92\xef\xbd\x8d\xef\xbd\x8f\xef\xbd\x92"
+    "28:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa1\xef\xbd\x92\xef\xbd\x8d\xef\xbd\x8f\xef\xbd\x92"
+    "25:" "preventSwordBlockBreaking"
+    "23:" "preventSwordBlockAttack"
+    "42:" "\xef\xbc\xb3\xef\xbd\x88\xef\xbd\x89\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x84\xef\xbc\xa4\xef\xbd\x89\xef\xbd\x93\xef\xbd\x81\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\xef\xbd\x92"
+    "43:" "\xef\xbc\xb3\xef\xbd\x88\xef\xbd\x89\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x84\x20\xef\xbc\xa4\xef\xbd\x89\xef\xbd\x93\xef\xbd\x81\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\xef\xbd\x92"
+    "27:" "Breaking shield with axe..."
+    "16:" "auto double hand"
+    "42:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xa4\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\xef\xbc\xa8\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84"
+    "44:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa4\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\x20\xef\xbc\xa8\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84"
+    "33:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xa3\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b\xef\xbd\x85\xef\xbd\x92"
+    "35:" "Failed to switch to mace after axe!"
+    "8:" "AutoMace"
+    "9:" "Auto_Mace"
+    "11:" "AutoNethPot"
+    "8:" "AutoDtap"
+    "9:" "SpearSwap"
+    "24:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85"
+    "25:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85"
+    "24:" "\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90"
+    "25:" "\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\x20\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90"
+    "28:" "\xef\xbc\xb3\xef\xbd\x90\xef\xbd\x85\xef\xbd\x81\xef\xbd\x92\x20\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90"
+    "119:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x94\xef\xbd\x89\xef\xbd\x83\xef\xbd\x81\xef\xbd\x8c\xef\xbd\x8c\xef\xbd\x99\x20\xef\xbd\x81\xef\xbd\x98\xef\xbd\x85\x20\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84\x20\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\x20\xef\xbd\x93\xef\xbd\x88\xef\xbd\x89\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x84\xef\xbd\x85\xef\xbd\x84\x20\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99\xef\xbd\x85\xef\xbd\x92\xef\xbd\x93"
+    "25:" "\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x95\xef\xbd\x8e\x20\xef\xbc\xb3\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x8d"
+    "8:" "StunSlam"
+    "8:" "axe spam"
+    "19:" "EndCrystalItemMixin"
+    "25:" "attackRegisteredThisClick"
+    "10:" "aim assist"
+    "10:" "Aim_assist"
+    "10:" "Aim.assist"
+    "10:" "Aim!assist"
+    "10:" "Aim?assist"
+    "10:" "Aim-assist"
+    "10:" "Aim:assist"
+    "10:" "Aim/assist"
+    "10:" "Aim|assist"
+    "10:" "Aim~assist"
+    "10:" "Aim*assist"
+    "11:" "trigger bot"
+    "27:" "\xef\xbc\xa1\xef\xbd\x89\xef\xbd\x8d\xef\xbc\xa1\xef\xbd\x93\xef\xbd\x93\xef\xbd\x89\xef\xbd\x93\xef\xbd\x94"
+    "28:" "\xef\xbc\xa1\xef\xbd\x89\xef\xbd\x8d\x20\xef\xbc\xa1\xef\xbd\x93\xef\xbd\x93\xef\xbd\x89\xef\xbd\x93\xef\xbd\x94"
+    "30:" "\xef\xbc\xb4\xef\xbd\x92\xef\xbd\x89\xef\xbd\x87\xef\xbd\x87\xef\xbd\x85\xef\xbd\x92\xef\xbc\xa2\xef\xbd\x8f\xef\xbd\x94"
+    "31:" "\xef\xbc\xb4\xef\xbd\x92\xef\xbd\x89\xef\xbd\x87\xef\xbd\x87\xef\xbd\x85\xef\xbd\x92\x20\xef\xbc\xa2\xef\xbd\x8f\xef\xbd\x94"
+    "46:" "\xef\xbc\xb3\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x85\xef\xbd\x8e\xef\xbd\x94\x20\xef\xbc\xb2\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x81\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x93"
+    "22:" "swapBackToOriginalSlot"
+    "10:" "ping spoof"
+    "21:" "\xef\xbc\xa6\xef\xbd\x81\xef\xbd\x8b\xef\xbd\x85\xef\xbc\xac\xef\xbd\x81\xef\xbd\x87"
+    "22:" "\xef\xbc\xa6\xef\xbd\x81\xef\xbd\x8b\xef\xbd\x85\x20\xef\xbc\xac\xef\xbd\x81\xef\xbd\x87"
+    "9:" "fakePunch"
+    "10:" "Fake Punch"
+    "28:" "\xef\xbc\xa6\xef\xbd\x81\xef\xbd\x8b\xef\xbd\x85\x20\xef\xbc\xb0\xef\xbd\x95\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88"
+    "9:" "web macro"
+    "7:" "AntiWeb"
+    "7:" "AutoWeb"
+    "9:" "Anti_trap"
+    "22:" "\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x89\x20\xef\xbc\xb7\xef\xbd\x85\xef\xbd\x82"
+    "21:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xb7\xef\xbd\x85\xef\xbd\x82"
+    "60:" "\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\xef\xbd\x93\x20\xef\xbc\xb7\xef\xbd\x85\xef\xbd\x82\xef\xbd\x93\x20\xef\xbc\xaf\xef\xbd\x8e\x20\xef\xbc\xa5\xef\xbd\x8e\xef\xbd\x85\xef\xbd\x8d\xef\xbd\x89\xef\xbd\x85\xef\xbd\x93"
+    "7:" "lvstrng"
+    "6:" "dqrkis"
+    "13:" "self destruct"
+    "46:" "\xef\xbc\xb7\xef\xbd\x81\xef\xbd\x8c\xef\xbd\x8b\xef\xbd\x93\xef\xbd\x99\x20\xef\xbc\xaf\xef\xbd\x90\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8d\xef\xbd\x89\xef\xbd\x9a\xef\xbd\x85\xef\xbd\x92"
+    "21:" "autoCrystalPlaceClock"
+    "11:" "NoJumpDelay"
+    "30:" "\xef\xbc\xa5\xef\xbd\x8c\xef\xbd\x99\xef\xbd\x94\xef\xbd\x92\xef\xbd\x81\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90"
+    "31:" "\xef\xbc\xa5\xef\xbd\x8c\xef\xbd\x99\xef\xbd\x94\xef\xbd\x92\xef\xbd\x81\x20\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90"
+    "12:" "FreezePlayer"
+    "21:" "\xef\xbc\xa6\xef\xbd\x92\xef\xbd\x85\xef\xbd\x85\xef\xbd\x83\xef\xbd\x81\xef\xbd\x8d"
+    "69:" "\xef\xbc\xad\xef\xbd\x8f\xef\xbd\x96\xef\xbd\x85\x20\xef\xbd\x86\xef\xbd\x92\xef\xbd\x85\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x99\x20\xef\xbd\x94\xef\xbd\x88\xef\xbd\x92\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x87\xef\xbd\x88\x20\xef\xbd\x97\xef\xbd\x81\xef\xbd\x8c\xef\xbd\x8c\xef\xbd\x93"
+    "19:" "\xef\xbc\xae\xef\xbd\x8f\x20\xef\xbc\xa3\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x90"
+    "37:" "\xef\xbc\xa6\xef\xbd\x92\xef\xbd\x85\xef\xbd\x85\xef\xbd\x9a\xef\xbd\x85\x20\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99\xef\xbd\x85\xef\xbd\x92"
+    "12:" "LWFH Crystal"
+    "34:" "\xef\xbc\xac\xef\xbc\xb7\xef\xbc\xa6\xef\xbc\xa8\x20\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "8:" "KeyPearl"
+    "10:" "LootYeeter"
+    "24:" "\xef\xbc\xab\xef\xbd\x85\xef\xbd\x99\xef\xbc\xb0\xef\xbd\x85\xef\xbd\x81\xef\xbd\x92\xef\xbd\x8c"
+    "25:" "\xef\xbc\xab\xef\xbd\x85\xef\xbd\x99\x20\xef\xbc\xb0\xef\xbd\x85\xef\xbd\x81\xef\xbd\x92\xef\xbd\x8c"
+    "31:" "\xef\xbc\xac\xef\xbd\x8f\xef\xbd\x8f\xef\xbd\x94\x20\xef\xbc\xb9\xef\xbd\x85\xef\xbd\x85\xef\xbd\x94\xef\xbd\x85\xef\xbd\x92"
+    "28:" "\xef\xbc\xa6\xef\xbd\x81\xef\xbd\x93\xef\xbd\x94\x20\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85"
+    "53:" "\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\x20\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x83\xef\xbd\x8b\xef\xbd\x93\x20\xef\xbd\x86\xef\xbd\x81\xef\xbd\x93\xef\xbd\x94\xef\xbd\x85\xef\xbd\x92"
+    "10:" "AutoBreach"
+    "31:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa2\xef\xbd\x92\xef\xbd\x85\xef\xbd\x81\xef\xbd\x83\xef\xbd\x88"
+    "24:" "setBlockBreakingCooldown"
+    "24:" "getBlockBreakingCooldown"
+    "21:" "blockBreakingCooldown"
+    "15:" "onBlockBreaking"
+    "18:" "setItemUseCooldown"
+    "15:" "setSelectedSlot"
+    "14:" "invokeDoAttack"
+    "15:" "invokeDoItemUse"
+    "19:" "invokeOnMouseButton"
+    "17:" "onPushOutOfBlocks"
+    "11:" "onIsGlowing"
+    "55:" "Automatically switches to sword when hitting with totem"
+    "13:" "arrayOfString"
+    "10:" "POT_CHEATS"
+    "30:" "JDWP.VirtualMachine.AllModules"
+    "13:" "Dqrkis Client"
+    "16:" "Entity.isGlowing"
+    "12:" "Activate Key"
+    "34:" "\xef\xbc\xa1\xef\xbd\x83\xef\xbd\x94\xef\xbd\x89\xef\xbd\x96\xef\xbd\x81\xef\xbd\x94\xef\xbd\x85\x20\xef\xbc\xab\xef\xbd\x85\xef\xbd\x99"
+    "16:" "Click Simulation"
+    "46:" "\xef\xbc\xa3\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xb3\xef\xbd\x89\xef\xbd\x8d\xef\xbd\x95\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x8e"
+    "6:" "On RMB"
+    "16:" "\xef\xbc\xaf\xef\xbd\x8e\x20\xef\xbc\xb2\xef\xbc\xad\xef\xbc\xa2"
+    "15:" "No Count Glitch"
+    "41:" "\xef\xbc\xae\xef\xbd\x8f\x20\xef\xbc\xa3\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x8e\xef\xbd\x94\x20\xef\xbc\xa7\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x94\xef\xbd\x83\xef\xbd\x88"
+    "9:" "No Bounce"
+    "8:" "NoBounce"
+    "25:" "\xef\xbc\xae\xef\xbd\x8f\x20\xef\xbc\xa2\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "24:" "\xef\xbc\xae\xef\xbd\x8f\xef\xbc\xa2\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "9:" "No_Bounce"
+    "113:" "\xef\xbc\xb2\xef\xbd\x85\xef\xbd\x8d\xef\xbd\x8f\xef\xbd\x96\xef\xbd\x85\xef\xbd\x93\x20\xef\xbd\x94\xef\xbd\x88\xef\xbd\x85\x20\xef\xbd\x83\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c\x20\xef\xbd\x82\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85\x20\xef\xbd\x82\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84\x20\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x89\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x8e"
+    "11:" "Place Delay"
+    "31:" "\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "11:" "Place_Delay"
+    "11:" "Break Delay"
+    "31:" "\xef\xbc\xa2\xef\xbd\x92\xef\xbd\x85\xef\xbd\x81\xef\xbd\x8b\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "11:" "Break_Delay"
+    "9:" "Fast Mode"
+    "25:" "\xef\xbc\xa6\xef\xbd\x81\xef\xbd\x93\xef\xbd\x94\x20\xef\xbc\xad\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85"
+    "12:" "Place Chance"
+    "34:" "\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "12:" "Place_Chance"
+    "12:" "place_change"
+    "12:" "Break Chance"
+    "34:" "\xef\xbc\xa2\xef\xbd\x92\xef\xbd\x85\xef\xbd\x81\xef\xbd\x8b\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "12:" "Break_Chance"
+    "12:" "break_change"
+    "12:" "Stop On Kill"
+    "32:" "\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x90\x20\xef\xbc\xaf\xef\xbd\x8e\x20\xef\xbc\xab\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x8c"
+    "12:" "Stop_On_Kill"
+    "31:" "\xef\xbc\xa4\xef\xbd\x81\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x87\xef\xbd\x85\x20\xef\xbc\xb4\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b"
+    "11:" "Damage_Tick"
+    "13:" "damage_ticket"
+    "13:" "Anti Weakness"
+    "37:" "\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x89\x20\xef\xbc\xb7\xef\xbd\x85\xef\xbd\x81\xef\xbd\x8b\xef\xbd\x8e\xef\xbd\x85\xef\xbd\x93\xef\xbd\x93"
+    "13:" "Anti_Weakness"
+    "15:" "Particle Chance"
+    "43:" "\xef\xbc\xb0\xef\xbd\x81\xef\xbd\x92\xef\xbd\x94\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8c\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "11:" "Trigger Key"
+    "31:" "\xef\xbc\xb4\xef\xbd\x92\xef\xbd\x89\xef\xbd\x87\xef\xbd\x87\xef\xbd\x85\xef\xbd\x92\x20\xef\xbc\xab\xef\xbd\x85\xef\xbd\x99"
+    "12:" "Switch Delay"
+    "34:" "\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x89\xef\xbd\x94\xef\xbd\x83\xef\xbd\x88\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "12:" "Switch_Delay"
+    "10:" "Totem Slot"
+    "28:" "\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\x20\xef\xbc\xb3\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x94"
+    "10:" "Totem_Slot"
+    "16:" "Smooth Rotations"
+    "46:" "\xef\xbc\xb3\xef\xbd\x8d\xef\xbd\x8f\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x88\x20\xef\xbc\xb2\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x81\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x93"
+    "14:" "Rotation Speed"
+    "40:" "\xef\xbc\xb2\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x81\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x8e\x20\xef\xbc\xb3\xef\xbd\x90\xef\xbd\x85\xef\xbd\x85\xef\xbd\x84"
+    "14:" "Rotation_Speed"
+    "10:" "Use Easing"
+    "28:" "\xef\xbc\xb5\xef\xbd\x93\xef\xbd\x85\x20\xef\xbc\xa5\xef\xbd\x81\xef\xbd\x93\xef\xbd\x89\xef\xbd\x8e\xef\xbd\x87"
+    "10:" "Use_Easing"
+    "15:" "Easing Strength"
+    "43:" "\xef\xbc\xa5\xef\xbd\x81\xef\xbd\x93\xef\xbd\x89\xef\xbd\x8e\xef\xbd\x87\x20\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x92\xef\xbd\x85\xef\xbd\x8e\xef\xbd\x87\xef\xbd\x94\xef\xbd\x88"
+    "15:" "Easing_Strength"
+    "9:" "While Use"
+    "25:" "\xef\xbc\xb7\xef\xbd\x88\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x85\x20\xef\xbc\xb5\xef\xbd\x93\xef\xbd\x85"
+    "9:" "While_Use"
+    "32:" "\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x90\x20\xef\xbd\x8f\xef\xbd\x8e\x20\xef\xbc\xab\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x8c"
+    "15:" "Glowstone Delay"
+    "43:" "\xef\xbc\xa7\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x97\xef\xbd\x93\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x85\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "16:" "Glowstone Chance"
+    "46:" "\xef\xbc\xa7\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x97\xef\xbd\x93\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "13:" "Explode Delay"
+    "37:" "\xef\xbc\xa5\xef\xbd\x98\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "13:" "Explode_Delay"
+    "14:" "Explode Chance"
+    "40:" "\xef\xbc\xa5\xef\xbd\x98\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "14:" "Explode_Chance"
+    "12:" "Explode Slot"
+    "34:" "\xef\xbc\xa5\xef\xbd\x98\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\x20\xef\xbc\xb3\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x94"
+    "12:" "Explode_Slot"
+    "11:" "Only Charge"
+    "31:" "\xef\xbc\xaf\xef\xbd\x8e\xef\xbd\x8c\xef\xbd\x99\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x92\xef\xbd\x87\xef\xbd\x85"
+    "14:" "Reach Distance"
+    "40:" "\xef\xbc\xb2\xef\xbd\x85\xef\xbd\x81\xef\xbd\x83\xef\xbd\x88\x20\xef\xbc\xa4\xef\xbd\x89\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "10:" "Min Height"
+    "28:" "\xef\xbc\xad\xef\xbd\x89\xef\xbd\x8e\x20\xef\xbc\xa8\xef\xbd\x85\xef\xbd\x89\xef\xbd\x87\xef\xbd\x88\xef\xbd\x94"
+    "14:" "Min Fall Speed"
+    "38:" "\xef\xbc\xad\xef\xbd\x89\xef\xbd\x8e\x20\xef\xbc\xa6\xef\xbd\x81\xef\xbd\x8c\xef\xbd\x8c\x20\xef\xbc\xb3\xef\xbd\x90\xef\xbd\x85\xef\xbd\x85\xef\xbd\x84"
+    "12:" "Attack Delay"
+    "34:" "\xef\xbc\xa1\xef\xbd\x94\xef\xbd\x94\xef\xbd\x81\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "12:" "Breach Delay"
+    "34:" "\xef\xbc\xa2\xef\xbd\x92\xef\xbd\x85\xef\xbd\x81\xef\xbd\x83\xef\xbd\x88\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "14:" "Require Elytra"
+    "40:" "\xef\xbc\xb2\xef\xbd\x85\xef\xbd\x91\xef\xbd\x95\xef\xbd\x89\xef\xbd\x92\xef\xbd\x85\x20\xef\xbc\xa5\xef\xbd\x8c\xef\xbd\x99\xef\xbd\x94\xef\xbd\x92\xef\xbd\x81"
+    "16:" "Auto Switch Back"
+    "44:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x89\xef\xbd\x94\xef\xbd\x83\xef\xbd\x88\x20\xef\xbc\xa2\xef\xbd\x81\xef\xbd\x83\xef\xbd\x8b"
+    "19:" "Check Line of Sight"
+    "51:" "\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x85\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xac\xef\xbd\x89\xef\xbd\x8e\xef\xbd\x85\x20\xef\xbd\x8f\xef\xbd\x86\x20\xef\xbc\xb3\xef\xbd\x89\xef\xbd\x87\xef\xbd\x88\xef\xbd\x94"
+    "17:" "Only When Falling"
+    "47:" "\xef\xbc\xaf\xef\xbd\x8e\xef\xbd\x8c\xef\xbd\x99\x20\xef\xbc\xb7\xef\xbd\x88\xef\xbd\x85\xef\xbd\x8e\x20\xef\xbc\xa6\xef\xbd\x81\xef\xbd\x8c\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x8e\xef\xbd\x87"
+    "12:" "Require Crit"
+    "34:" "\xef\xbc\xb2\xef\xbd\x85\xef\xbd\x91\xef\xbd\x95\xef\xbd\x89\xef\xbd\x92\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x89\xef\xbd\x94"
+    "19:" "Show Status Display"
+    "53:" "\xef\xbc\xb3\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x97\x20\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x81\xef\xbd\x94\xef\xbd\x95\xef\xbd\x93\x20\xef\xbc\xa4\xef\xbd\x89\xef\xbd\x93\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "15:" "Stop On Crystal"
+    "41:" "\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x90\x20\xef\xbc\xaf\xef\xbd\x8e\x20\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "12:" "Check Shield"
+    "34:" "\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x85\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xb3\xef\xbd\x88\xef\xbd\x89\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x84"
+    "6:" "On Pop"
+    "16:" "\xef\xbc\xaf\xef\xbd\x8e\x20\xef\xbc\xb0\xef\xbd\x8f\xef\xbd\x90"
+    "14:" "Predict Damage"
+    "40:" "\xef\xbc\xb0\xef\xbd\x92\xef\xbd\x85\xef\xbd\x84\xef\xbd\x89\xef\xbd\x83\xef\xbd\x94\x20\xef\xbc\xa4\xef\xbd\x81\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x87\xef\xbd\x85"
+    "9:" "On Ground"
+    "25:" "\xef\xbc\xaf\xef\xbd\x8e\x20\xef\xbc\xa7\xef\xbd\x92\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x8e\xef\xbd\x84"
+    "13:" "Check Players"
+    "37:" "\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x85\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99\xef\xbd\x85\xef\xbd\x92\xef\xbd\x93"
+    "16:" "Predict Crystals"
+    "46:" "\xef\xbc\xb0\xef\xbd\x92\xef\xbd\x85\xef\xbd\x84\xef\xbd\x89\xef\xbd\x83\xef\xbd\x94\x20\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c\xef\xbd\x93"
+    "9:" "Check Aim"
+    "25:" "\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x85\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xa1\xef\xbd\x89\xef\xbd\x8d"
+    "11:" "Check Items"
+    "31:" "\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x85\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xa9\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\xef\xbd\x93"
+    "15:" "Activates Above"
+    "43:" "\xef\xbc\xa1\xef\xbd\x83\xef\xbd\x94\xef\xbd\x89\xef\xbd\x96\xef\xbd\x81\xef\xbd\x94\xef\xbd\x85\xef\xbd\x93\x20\xef\xbc\xa1\xef\xbd\x82\xef\xbd\x8f\xef\xbd\x96\xef\xbd\x85"
+    "7:" "Blatant"
+    "21:" "\xef\xbc\xa2\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x94"
+    "11:" "Force Totem"
+    "31:" "\xef\xbc\xa6\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x83\xef\xbd\x85\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "13:" "Stay Open For"
+    "35:" "\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x81\xef\xbd\x99\x20\xef\xbc\xaf\xef\xbd\x90\xef\xbd\x85\xef\xbd\x8e\x20\xef\xbc\xa6\xef\xbd\x8f\xef\xbd\x92"
+    "20:" "Auto Inventory Totem"
+    "11:" "Only On Pop"
+    "29:" "\xef\xbc\xaf\xef\xbd\x8e\xef\xbd\x8c\xef\xbd\x99\x20\xef\xbc\xaf\xef\xbd\x8e\x20\xef\xbc\xb0\xef\xbd\x8f\xef\xbd\x90"
+    "14:" "Vertical Speed"
+    "40:" "\xef\xbc\xb6\xef\xbd\x85\xef\xbd\x92\xef\xbd\x94\xef\xbd\x89\xef\xbd\x83\xef\xbd\x81\xef\xbd\x8c\x20\xef\xbc\xb3\xef\xbd\x90\xef\xbd\x85\xef\xbd\x85\xef\xbd\x84"
+    "10:" "Swap Speed"
+    "28:" "\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90\x20\xef\xbc\xb3\xef\xbd\x90\xef\xbd\x85\xef\xbd\x85\xef\xbd\x84"
+    "15:" "Strict One-Tick"
+    "43:" "\xef\xbc\xb3\xef\xbd\x94\xef\xbd\x92\xef\xbd\x89\xef\xbd\x83\xef\xbd\x94\x20\xef\xbc\xaf\xef\xbd\x8e\xef\xbd\x85\xef\xbc\x8d\xef\xbc\xb4\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b"
+    "13:" "Mace Priority"
+    "37:" "\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\x20\xef\xbc\xb0\xef\xbd\x92\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x89\xef\xbd\x94\xef\xbd\x99"
+    "10:" "Min Totems"
+    "28:" "\xef\xbc\xad\xef\xbd\x89\xef\xbd\x8e\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\xef\xbd\x93"
+    "10:" "Min Pearls"
+    "28:" "\xef\xbc\xad\xef\xbd\x89\xef\xbd\x8e\x20\xef\xbc\xb0\xef\xbd\x85\xef\xbd\x81\xef\xbd\x92\xef\xbd\x8c\xef\xbd\x93"
+    "11:" "Totem First"
+    "31:" "\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\x20\xef\xbc\xa6\xef\xbd\x89\xef\xbd\x92\xef\xbd\x93\xef\xbd\x94"
+    "13:" "Drop Interval"
+    "37:" "\xef\xbc\xa4\xef\xbd\x92\xef\xbd\x8f\xef\xbd\x90\x20\xef\xbc\xa9\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x85\xef\xbd\x92\xef\xbd\x96\xef\xbd\x81\xef\xbd\x8c"
+    "14:" "Random Pattern"
+    "40:" "\xef\xbc\xb2\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84\xef\xbd\x8f\xef\xbd\x8d\x20\xef\xbc\xb0\xef\xbd\x81\xef\xbd\x94\xef\xbd\x94\xef\xbd\x85\xef\xbd\x92\xef\xbd\x8e"
+    "11:" "Loot Yeeter"
+    "25:" "Stay_Open_For_Loot_Yeeter"
+    "25:" "Stay_Open_For_Loot_Yeater"
+    "20:" "Horizontal Aim Speed"
+    "56:" "\xef\xbc\xa8\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x89\xef\xbd\x9a\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c\x20\xef\xbc\xa1\xef\xbd\x89\xef\xbd\x8d\x20\xef\xbc\xb3\xef\xbd\x90\xef\xbd\x85\xef\xbd\x85\xef\xbd\x84"
+    "18:" "Vertical Aim Speed"
+    "50:" "\xef\xbc\xb6\xef\xbd\x85\xef\xbd\x92\xef\xbd\x94\xef\xbd\x89\xef\xbd\x83\xef\xbd\x81\xef\xbd\x8c\x20\xef\xbc\xa1\xef\xbd\x89\xef\xbd\x8d\x20\xef\xbc\xb3\xef\xbd\x90\xef\xbd\x85\xef\xbd\x85\xef\xbd\x84"
+    "12:" "Include Head"
+    "34:" "\xef\xbc\xa9\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x8c\xef\xbd\x95\xef\xbd\x84\xef\xbd\x85\x20\xef\xbc\xa8\xef\xbd\x85\xef\xbd\x81\xef\xbd\x84"
+    "9:" "Web Delay"
+    "25:" "\xef\xbc\xb7\xef\xbd\x85\xef\xbd\x82\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "11:" "Holding Web"
+    "31:" "\xef\xbc\xa8\xef\xbd\x8f\xef\xbd\x8c\xef\xbd\x84\xef\xbd\x89\xef\xbd\x8e\xef\xbd\x87\x20\xef\xbc\xb7\xef\xbd\x85\xef\xbd\x82"
+    "23:" "Not When Affects Player"
+    "63:" "\xef\xbc\xae\xef\xbd\x8f\xef\xbd\x94\x20\xef\xbc\xb7\xef\xbd\x88\xef\xbd\x85\xef\xbd\x8e\x20\xef\xbc\xa1\xef\xbd\x86\xef\xbd\x86\xef\xbd\x85\xef\xbd\x83\xef\xbd\x94\xef\xbd\x93\x20\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99\xef\xbd\x85\xef\xbd\x92"
+    "9:" "Hit Delay"
+    "25:" "\xef\xbc\xa8\xef\xbd\x89\xef\xbd\x94\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "31:" "\xef\xbc\xb3\xef\xbd\x97\xef\xbd\x89\xef\xbd\x94\xef\xbd\x83\xef\xbd\x88\x20\xef\xbc\xa2\xef\xbd\x81\xef\xbd\x83\xef\xbd\x8b"
+    "16:" "Require Hold Axe"
+    "44:" "\xef\xbc\xb2\xef\xbd\x85\xef\xbd\x91\xef\xbd\x95\xef\xbd\x89\xef\xbd\x92\xef\xbd\x85\x20\xef\xbc\xa8\xef\xbd\x8f\xef\xbd\x8c\xef\xbd\x84\x20\xef\xbc\xa1\xef\xbd\x98\xef\xbd\x85"
+    "13:" "placeInterval"
+    "13:" "breakInterval"
+    "10:" "stopOnKill"
+    "20:" "activateOnRightClick"
+    "11:" "holdCrystal"
+    "39:" "\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\xef\xbc\xa9\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x85\xef\xbd\x92\xef\xbd\x96\xef\xbd\x81\xef\xbd\x8c"
+    "39:" "\xef\xbd\x82\xef\xbd\x92\xef\xbd\x85\xef\xbd\x81\xef\xbd\x8b\xef\xbc\xa9\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x85\xef\xbd\x92\xef\xbd\x96\xef\xbd\x81\xef\xbd\x8c"
+    "30:" "\xef\xbd\x93\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x90\xef\xbc\xaf\xef\xbd\x8e\xef\xbc\xab\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x8c"
+    "60:" "\xef\xbd\x81\xef\xbd\x83\xef\xbd\x94\xef\xbd\x89\xef\xbd\x96\xef\xbd\x81\xef\xbd\x94\xef\xbd\x85\xef\xbc\xaf\xef\xbd\x8e\xef\xbc\xb2\xef\xbd\x89\xef\xbd\x87\xef\xbd\x88\xef\xbd\x94\xef\xbc\xa3\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b"
+    "30:" "\xef\xbd\x84\xef\xbd\x81\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x87\xef\xbd\x85\xef\xbd\x94\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b"
+    "33:" "\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x8c\xef\xbd\x84\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "27:" "\xef\xbd\x86\xef\xbd\x81\xef\xbd\x8b\xef\xbd\x85\xef\xbc\xb0\xef\xbd\x95\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88"
+    "88:" "\xef\xbc\xb2\xef\xbd\x85\xef\xbd\x86\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x8c\xef\xbd\x93\x20\xef\xbd\x99\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x92\x20\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x82\xef\xbd\x81\xef\xbd\x92\x20\xef\xbd\x97\xef\xbd\x89\xef\xbd\x94\xef\xbd\x88\x20\xef\xbd\x90\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x93"
+    "83:" "\xef\xbc\xab\xef\xbd\x85\xef\xbd\x90\xef\xbd\x93\x20\xef\xbd\x99\xef\xbd\x8f\xef\xbd\x95\x20\xef\xbd\x93\xef\xbd\x90\xef\xbd\x92\xef\xbd\x89\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8e\xef\xbd\x87\x20\xef\xbd\x81\xef\xbd\x94\x20\xef\xbd\x81\xef\xbd\x8c\xef\xbd\x8c\x20\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8d\xef\xbd\x85\xef\xbd\x93"
+    "145:" "\xef\xbc\xb0\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\xef\xbd\x93\x20\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92\xef\xbc\x8c\x20\xef\xbd\x83\xef\xbd\x88\xef\xbd\x81\xef\xbd\x92\xef\xbd\x87\xef\xbd\x85\xef\xbd\x93\x20\xef\xbd\x89\xef\xbd\x94\xef\xbc\x8c\x20\xef\xbd\x90\xef\xbd\x92\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x83\xef\xbd\x94\xef\xbd\x93\x20\xef\xbd\x99\xef\xbd\x8f\xef\xbd\x95\xef\xbc\x8c\x20\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84\x20\xef\xbd\x85\xef\xbd\x98\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\xef\xbd\x93"
+    "74:" "\xef\xbc\xa1\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbd\x93\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90\x20\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbd\x93\xef\xbd\x90\xef\xbd\x85\xef\xbd\x81\xef\xbd\x92\x20\xef\xbd\x8f\xef\xbd\x8e\x20\xef\xbd\x81\xef\xbd\x94\xef\xbd\x94\xef\xbd\x81\xef\xbd\x83\xef\xbd\x8b"
+    "9:" "Macro Key"
+    "25:" "\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x92\xef\xbd\x8f\x20\xef\xbc\xab\xef\xbd\x85\xef\xbd\x99"
+    "8:" "KillAura"
+    "9:" "ClickAura"
+    "9:" "MultiAura"
+    "10:" "ForceField"
+    "9:" "LegitAura"
+    "6:" "AimBot"
+    "7:" "AutoAim"
+    "7:" "AimLock"
+    "8:" "HeadSnap"
+    "11:" "CrystalAura"
+    "10:" "AnchorAura"
+    "10:" "AnchorFill"
+    "11:" "AnchorPlace"
+    "7:" "BedAura"
+    "7:" "AutoBed"
+    "7:" "BedBomb"
+    "8:" "BedPlace"
+    "9:" "BowAimbot"
+    "7:" "BowSpam"
+    "7:" "AutoBow"
+    "8:" "AutoCrit"
+    "10:" "CritBypass"
+    "10:" "AlwaysCrit"
+    "11:" "CriticalHit"
+    "9:" "ReachHack"
+    "11:" "ExtendReach"
+    "9:" "LongReach"
+    "12:" "HitboxExpand"
+    "12:" "GrimVelocity"
+    "12:" "GrimDisabler"
+    "13:" "VelocitySpoof"
+    "12:" "OffhandTotem"
+    "11:" "TotemSwitch"
+    "10:" "AutoWeapon"
+    "9:" "AutoSword"
+    "8:" "AutoCity"
+    "6:" "Burrow"
+    "8:" "SelfTrap"
+    "10:" "HoleFiller"
+    "12:" "AntiSurround"
+    "10:" "AntiBurrow"
+    "12:" "TargetStrafe"
+    "7:" "AutoGap"
+    "9:" "AutoPearl"
+    "7:" "FlyHack"
+    "14:" "CreativeFlight"
+    "7:" "BoatFly"
+    "9:" "PacketFly"
+    "7:" "AirJump"
+    "9:" "SpeedHack"
+    "4:" "BHop"
+    "8:" "BunnyHop"
+    "8:" "AntiFall"
+    "12:" "NoFallDamage"
+    "8:" "SafeFall"
+    "8:" "StepHack"
+    "9:" "FastClimb"
+    "8:" "AutoStep"
+    "8:" "HighStep"
+    "9:" "WaterWalk"
+    "10:" "LiquidWalk"
+    "8:" "LavaWalk"
+    "6:" "NoSlow"
+    "10:" "NoSlowdown"
+    "5:" "NoWeb"
+    "10:" "NoSoulSand"
+    "8:" "WallHack"
+    "11:" "ElytraSpeed"
+    "13:" "InstantElytra"
+    "12:" "ScaffoldWalk"
+    "10:" "FastBridge"
+    "11:" "BuildHelper"
+    "10:" "AutoBridge"
+    "5:" "Nuker"
+    "10:" "NukerLegit"
+    "12:" "InstantBreak"
+    "9:" "GhostHand"
+    "7:" "NoSwing"
+    "11:" "PlaceAssist"
+    "8:" "AirPlace"
+    "9:" "AutoPlace"
+    "12:" "InstantPlace"
+    "9:" "PlayerESP"
+    "6:" "MobESP"
+    "7:" "ItemESP"
+    "10:" "StorageESP"
+    "8:" "ChestESP"
+    "7:" "Tracers"
+    "12:" "NameTagsHack"
+    "8:" "XRayHack"
+    "9:" "OreFinder"
+    "10:" "CaveFinder"
+    "6:" "OreESP"
+    "9:" "NewChunks"
+    "12:" "ChunkBorders"
+    "12:" "TunnelFinder"
+    "9:" "TargetHUD"
+    "12:" "ReachDisplay"
+    "13:" "DoubleClicker"
+    "11:" "JitterClick"
+    "14:" "ButterflyClick"
+    "8:" "CPSBoost"
+    "12:" "ChestStealer"
+    "10:" "InvManager"
+    "13:" "InvMovebypass"
+    "10:" "AutoSprint"
+    "7:" "AntiAFK"
+    "11:" "AutoRespawn"
+    "11:" "FakeLatency"
+    "8:" "FakePing"
+    "13:" "SpoofRotation"
+    "13:" "PositionSpoof"
+    "9:" "GameSpeed"
+    "10:" "SpeedTimer"
+    "10:" "GrimBypass"
+    "12:" "VulcanBypass"
+    "12:" "MatrixBypass"
+    "9:" "AACBypass"
+    "13:" "VerusDisabler"
+    "12:" "IntaveBypass"
+    "14:" "WatchdogBypass"
+    "10:" "PacketMine"
+    "10:" "PacketWalk"
+    "11:" "PacketSneak"
+    "12:" "PacketCancel"
+    "10:" "PacketDupe"
+    "10:" "PacketSpam"
+    "10:" "HideClient"
+    "14:" "SessionStealer"
+    "11:" "TokenLogger"
+    "12:" "TokenGrabber"
+    "12:" "DiscordToken"
+    "12:" "RemoteAccess"
+    "12:" "ReverseShell"
+    "8:" "C2Server"
+    "8:" "Backdoor"
+    "9:" "KeyLogger"
+    "11:" "StashFinder"
+    "11:" "TrailFinder"
+    "13:" "imgui.binding"
+    "12:" "GlobalScreen"
+    "17:" "NativeKeyListener"
+    "18:" "client-refmap.json"
+    "17:" "cheat-refmap.json"
+    "52:" "aHR0cDovL2FwaS5ub3ZhY2xpZW50LmxvbC93ZWJob29rLnR4dA=="
+    "17:" "meteordevelopment"
+    "11:" "cc/novoline"
+    "16:" "com/alan/clients"
+    "13:" "club/maxstats"
+    "13:" "wtf/moonlight"
+    "20:" "me/zeroeightsix/kami"
+    "11:" "net/ccbluex"
+    "10:" "today/opai"
+    "23:" "net/minecraft/injection"
+    "33:" "org/chainlibs/module/impl/modules"
+    "9:" "xyz/greaj"
+    "16:" "com/cheatbreaker"
+    "14:" "com/moonsworth"
+    "14:" "doomsdayclient"
+    "12:" "doomsday.jar"
+    "10:" "novaclient"
+    "18:" "api.novaclient.lol"
+    "7:" "vape.gg"
+    "10:" "vapeclient"
+    "8:" "VapeLite"
+    "12:" "intent.store"
+    "12:" "IntentClient"
+    "10:" "rise.today"
+    "14:" "riseclient.com"
+    "13:" "meteor-client"
+    "12:" "meteorclient"
+    "30:" "meteordevelopment.meteorclient"
+    "12:" "liquidbounce"
+    "10:" "fdp-client"
+    "11:" "net.ccbluex"
+    "8:" "novoware"
+    "10:" "novoclient"
+    "8:" "aristois"
+    "12:" "impactclient"
+    "5:" "azura"
+    "9:" "pandaware"
+    "7:" "skilled"
+    "10:" "moonClient"
+    "7:" "astolfo"
+    "12:" "futureClient"
+    "5:" "konas"
+    "10:" "rusherhack"
+    "7:" "inertia"
+    "10:" "exhibition"
+    "11:" "ArgonClient"
+    "12:" "argon client"
+    "13:" "AsteriaClient"
+    "14:" "asteria client"
+    "13:" "CatleanClient"
+    "14:" "catlean client"
+    "10:" "GrimClient"
+    "11:" "grim client"
+    "11:" "GypsyClient"
+    "12:" "gypsy client"
+    "14:" "PrestigeClient"
+    "15:" "prestige client"
+    "18:" "prestigeclient.vip"
+    "12:" "VirginClient"
+    "13:" "virgin client"
+    "11:" "XenonClient"
+    "12:" "xenon client"
+    "9:" "ahc.class"
+    "6:" "strafe"
+    "12:" "s3lfd3struct"
+    "11:" "playerreach"
+    "9:" "autoclick"
+    "18:" "doomsdayclient.com"
+    "10:" "hotbarswap"
+    "11:" "switchdelay"
+    "15:" "switch_delay_ms"
+    "20:" "auto_inventory_totem"
+    "12:" "crystal_aura"
+    "17:" "crystal_aura_plus"
+    "11:" "crystal_bot"
+    "14:" "crystal_assist"
+    "15:" "anchor_macro_v3"
+    "19:" "auto_hit_crystal_v2"
+    "21:" "auto_hit_crystal_plus"
+    "14:" "crystal_switch"
+    "15:" "crystal_manager"
+    "8:" "anti_web"
+    "16:" "auto_double_hand"
+    "9:" "auto_dtap"
+    "13:" "auto_neth_pot"
+    "8:" "auto_web"
+    "11:" "AXE_SWAPPED"
+    "12:" "bottle_throw"
+    "13:" "BREAK_CRYSTAL"
+    "38:" "P.laces two anchors for massive damage"
+    "17:" "Switch Target Key"
+    "16:" "CLICK_CHEST_SLOT"
+    "18:" "CLICK_CONFIRM_SLOT"
+    "13:" "CLICK_SLOT_51"
+    "17:" "CLICK_TARGET_ITEM"
+    "16:" "CLICKING_CONFIRM"
+    "17:" "CLICKING_DROP_ALL"
+    "18:" "CLICKING_NEXT_PAGE"
+    "16:" "CLICKING_SLOT_46"
+    "16:" "CLICKING_SLOT_50"
+    "13:" "DOUBLE_ESCAPE"
+    "23:" "DOUBLE_RIGHTCLICK_FIRST"
+    "24:" "DOUBLE_RIGHTCLICK_SECOND"
+    "10:" "fast_place"
+    "14:" "KEYBIND_CHANGE"
+    "11:" "loot_yeeter"
+    "13:" "LOOTING_BONES"
+    "9:" "LOW_TOTEM"
+    "9:" "mace_swap"
+    "12:" "MACE_SWAPPED"
+    "9:" "macro_198"
+    "15:" "MODULE_DISABLED"
+    "14:" "MODULE_ENABLED"
+    "10:" "OFFHAND_XP"
+    "13:" "PLACE_CRYSTAL"
+    "12:" "quick_strike"
+    "15:" "REOFFHAND_TOTEM"
+    "11:" "ROTATE_BACK"
+    "11:" "ROTATE_DOWN"
+    "13:" "ROTATING_BACK"
+    "13:" "ROTATING_DOWN"
+    "15:" "shield_disabler"
+    "9:" "stun_slam"
+    "13:" "TARGET_ORDERS"
+    "8:" "THROW_XP"
+    "13:" "totem_offhand"
+    "16:" "walksy_optimizer"
+    "16:" "isDeadBodyNearby"
+    "12:" "Anch0r Macr0"
+    "14:" "Aut0H1tCryst4l"
+    "13:" "L3g1t R3t0t3m"
+    "23:" "hookCancelBlockBreaking"
+    "28:" "onSwapLastAttackedTicksReset"
+    "20:" "redirectSelectedSlot"
+    "20:" "getHandSwingDuration"
+    "17:" "onBeginRenderTick"
+    "27:" "PlayerMoveC2SPacketAccessor"
+    "15:" "clickSimulation"
+    "12:" "switchChance"
+    "11:" "placeChance"
+    "14:" "glowstoneDelay"
+    "15:" "glowstoneChance"
+    "12:" "explodeDelay"
+    "13:" "explodeChance"
+    "11:" "explodeSlot"
+    "12:" "antiWeakness"
+    "11:" "breakChance"
+    "10:" "breakDelay"
+    "13:" "stopOnCrystal"
+    "14:" "processCrystal"
+    "12:" "swapToWeapon"
+    "19:" "isObsidianOrBedrock"
+    "22:" "isValidCrystalPosition"
+    "16:" "processAnchorPvP"
+    "21:" "isValidAnchorPosition"
+    "12:" "speedPotSlot"
+    "15:" "strengthPotSlot"
+    "14:" "shield breaker"
+    "15:" "pushOutOfBlocks"
+    "15:" "getSelectedSlot"
+    "38:" "getVisualAttackCooldownProgressPerTick"
+    "16:" "StringObfuscator"
+    "26:" "onShouldRenderBlockOutline"
+    "15:" "predictCrystals"
+    "14:" "noOffhandTotem"
+    "17:" "getNearByCrystals"
+    "11:" "slotExplode"
+    "16:" "needToPlaceRails"
+    "13:" "findTotemSlot"
+    "17:" "crystalPlaceClock"
+    "17:" "CrystalTwiceClock"
+    "13:" "mainHandStack"
+    "11:" "attackInAir"
+    "12:" "attackOnJump"
+    "10:" "onDestruct"
+    "18:" "getGlowstoneChance"
+    "12:" "isAutoCharge"
+    "14:" "getPlaceChance"
+    "14:" "getSwitchDelay"
+    "17:" "getGlowstoneDelay"
+    "15:" "getExplodeDelay"
+    "19:" "getExplodeSlotIndex"
+    "18:" "getPlaceDelayTicks"
+    "18:" "getBreakDelayTicks"
+    "17:" "isSpawnersEnabled"
+    "17:" "isShulkersEnabled"
+    "16:" "onModuleDisabled"
+    "16:" "switchToBestTool"
+    "18:" "switchToBestWeapon"
+    "13:" "isLootProtect"
+    "12:" "getMinHunger"
+    "16:" "isTracersEnabled"
+    "17:" "getSelectedBlocks"
+    "15:" "isChestsEnabled"
+    "19:" "inventoryToMenuSlot"
+    "10:" "throwPearl"
+    "14:" "isLeftHoldOnly"
+    "17:" "TrilliumSolutions"
+    "37:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "45:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c\xef\xbc\xac\xef\xbc\xb6\xef\xbc\x92"
+    "47:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa8\xef\xbd\x89\xef\xbd\x94\x20\xef\xbc\xa3\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "37:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92\x20\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x92\xef\xbd\x8f"
+    "44:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92\x20\xef\xbc\xad\xef\xbd\x81\xef\xbd\x83\xef\xbd\x92\xef\xbd\x8f\x20\xef\xbc\xb6\xef\xbc\x92"
+    "40:" "\xef\xbc\xa4\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\x20\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "33:" "\xef\xbc\xb3\xef\xbc\x8e\xef\xbd\x81\xef\xbd\x86\xef\xbd\x85\xef\xbc\xa1\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "41:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\x20\xef\xbc\xa8\xef\xbd\x89\xef\xbd\x94"
+    "34:" "\xef\xbc\xa8\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x96\xef\xbd\x85\xef\xbd\x92\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "59:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa9\xef\xbd\x8e\xef\xbd\x96\xef\xbd\x85\xef\xbd\x8e\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x99\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "34:" "\xef\xbc\xa6\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x83\xef\xbd\x85\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "34:" "\xef\xbc\xb4\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\x20\xef\xbc\xa6\xef\xbd\x89\xef\xbd\x92\xef\xbd\x93\xef\xbd\x94"
+    "40:" "\xef\xbc\xb4\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\x20\xef\xbc\xaf\xef\xbd\x86\xef\xbd\x86\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84"
+    "31:" "\xef\xbc\xb4\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d\x20\xef\xbc\xb3\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x94"
+    "18:" "\xef\xbc\xa8\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x96\xef\xbd\x85\xef\xbd\x92"
+    "44:" "\xef\xbc\xb7\xef\xbc\x8e\xef\xbd\x8f\xef\xbd\x92\xef\xbd\x8b\x20\xef\xbc\xb7\xef\xbd\x89\xef\xbd\x94\xef\xbd\x88\x20\xef\xbc\xb4\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "47:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbc\xa4\xef\xbd\x8f\xef\xbd\x95\xef\xbd\x82\xef\xbd\x8c\xef\xbd\x85\x20\xef\xbc\xa8\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84"
+    "37:" "\xef\xbc\xa1\xef\xbc\x8e\xef\xbd\x83\xef\xbd\x94\xef\xbd\x89\xef\xbd\x96\xef\xbd\x81\xef\xbd\x94\xef\xbd\x85\x20\xef\xbc\xab\xef\xbd\x85\xef\xbd\x99"
+    "28:" "\xef\xbc\xb7\xef\xbc\x8e\xef\xbd\x88\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x85\x20\xef\xbc\xb5\xef\xbd\x93\xef\xbd\x85"
+    "35:" "\xef\xbc\xb3\xef\xbc\x8e\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x90\x20\xef\xbd\x8f\xef\xbd\x8e\x20\xef\xbc\xab\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x8c"
+    "49:" "\xef\xbc\xa3\xef\xbc\x8e\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b\x20\xef\xbc\xb3\xef\xbd\x89\xef\xbd\x8d\xef\xbd\x95\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x94\xef\xbd\x89\xef\xbd\x8f\xef\xbd\x8e"
+    "37:" "\xef\xbc\xb3\xef\xbc\x8e\xef\xbd\x97\xef\xbd\x89\xef\xbd\x94\xef\xbd\x83\xef\xbd\x88\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "37:" "\xef\xbc\xb3\xef\xbc\x8e\xef\xbd\x97\xef\xbd\x94\xef\xbd\x83\xef\xbd\x88\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "37:" "\xef\xbc\xb0\xef\xbc\x8e\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x83\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "46:" "\xef\xbc\xa7\xef\xbc\x8e\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x97\xef\xbd\x93\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x85\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "49:" "\xef\xbc\xa7\xef\xbc\x8e\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x97\xef\xbd\x93\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "40:" "\xef\xbc\xa5\xef\xbc\x8e\xef\xbd\x98\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\x20\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "43:" "\xef\xbc\xa5\xef\xbc\x8e\xef\xbd\x98\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x85"
+    "37:" "\xef\xbc\xa5\xef\xbc\x8e\xef\xbd\x98\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x84\xef\xbd\x85\x20\xef\xbc\xb3\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x94"
+    "25:" "\xef\xbc\xaf\xef\xbc\x8e\xef\xbd\x8e\xef\xbd\x8c\xef\xbd\x99\x20\xef\xbc\xaf\xef\xbd\x97\xef\xbd\x8e"
+    "34:" "\xef\xbc\xaf\xef\xbc\x8e\xef\xbd\x8e\xef\xbd\x8c\xef\xbd\x99\x20\xef\xbc\xa3\xef\xbd\x88\xef\xbd\x81\xef\xbd\x92\xef\xbd\x87\xef\xbd\x85"
+    "49:" "\xef\xbc\xb2\xef\xbc\x8e\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x84\xef\xbd\x8f\xef\xbd\x8d\x20\xef\xbc\xa7\xef\xbd\x8c\xef\xbd\x8f\xef\xbd\x97\xef\xbd\x93\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x8e\xef\xbd\x85"
+    "9:" "7hr0w P0t"
+    "10:" "tr1gg3rb0t"
+    "10:" "trigg3rb0t"
+    "12:" "D0uble4nch0r"
+    "12:" "D0ubl34nch0r"
+    "11:" "4nch0rM4cr0"
+    "11:" "Anch0rMacr0"
+    "10:" "Anc0rM4cr0"
+    "9:" "M4c3 Sw4p"
+    "9:" "Mac3 Sw4p"
+    "11:" "\xd1\x82\x72\x69\x67\x67\x65\x72\x62\x6f\x74"
+    "13:" "\x74\x72\xe2\x80\x8b\x69\x67\x67\x65\x72\x62\x6f\x74"
+    "30:" "\xef\xbd\x94\xef\xbd\x92\xef\xbd\x89\xef\xbd\x87\xef\xbd\x87\xef\xbd\x85\xef\xbd\x92\xef\xbd\x82\xef\xbd\x8f\xef\xbd\x94"
+    "9:" "\xd0\xba\x69\x6c\x6c\x61\x75\x72\x61"
+    "11:" "\x6b\x69\xe2\x80\x8b\x6c\x6c\x61\x75\x72\x61"
+    "24:" "\xef\xbd\x8b\xef\xbd\x89\xef\xbd\x8c\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x95\xef\xbd\x92\xef\xbd\x81"
+    "14:" "\xd1\x95\x65\x6c\x66\x64\xd0\xb5\x73\x74\x72\x75\x63\x74"
+    "36:" "\xef\xbd\x93\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x86\xef\xbd\x84\xef\xbd\x85\xef\xbd\x93\xef\xbd\x94\xef\xbd\x92\xef\xbd\x95\xef\xbd\x83\xef\xbd\x94"
+    "18:" "\xef\xbd\x93\xef\xbd\x94\xef\xbd\x92\xef\xbd\x81\xef\xbd\x86\xef\xbd\x85"
+    "27:" "\xef\xbd\x81\xef\xbd\x89\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x93\xef\xbd\x93\xef\xbd\x89\xef\xbd\x93\xef\xbd\x94"
+    "28:" "\xef\xbd\x81\xef\xbd\x89\xef\xbd\x8d\x20\xef\xbd\x81\xef\xbd\x93\xef\xbd\x93\xef\xbd\x89\xef\xbd\x93\xef\xbd\x94"
+    "10:" "\x6a\x75\x6d\xd1\x80\x72\x65\x73\x65\x74"
+    "27:" "\xef\xbd\x8a\xef\xbd\x95\xef\xbd\x8d\xef\xbd\x90\xef\xbd\x92\xef\xbd\x85\xef\xbd\x93\xef\xbd\x85\xef\xbd\x94"
+    "21:" "\xef\xbd\x86\xef\xbd\x81\xef\xbd\x8b\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x87"
+    "11:" "\x61\x75\x74\xd0\xbe\xd1\x81\x6c\x69\x63\x6b"
+    "27:" "\xef\xbd\x81\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x83\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b"
+    "28:" "\xef\xbd\x81\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbd\x83\xef\xbd\x8c\xef\xbd\x89\xef\xbd\x83\xef\xbd\x8b"
+    "11:" "\x68\x6f\x74\x62\xd0\xb0\x72\x73\x77\x61\x70"
+    "30:" "\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x82\xef\xbd\x81\xef\xbd\x92\xef\xbd\x93\xef\xbd\x97\xef\xbd\x81\xef\xbd\x90"
+    "14:" "\x73\x77\xd1\x96\x74\x63\x68\x44\xd0\xb5\x6c\xd0\xb0\x79"
+    "33:" "\xef\xbd\x93\xef\xbd\x97\xef\xbd\x89\xef\xbd\x94\xef\xbd\x83\xef\xbd\x88\xef\xbc\xa4\xef\xbd\x85\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99"
+    "31:" "\xef\xbd\x93\xef\xbd\x81\xef\xbd\x86\xef\xbd\x85\x20\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92"
+    "34:" "\xef\xbd\x81\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbd\x83\xef\xbd\x92\xef\xbd\x99\xef\xbd\x93\xef\xbd\x94\xef\xbd\x81\xef\xbd\x8c"
+    "34:" "\xef\xbd\x81\xef\xbd\x8e\xef\xbd\x83\xef\xbd\x88\xef\xbd\x8f\xef\xbd\x92\x20\xef\xbd\x8d\xef\xbd\x81\xef\xbd\x83\xef\xbd\x92\xef\xbd\x8f"
+    "28:" "\xef\xbd\x81\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\x20\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "27:" "\xef\xbd\x81\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x85\xef\xbd\x8d"
+    "33:" "\xef\xbd\x90\xef\xbd\x8c\xef\xbd\x81\xef\xbd\x99\xef\xbd\x85\xef\xbd\x92\xef\xbd\x92\xef\xbd\x85\xef\xbd\x81\xef\xbd\x83\xef\xbd\x88"
+    "25:" "\xef\xbd\x81\xef\xbd\x95\xef\xbd\x94\xef\xbd\x8f\xef\xbd\x94\xef\xbd\x8f\x74\xef\xbd\x85\xef\xbd\x8d"
+    "42:" "A.ssists your aim towards targets smoothly"
+    "35:" "A.utomatically hit-crystals for you"
+    "42:" "P.laces webs at enemies feet automatically"
+    "46:" "Automatically attacks while falling with mace."
+    "46:" "Mace mode activated - searching for targets..."
+    "38:" "C.ombat macro for 1.9.8 style gameplay"
+    "33:" "B.reaks webs around you instantly"
+    "37:" "Renders custom nametags above players"
+    "53:" "T.hrows exp bottles quickly while holding right click"
+    "42:" "A.ttacks instantly when enemy pops a totem"
+    "45:" "A.ttacks with an axe to disable enemy shields"
+    "45:" "A.utomatically places a totem in your offhand"
+    "36:" "Removes the crystal bounce animation"
+    "45:" "H.overs a totem in inventory for quick access"
+    "44:" "M.oves totems to your offhand from inventory"
+    "45:" "T.hrows an ender pearl instantly on key press"
+    "43:" "T.hrows away junk items from your inventory"
+    "30:" "Macing target for high damage!"
+    "30:" "No axe found - using mace only"
+    "21:" "D.ouble anchor module"
+    "24:" "Advanced placement macro"
+    "24:" "Standard placement macro"
+    "44:" "A.utomatically axe and mace shielded players"
+    "21:" "Accent: dqrkis purple"
+    "12:" "F.orce Totem"
+    "12:" "GUI Key: F12"
+    "17:" "P.redict Crystals"
+    "36:" "http://51.38.134.200:3000/api/verify"
+    "36:" "http://51.38.134.200:3000/apo/launch"
+    "15:" "Work With Totem"
+    "17:" "Action Speed (ms)"
+    "17:" "C.lick Simulation"
+    "12:" "D.amage Tick"
+    "9:" "O.nly Axe"
+    "16:" "P.article Chance"
+    "14:" "P.lace blocks "
+    "9:" "P.redict "
+    "17:" "R.andom Delay Min"
+    "5:" "S.how"
+    "12:" "S.how Health"
+    "14:" "S.tay Open For"
+    "13:" "S.top On Kill"
+    "10:" "Sword Swap"
+    "12:" "W.hile Ascen"
+    "17:" "Search modules..."
+    "10:" "dqrkis.xyz"
+    "9:" "dqris.xyz"
+    "17:" "ecnereffiDelnAteG"
+    "12:" "snoitatoRteG"
+    "23:" "noitisoPmorFnoitatoRteG"
+    "7:" "voFniSi"
+    "9:" "delBanesI"
+    "10:" "esabPiDisa"
+    "13:" "atleDnoitatoR"
+    "12:" "WhoamiClient"
+    "19:" "PandoraClientScreen"
+    "11:" "ReachAdjust"
+    "5:" "aaFov"
+    "9:" "smoothAim"
+    "13:" "StringCrypter"
+    "15:" "ModzikSubsystem"
+    "7:" "SnapAim"
+    "10:" "SmoothLook"
+    "13:" "TargetTracker"
+    "16:" "AimAssistHandler"
+    "17:" "TriggerbotHandler"
+;
+inline const std::vector<std::string> UserSignatures=signature_data::Decode(ROOT_STRING(UserSignaturePayload));
 }

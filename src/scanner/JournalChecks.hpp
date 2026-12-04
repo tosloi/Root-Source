@@ -16,6 +16,7 @@ struct UsnJournalRecord {
     uint32_t reason{0};
     uint64_t timestamp{0};
     std::string timestampStr;
+    std::string parentPath; // Resolved from the journal parent file ID when available.
     bool isDeleted{false};
     bool isRenamed{false};
 };

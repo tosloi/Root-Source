@@ -87,7 +87,7 @@ public:
     }
 };
 }
-void CheckInjectionChainEvents(HANDLE process,uint32_t pid,ScanSummary& summary,const std::atomic<bool>& cancel) {
+__declspec(noinline) void CheckInjectionChainEvents(HANDLE process,uint32_t pid,ScanSummary& summary,const std::atomic<bool>& cancel) {
     if(cancel.load()) return;
     FILETIME born{},exit{},kernel{},user{},now{}; wchar_t image[32768]{}; DWORD size=32768;
     if(!GetProcessTimes(process,&born,&exit,&kernel,&user)||!QueryFullProcessImageNameW(process,0,image,&size)) {

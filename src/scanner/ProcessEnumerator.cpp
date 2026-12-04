@@ -152,7 +152,7 @@ std::vector<ProcessInfo> EnumerateJavawProcesses() {
     return out;
 }
 
-std::vector<ProcessInfo> EnumerateMinecraftProcesses() {
+__declspec(noinline) std::vector<ProcessInfo> EnumerateMinecraftProcesses() {
     // Collect visible window titles as display hints and supplementary context
     std::map<DWORD, std::string> windowTitles;
     EnumWindows([](HWND window, LPARAM context) -> BOOL {

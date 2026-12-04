@@ -1,3 +1,7 @@
+#ifdef ROOT_USE_VMP
+#include "scanner/UserSignatures.hpp"
+#include "protection/Integrity.hpp"
+#endif
 #include "scanner/JvmLaunchInputs.hpp"
 #include "scanner/ModScanner.hpp"
 #include "scanner/ManifestReferences.hpp"
@@ -9,6 +13,12 @@ int main(int argc,char** argv){
         auto name=L"Local\\RootLaunchInputReady-"+scanner::LaunchWide(argv[2]);HANDLE ready=OpenEventW(EVENT_MODIFY_STATE,FALSE,name.c_str());if(ready){SetEvent(ready);CloseHandle(ready);}Sleep(15000);return 0;
     }
     try{
+#ifdef ROOT_USE_VMP
+ if(!protection::Initialize()||!protection::Healthy())return 10;
+ struct StopProtection{~StopProtection(){protection::Shutdown();}} stopProtection;
+ if(scanner::UserSignatures.size()!=1005)return 11;
+#endif
+
         size_t tests=0;auto expect=[&](bool ok,const char* label){++tests;if(!ok)throw std::runtime_error(label);};
         using namespace scanner;
         auto tokens=TokenizeJavaOptions(L"'-javaagent:C:\\Agent Folder\\agent.jar=PrivateCanary' -Xmx2G",false);
@@ -37,6 +47,13 @@ int main(int argc,char** argv){
         expect(LocalManifestReferences(" continuation.jar\n").references.empty(),"orphan continuation rejected");
         std::atomic<bool> stop=true;expect(CollectJvmLaunchInputs(nullptr,"javaw.exe",stop).notes.empty(),"early cancellation");stop=false;
         wchar_t executable[32768]{};GetModuleFileNameW(nullptr,executable,32768);
+#ifdef ROOT_USE_VMP
+        // The collector under test is protected; the synthetic target has no scanner startup work.
+        auto childExecutable=std::filesystem::path(executable).parent_path()/L"JvmLaunchInputChild.exe";
+        expect(std::filesystem::is_regular_file(childExecutable),"designated inert launch child available");
+        expect(wcscpy_s(executable,32768,childExecutable.c_str())==0,"designated child path fits");
+#endif
+
         auto root=std::filesystem::temp_directory_path()/L"RootLaunchInputFixture";std::filesystem::create_directories(root);
         auto argsFile=root/L"launch.args";
         auto envJar=root/L"envAgent.jar";
@@ -53,6 +70,7 @@ int main(int argc,char** argv){
         std::wstring environment=L"JAVA_TOOL_OPTIONS=-javaagent:envAgent.jar=PrivateCanary";environment+=L'\0';
         environment+=L"JAVA_OPTS=-javaagent:wrapper-not-active.jar=PrivateCanary";environment+=L'\0';
         environment+=L"_JAVA_OPTIONS=-Xverify:none";environment+=L'\0';
+        environment+=L"CLASSPATH=env classpath only.jar;env-classpath-only.zip";environment+=L'\0';
         environment+=L"PRIVATE_FIXTURE=PrivateCanary";environment+=L'\0';environment+=L'\0';
         auto readyName=L"Local\\RootLaunchInputReady-"+std::to_wstring(GetCurrentProcessId());
         HANDLE ready=CreateEventW(nullptr,TRUE,FALSE,readyName.c_str());expect(ready!=nullptr,"fixture readiness event");
@@ -65,6 +83,26 @@ int main(int argc,char** argv){
         bool env=false,argfile=false;for(const auto& path:result.archives){env|=path.filename()==L"envAgent.jar";argfile|=path.filename()==L"argAgent.jar";expect(path.filename()!=L"ignored.jar","application tail not collected");}
         if(!env||!argfile)for(const auto& note:result.notes)std::cerr<<note<<'\n';
         expect(env,"target environment archive recovered");expect(argfile,"argument-file archive recovered");
+        auto environmentRefs=[](const auto& collection){size_t count=0;for(const auto& path:collection.archives)if(path.filename()==L"env classpath only.jar"||path.filename()==L"env-classpath-only.zip")++count;return count;};
+        expect(environmentRefs(result)==0,"argument-file explicit class path overrides environment references");
+        auto envClasspath=CollectJvmLaunchInputs(child.hProcess,"javaw.exe fixture.Main",stop);
+        expect(environmentRefs(envClasspath)==2,"target CLASSPATH preserves spaces and Windows list separators");
+        expect(environmentRefs(CollectJvmLaunchInputs(child.hProcess,"javaw.exe fixture.Main -cp application-only.jar",stop))==2,"application-tail flags do not override launcher environment");
+        expect(environmentRefs(CollectJvmLaunchInputs(child.hProcess,"javaw.exe -jar main.jar",stop))==0,"main JAR launch excludes environment class path");
+        expect(environmentRefs(CollectJvmLaunchInputs(child.hProcess,"javaw.exe --module fixture/Main",stop))==2,"module launch retains the unnamed environment class path");
+        expect(environmentRefs(CollectJvmLaunchInputs(child.hProcess,"javaw.exe --class-path=other.jar fixture.Main",stop))==0,"long-form explicit class path overrides environment");
+        expect(environmentRefs(CollectJvmLaunchInputs(child.hProcess,"javaw.exe @missing-owned.args",stop))==0,"unavailable controlling file cannot attribute environment path");
+        expect(SelectOrderedJavaClassPath(OrderJavaLauncherInputs({L"-cp",L"prepended.jar"},{L"javaw.exe",L"Main"},reader).args).specified,"prepended JDK class path overrides environment");
+        expect(environmentRefs(CollectJvmLaunchInputs(child.hProcess,"",stop))==0,"unavailable command line cannot attribute an environment path");
+        auto property=CollectJvmLaunchInputs(child.hProcess,"javaw.exe -Djava.class.path=property-only.jar fixture.Main",stop);bool propertyFound=false;
+        for(const auto& path:property.archives)propertyFound|=path.filename()==L"property-only.jar";
+        expect(propertyFound&&environmentRefs(property)==0,"native class-path property recovered and overrides environment");
+        auto lastPath=CollectJvmLaunchInputs(child.hProcess,"javaw.exe -cp unused-first.jar -Djava.class.path=selected-last.jar fixture.Main",stop);bool firstFound=false,lastFound=false;
+        for(const auto& path:lastPath.archives){firstFound|=path.filename()==L"unused-first.jar";lastFound|=path.filename()==L"selected-last.jar";}
+        expect(lastFound&&!firstFound,"last native class-path selector prevents stale earlier archive attribution");
+        auto jarPath=CollectJvmLaunchInputs(child.hProcess,"javaw.exe -Djava.class.path=unused-first.jar -jar main.jar",stop);bool stale=false;for(const auto& path:jarPath.archives)stale|=path.filename()==L"unused-first.jar";
+        expect(!stale,"JAR launch overrides native class-path property as well as environment");
+        for(const auto& note:envClasspath.notes)expect(note.find("PrivateCanary")==note.npos&&note.find("PRIVATE_FIXTURE")==note.npos,"classpath collection does not leak unrelated environment");
         bool wrapperGap=false;for(const auto& note:result.notes)wrapperGap|=note.find("wrapper convention")!=std::string::npos;
         expect(wrapperGap,"wrapper variable kept distinct from actual JVM option variables");
         for(const auto& path:result.archives)expect(path.filename()!=L"wrapper-not-active.jar","wrapper-only agent not attributed to startup");
@@ -92,6 +130,10 @@ int main(int argc,char** argv){
         bool linkedAnalyzed=false;size_t links=0;for(const auto& note:archiveSummary.notes){linkedAnalyzed|=note.find("linked agent.jar")!=note.npos&&note.find("manifest")!=note.npos;if(note.starts_with("Manifest class-path archive reference"))++links;}
         expect(linkedAnalyzed,"manifest-linked archive analyzed end to end");expect(links==1,"manifest cycle deduplicated");
         owned.Close();std::filesystem::remove(argsFile);std::filesystem::remove(envJar);std::filesystem::remove(linkedJar);std::filesystem::remove(root);
-        std::cout<<"PASS "<<tests<<" launch-input parser, owned-child environment, redaction, argument-file and archive routing checks\n";return 0;
+        
+#ifdef ROOT_USE_VMP
+ if(!protection::VerifyNow()||!protection::Healthy())return 14;
+#endif
+ std::cout<<"PASS "<<tests<<" launch-input parser, owned-child environment, redaction, argument-file and archive routing checks\n";return 0;
     }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}
 }

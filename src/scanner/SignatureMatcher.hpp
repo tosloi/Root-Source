@@ -6,6 +6,7 @@
 #include <queue>
 #include <string>
 #include <vector>
+#include <type_traits>
 
 namespace scanner {
 // Immutable after Build: shared by scanning workers. Offsets refer to original
@@ -21,7 +22,7 @@ class SignatureMatcher {
 public:
     size_t maxLength{1};
     static unsigned char Fold(unsigned char c) { return c>='A' && c<='Z'?c+('a'-'A'):c; }
-    void Add(const std::string& pattern,int id) {
+    __declspec(noinline) void Add(const std::string& pattern,int id) {
         if(pattern.empty()) return;
         maxLength=std::max(maxLength,pattern.size());
         int state=0;
@@ -35,7 +36,7 @@ public:
         }
         nodes[state].output.emplace_back(id,pattern.size());
     }
-    void AddAsciiAndUtf16(const std::string& pattern,int id) {
+    __declspec(noinline) void AddAsciiAndUtf16(const std::string& pattern,int id) {
         Add(pattern,id);
         std::string wide;
         for(size_t i=0;i<pattern.size();) {
@@ -51,7 +52,7 @@ public:
         }
         Add(wide,id);
     }
-    void Build() {
+    __declspec(noinline) void Build() {
         std::queue<int> queue;
         for(int c=0;c<256;++c) {
             int next=nodes[0].next[c];
@@ -73,7 +74,10 @@ public:
         for(size_t i=0;i<data.size();++i) {
             state=nodes[state].next[Fold(static_cast<unsigned char>(data[i]))];
             if(i<prefix) continue; // already counted in the preceding chunk
-            for(auto [id,length]:nodes[state].output) hit(id,i+1-length);
+            for(auto [id,length]:nodes[state].output) {
+                if constexpr(std::is_invocable_v<Callback,int,size_t,size_t>)hit(id,i+1-length,length);
+                else hit(id,i+1-length);
+            }
         }
     }
 };

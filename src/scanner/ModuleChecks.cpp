@@ -19,7 +19,15 @@ void Add(ScanSummary& s,const std::string& title,const std::string& file,const s
 }
 }
 ModuleSnapshot SnapshotModules(uint32_t pid) {
-    ModuleSnapshot result;HANDLE snapshot=INVALID_HANDLE_VALUE;
+    ModuleSnapshot result;
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
+    if(!process)return result;
+    struct Close{HANDLE h;~Close(){CloseHandle(h);}}closeProcess{process};
+    FILETIME creation{},exit{},kernel{},user{},again{};
+    if(!GetProcessTimes(process,&creation,&exit,&kernel,&user)||WaitForSingleObject(process,0)!=WAIT_TIMEOUT)return result;
+    result.pid=pid;
+    result.processCreation=(uint64_t(creation.dwHighDateTime)<<32)|creation.dwLowDateTime;
+    HANDLE snapshot=INVALID_HANDLE_VALUE;
     for(int attempt=0;attempt<3;++attempt) {
         snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE|TH32CS_SNAPMODULE32,pid);
         if(snapshot!=INVALID_HANDLE_VALUE||GetLastError()!=ERROR_BAD_LENGTH)break;
@@ -28,35 +36,28 @@ ModuleSnapshot SnapshotModules(uint32_t pid) {
     MODULEENTRY32W module{};module.dwSize=sizeof(module);
     if(Module32FirstW(snapshot,&module)) {
         result.available=true;
-        do {auto path=Key(module.szExePath);if(path.ends_with(L".dll"))result.files[path]=Utf8(module.szExePath);}while(Module32NextW(snapshot,&module));
+        // The loader inventory establishes module presence. An executable's
+        // extension does not decide whether a loaded native image is retained.
+        do {if(wcsnlen(module.szExePath,MAX_PATH)>=MAX_PATH-1){result.available=false;continue;}auto path=Key(module.szExePath);if(!path.empty())result.files[path]=Utf8(module.szExePath);}while(Module32NextW(snapshot,&module));
         if(GetLastError()!=ERROR_NO_MORE_FILES)result.available=false;
     }
-    CloseHandle(snapshot);return result;
+    CloseHandle(snapshot);
+    if(!GetProcessTimes(process,&again,&exit,&kernel,&user)||CompareFileTime(&creation,&again)||WaitForSingleObject(process,0)!=WAIT_TIMEOUT)result.available=false;
+    return result;
 }
-void CheckModuleChanges(uint32_t pid,const ModuleSnapshot& before,ScanSummary& summary,const std::function<std::string(HANDLE)>& commandLine) {
+__declspec(noinline) void RecordModuleSnapshotChanges(const ModuleSnapshot& before,const ModuleSnapshot& after,ScanSummary& summary){
+    if(!before.available||!after.available||!before.pid||before.pid!=after.pid||!before.processCreation||before.processCreation!=after.processCreation){
+        summary.notes.push_back("Native image snapshots unavailable/incomplete or target lifetime differs; module changes are inconclusive.");return;
+    }
+    for(const auto& [key,file]:after.files)if(!before.files.contains(key))
+        Add(summary,"Native image loaded during scan (review)",file,"New in the final loader-module snapshot of the same process lifetime. Native/JNI libraries, overlays and instrumentation also load this way. The observation does not prove an external injector, invocation or cheating.");
+    for(const auto& [key,file]:before.files)if(!after.files.contains(key))
+        Add(summary,"Native image unloaded during scan (review)",file,"Present initially and absent from the final loader-module snapshot of the same process lifetime. Normal native-library lifecycles can unload images; unloading alone does not establish cleanup, evasion or cheating.");
+    summary.notes.push_back("Native image snapshots: "+std::to_string(before.files.size())+" initially, "+std::to_string(after.files.size())+" finally, same recorded process creation time. Image extensions and path reputation do not suppress changes. Images loaded and unloaded wholly between snapshots and path reuse remain gaps; these snapshots do not establish the loader's caller.");
+}
+__declspec(noinline) void CheckModuleChanges(uint32_t pid,const ModuleSnapshot& before,ScanSummary& summary,const std::function<std::string(HANDLE)>& commandLine) {
     const auto after=SnapshotModules(pid);
-    if(before.available&&after.available) {
-        for(const auto& [key,file]:after.files)if(!before.files.contains(key))Add(summary,"DLL loaded during scan",file,"New in the final Java module snapshot. Normal JNI/native libraries load this way too; not proof of injection.");
-        for(const auto& [key,file]:before.files) {
-            if(!after.files.contains(key)) {
-                std::string lowerFile = file;
-                std::transform(lowerFile.begin(), lowerFile.end(), lowerFile.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                bool isSystem = (lowerFile.find("\\windows\\") != std::string::npos ||
-                                 lowerFile.find("\\system32\\") != std::string::npos ||
-                                 lowerFile.find("\\syswow64\\") != std::string::npos);
-                if (!isSystem) {
-                    Add(summary, "Dynamic Module Unload Evasion", file,
-                        "Module '" + file + "' was loaded in javaw.exe at scan start but was unloaded before the scan completed. Stealth injectors dynamically unload cheat DLLs to evade module snapshot enumeration.",
-                        Severity::Detect);
-                } else {
-                    Add(summary, "DLL unloaded during scan", file,
-                        "Present initially, absent in the final Java module snapshot. Legitimate system DLL unloading.",
-                        Severity::Suspicious);
-                }
-            }
-        }
-        summary.notes.push_back("DLL snapshots: "+std::to_string(before.files.size())+" initially, "+std::to_string(after.files.size())+" finally. Unloaded module traces and manually mapped in-memory modules are independently analyzed via virtual memory page classification (DllForensics).");
-    }else summary.notes.push_back("DLL module snapshots unavailable/incomplete; module change checks are inconclusive.");
+    RecordModuleSnapshotChanges(before,after,summary);
     HANDLE processes=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
     if(processes==INVALID_HANDLE_VALUE){summary.notes.push_back("Related process checks unavailable.");return;}
     PROCESSENTRY32W entry{};entry.dwSize=sizeof(entry);

@@ -1,8 +1,11 @@
+#include "owned_protection_fixture.hpp"
 #include "scanner/CallbackRouteChecks.hpp"
 #include <iostream>
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 int main(){try{
+    OwnedProtectionFixture protectionGuard;
     unsigned tests=0;auto expect=[&](bool ok,const char* label){++tests;if(!ok)throw std::runtime_error(label);};
     struct Allocation{BYTE* p{};~Allocation(){if(p)VirtualFree(p,0,MEM_RELEASE);}};
     Allocation image{static_cast<BYTE*>(VirtualAlloc(nullptr,0x20000,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE))};
@@ -19,7 +22,7 @@ int main(){try{
     DWORD descriptor[8]={1,0x2800,0,0x3000,0x3100,0,0,0};memcpy(image.p+0x2000,descriptor,sizeof(descriptor));
     memcpy(image.p+0x2800,"fixture.dll",12);pointer(0x3000,base+0x1900);pointer(0x3100,0x3200);memcpy(image.p+0x3202,"Callback",9);
     std::atomic<bool> cancel=false;
-    auto scan=[&]{scanner::ScanSummary s;scanner::ReviewImageCallbackRoutes(GetCurrentProcess(),base,0x6000,"fixture.dll",s,cancel);return s;};
+    auto scan=[&]{scanner::ScanSummary s;scanner::ReviewImageCallbackRoutes(GetCurrentProcess(),base,0x20000,"fixture.dll",s,cancel);return s;};
     expect(scan().detections.empty(),"ordinary TLS and unresolved delay thunk benign");
     pointer(0x1000,dest);auto s=scan();expect(s.detections.size()==1,"TLS private executable route");expect(s.detections[0].message.starts_with("TLS callback"),"TLS identity");expect(s.detections[0].address==dest,"destination evidence");
     pointer(0x3000,dest);s=scan();expect(s.detections.size()==2,"both independent mechanisms");expect(s.detections[1].message.starts_with("Delay-load"),"delay identity");expect(s.detections[1].severity==scanner::Severity::Suspicious,"review severity");
@@ -80,8 +83,46 @@ int main(){try{
     clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG]={0x5000,sizeof(config)};header();config.Size=sizeof(config);config.GuardFlags=IMAGE_GUARD_CF_INSTRUMENTED;memcpy(image.p+0x5000,&config,sizeof(config));pointer(0x5500,mapped);pointer(0x5508,base+0x1800);route("CFG check pointer");
     pointer(0x5500,base+0x1800);pointer(0x5508,mapped);route("CFG dispatch pointer");
     expect(missed==0,"five section-backed fileless execution routes must be reviewed");
+    // Positive targets at the last supported entries, under the original30ms bound.
+    expect(VirtualProtect(image.p,0x20000,PAGE_READWRITE,&old)!=FALSE,"owned metadata buffer writable before larger tables");
+    unsigned lateMissed=0;
+    nt.OptionalHeader.SizeOfImage=0x20000;
+    clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS]={0x800,sizeof(tls)};header();
+    for(size_t i=0;i<64;++i)pointer(0x1000+i*8,i==63?mapped:base+0x1800);pointer(0x1000+64*8,0);
+    s=scan();std::cout<<"LATE TLS63 findings="<<s.detections.size()<<std::endl;
+    if(s.detections.size()!=1||s.detections[0].address!=mapped)++lateMissed; ++tests;
+    clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT]={0x2000,64};header();
+    DWORD boundaryDescriptor[8]={1,0x2800,0,0x6000,0x7000,0,0,0};memset(image.p+0x2000,0,64);memcpy(image.p+0x2000,boundaryDescriptor,sizeof(boundaryDescriptor));
+    for(size_t i=0;i<255;++i){pointer(0x6000+i*8,i==254?mapped:base+0x1800);pointer(0x7000+i*8,IMAGE_ORDINAL_FLAG64|1);}pointer(0x6000+255*8,0);pointer(0x7000+255*8,0);
+    s=scan();std::cout<<"LATE DELAY254 findings="<<s.detections.size()<<std::endl;
+    if(s.detections.size()!=1||s.detections[0].address!=mapped)++lateMissed; ++tests;
+    const auto ordinaryResolved=reinterpret_cast<uintptr_t>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"Sleep"));
+    MEMORY_BASIC_INFORMATION ordinaryPage{};
+    expect(ordinaryResolved&&VirtualQuery(reinterpret_cast<void*>(ordinaryResolved),&ordinaryPage,sizeof(ordinaryPage))==sizeof(ordinaryPage)&&ordinaryPage.Type==MEM_IMAGE,"resolved delay prefix uses actual ordinary image-backed code");
+    for(size_t i=0;i<254;++i)pointer(0x6000+i*8,ordinaryResolved);
+    s=scan();std::cout<<"LATE DELAY254 RESOLVED findings="<<s.detections.size()<<std::endl;
+    if(s.detections.size()!=1||s.detections[0].address!=mapped)++lateMissed; ++tests;
+    for(size_t i=0;i<254;++i)pointer(0x6000+i*8,base+0x1800);
+    memset(image.p+0x2800,'A',251);memcpy(image.p+0x2800+251,".dll",4);image.p[0x2800+255]=0;
+    s=scan();std::cout<<"LATE DELAY254 LONGNAME findings="<<s.detections.size()<<std::endl;
+    if(s.detections.size()!=1||s.detections[0].address!=mapped)++lateMissed; ++tests;
+    for(size_t i=0;i<254;++i)pointer(0x6000+i*8,ordinaryResolved);
+    s=scan();std::cout<<"LATE DELAY254 LONGNAME RESOLVED findings="<<s.detections.size()<<std::endl;
+    if(s.detections.size()!=1||s.detections[0].address!=mapped)++lateMissed; ++tests;
+    clear();nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT]={0x4000,0x100};header();
+    exports.NumberOfFunctions=16384;exports.AddressOfFunctions=0x8000;memcpy(image.p+0x4000,&exports,sizeof(exports));memset(image.p+0x8000,0,16384*sizeof(DWORD));
+    DWORD lastRva=static_cast<DWORD>(mapped-base);memcpy(image.p+0x8000+16383*sizeof(DWORD),&lastRva,sizeof(lastRva));
+    s=scan();std::cout<<"LATE EXPORT16383 findings="<<s.detections.size()<<std::endl;
+    if(s.detections.size()!=1||s.detections[0].address!=mapped)++lateMissed; ++tests;
+    expect(std::any_of(s.notes.begin(),s.notes.end(),[](const auto& note){return note.find("16384 export slots")!=std::string::npos;}),"zero-entry native traversal preserves reviewed export count");
+    for(size_t i=0;i<16383;++i){DWORD ordinary=i%2?0x4090:0x1800;memcpy(image.p+0x8000+i*sizeof(DWORD),&ordinary,sizeof(ordinary));}
+    s=scan();std::cout<<"LATE EXPORT16383 NONZERO findings="<<s.detections.size()<<std::endl;
+    if(s.detections.size()!=1||s.detections[0].address!=mapped)++lateMissed; ++tests;
+    expect(std::any_of(s.notes.begin(),s.notes.end(),[](const auto& note){return note.find("16384 export slots")!=std::string::npos;}),"ordinary-entry native traversal preserves reviewed export count");
+    expect(lateMissed==0,"all last supported targets survive existing time limit");
     expect(VirtualProtect(shared.view,4096,PAGE_READWRITE,&old)!=FALSE,"mapped negative-control protection");expect(scan().detections.empty(),"non-executable shared mappings remain benign");
     scanner::ScanSummary probe;scanner::ReviewCallbackRoutes(GetCurrentProcess(),probe,cancel);
     expect(probe.detections.empty(),"ordinary test-process modules contain no private routes");expect(!probe.notes.empty(),"collector coverage notes");
+    protectionGuard.Verify();
     std::cout<<"PASS "<<tests<<" new TLS/delay-import route checks and real module-collector probe; no fixture instructions executed\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<"\n";return 1;}}

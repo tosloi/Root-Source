@@ -1,5 +1,9 @@
 #include "scanner/JvmReview.hpp"
+#include "scanner/JvmLiveClasses.hpp"
+#include "scanner/JvmObserverHistory.hpp"
 #include "scanner/JvmReviewEvidence.hpp"
+#include "scanner/NativeBufferOps.hpp"
+#include "scanner/NativeMemoryWalk.hpp"
 #include "scanner/ContextObservations.hpp"
 #include <TlHelp32.h>
 #include <shellapi.h>
@@ -11,7 +15,7 @@
 #include <sstream>
 #include <cstring>
 #pragma comment(lib,"bcrypt.lib")
-namespace scanner { namespace {
+namespace scanner { namespace jvm_startup_review {
 struct Handle {HANDLE h{};~Handle(){if(h&&h!=INVALID_HANDLE_VALUE)CloseHandle(h);}};
 struct Event {EVT_HANDLE h{};~Event(){if(h)EvtClose(h);}};
 std::string Utf8(const std::wstring& s){if(s.empty())return {};int n=WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),nullptr,0,nullptr,nullptr);std::string r(n,0);WideCharToMultiByte(CP_UTF8,0,s.data(),int(s.size()),r.data(),n,nullptr,nullptr);return r;}
@@ -46,7 +50,7 @@ std::string FileIdentity(const std::wstring& path,const std::atomic<bool>& cance
     if(!ok)return result+"; SHA-256 unavailable/unstable or time limit reached";
     const char* digits="0123456789abcdef";std::string value;for(auto b:digest){value+=digits[b>>4];value+=digits[b&15];}return result+"; current SHA-256="+value;
 }
-void Agents(const std::string& command,ScanSummary& s,const std::atomic<bool>& cancel){
+__declspec(noinline) void Agents(const std::string& command,ScanSummary& s,const std::atomic<bool>& cancel){
     int count{};auto raw=CommandLineToArgvW(Wide(command).c_str(),&count);
     if(!raw){s.notes.push_back("Structured JVM startup review unavailable.");return;}
     std::vector<std::wstring> args(raw,raw+count);LocalFree(raw);
@@ -60,42 +64,7 @@ void Agents(const std::string& command,ScanSummary& s,const std::atomic<bool>& c
         RecordContextObservation(s,"Selected Java startup has a class-loading, diagnostic or attach-policy option: "+Utf8(a.substr(0,a.find(L'=')))+" (value omitted)");
     s.notes.push_back("Structured JVM startup review: "+std::to_string(agents.size())+" agent options; at most 16 inspected. Relative file paths remain unresolved. Target environment overrides are not covered.");
 }
-void Jni(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
-    BOOL wow{};if(!IsWow64Process(p,&wow)||wow){s.notes.push_back("JNI table review unavailable for this target architecture.");return;}
-    Handle snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,GetProcessId(p))};MODULEENTRY32W m{};m.dwSize=sizeof(m);uintptr_t base{};size_t extent{};
-    if(snapshot.h!=INVALID_HANDLE_VALUE&&Module32FirstW(snapshot.h,&m))do{if(_wcsicmp(m.szModule,L"jvm.dll")==0){base=reinterpret_cast<uintptr_t>(m.modBaseAddr);extent=m.modBaseSize;break;}}while(Module32NextW(snapshot.h,&m));
-    IMAGE_DOS_HEADER dos{};IMAGE_NT_HEADERS64 nt{};
-    if(!base||!Read(p,base,&dos,sizeof(dos))||dos.e_magic!=IMAGE_DOS_SIGNATURE||dos.e_lfanew<0||size_t(dos.e_lfanew)>extent||sizeof(nt)>extent-size_t(dos.e_lfanew)||!Read(p,base+dos.e_lfanew,&nt,sizeof(nt))||nt.Signature!=IMAGE_NT_SIGNATURE||nt.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC||nt.FileHeader.NumberOfSections>96){s.notes.push_back("JNI table review unavailable: valid x64 jvm.dll image not found.");return;}
-    std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
-    size_t off=size_t(dos.e_lfanew)+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt.FileHeader.SizeOfOptionalHeader;
-    if(off>extent||sections.size()*sizeof(IMAGE_SECTION_HEADER)>extent-off||!Read(p,base+off,sections.data(),sections.size()*sizeof(IMAGE_SECTION_HEADER)))return;
-    auto inCode=[&](uintptr_t a){for(const auto& sec:sections)if((sec.Characteristics&IMAGE_SCN_MEM_EXECUTE)&&sec.VirtualAddress<extent&&sec.Misc.VirtualSize<=extent-sec.VirtualAddress&&a>=base+sec.VirtualAddress&&a-base-sec.VirtualAddress<sec.Misc.VirtualSize)return true;return false;};
-    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);size_t budget=32*1024*1024,tables=0,unreadable=0,findings=0;
-    constexpr size_t tableBytes=233*sizeof(uintptr_t);
-    for(const auto& sec:sections){
-        if(!(sec.Characteristics&IMAGE_SCN_MEM_WRITE)||(sec.Characteristics&IMAGE_SCN_MEM_EXECUTE)||sec.VirtualAddress>=extent||sec.Misc.VirtualSize>extent-sec.VirtualAddress)continue;
-        for(size_t pos=0;pos+tableBytes<=sec.Misc.VirtualSize;pos+=4096){
-            if(cancel.load()||std::chrono::steady_clock::now()>deadline||budget<4096||findings>=16)break;
-            size_t size=std::min<size_t>(4096+tableBytes-8,sec.Misc.VirtualSize-pos);std::vector<unsigned char> data(size);budget-=4096;
-            if(!Read(p,base+sec.VirtualAddress+pos,data.data(),size)){++unreadable;continue;}
-            for(size_t n=0;n<4096&&n+tableBytes<=size;n+=8){
-                std::array<uintptr_t,233> q{},again{};memcpy(q.data(),data.data()+n,tableBytes);if(!JniTableCandidate(q,inCode))continue;
-                uintptr_t address=base+sec.VirtualAddress+pos+n;
-                if(!Read(p,address,again.data(),tableBytes)||q!=again){++unreadable;continue;}++tables;
-                for(size_t i=4;i<q.size()&&findings<16;++i){if(inCode(q[i]))continue;
-                    MEMORY_BASIC_INFORMATION page{},recheck{};uintptr_t repeat{};
-                    if(VirtualQueryEx(p,reinterpret_cast<void*>(q[i]),&page,sizeof(page))!=sizeof(page))continue;
-                    bool stable=Read(p,address+i*8,&repeat,8)&&repeat==q[i]&&VirtualQueryEx(p,reinterpret_cast<void*>(q[i]),&recheck,sizeof(recheck))==sizeof(recheck)&&page.AllocationBase==recheck.AllocationBase&&page.Type==recheck.Type&&page.State==recheck.State&&page.Protect==recheck.Protect;
-                    if(!ReviewJniDestination(i,stable,page.State==MEM_COMMIT&&Exec(page.Protect),page.Type==MEM_PRIVATE,page.Type==MEM_IMAGE))continue;
-                    Finding(s,"JNI dispatch destination outside JVM code (review)","Heuristically identified stable JNI table "+Hex(address)+", slot "+std::to_string(i)+" -> "+Hex(q[i])+", allocation "+Hex(reinterpret_cast<uintptr_t>(page.AllocationBase))+". Table and destination mapping were reread. Fast field accessor slots are excluded. Legitimate native instrumentation is possible; table discovery is heuristic and this does not identify a cheat.",q[i]);++findings;
-                }
-                n+=tableBytes-8;
-            }
-        }
-    }
-    s.notes.push_back("JNI dispatch review: "+std::to_string(tables)+" stable table candidates, "+std::to_string(unreadable)+" unreadable/unstable spans. Bounded to 32 MiB and two seconds; writable x64 JVM tables only, fast accessors excluded. Missing tables are incomplete coverage, not a clean verdict.");
-}
-void Objects(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
+__declspec(noinline) void Objects(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
     using Query=LONG(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);auto module=GetModuleHandleW(L"ntdll.dll");
     auto query=reinterpret_cast<Query>(GetProcAddress(module,"NtQueryInformationProcess"));auto object=reinterpret_cast<Query>(GetProcAddress(module,"NtQueryObject"));
     Handle target{OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_DUP_HANDLE,FALSE,GetProcessId(p))};
@@ -115,7 +84,42 @@ void Objects(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
     }
     s.notes.push_back("Named-object review: "+std::to_string(checked)+" handles inspected, "+std::to_string(failed)+" unavailable, snapshot count "+std::to_string(head.count)+"; two-second/2048-handle bound, safe synchronization/section types only. Handle reuse and unnamed objects limit coverage.");
 }
-void Metadata(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
+} // namespace jvm_startup_review
+using namespace jvm_startup_review;
+namespace jvm_review {
+__declspec(noinline) size_t ReviewJniTableCandidate(std::span<const unsigned char> data,size_t n,uintptr_t address,HANDLE p,uintptr_t base,size_t extent,const std::vector<IMAGE_SECTION_HEADER>& sections,ScanSummary& s,size_t& tables,size_t& unreadable,size_t& findings){
+    constexpr size_t tableBytes=233*sizeof(uintptr_t);
+    auto inCode=[&](uintptr_t a){for(const auto& sec:sections)if((sec.Characteristics&IMAGE_SCN_MEM_EXECUTE)&&sec.VirtualAddress<extent&&sec.Misc.VirtualSize<=extent-sec.VirtualAddress&&a>=base+sec.VirtualAddress&&a-base-sec.VirtualAddress<sec.Misc.VirtualSize)return true;return false;};
+                std::array<uintptr_t,233> q{},again{};memcpy(q.data(),data.data()+n,tableBytes);if(!JniTableCandidate(q,inCode))return 8;
+                if(!Read(p,address,again.data(),tableBytes)||q!=again){++unreadable;return 8;}++tables;
+                for(size_t i=4;i<q.size()&&findings<16;++i){if(inCode(q[i]))continue;
+                    MEMORY_BASIC_INFORMATION page{},recheck{};uintptr_t repeat{};
+                    if(VirtualQueryEx(p,reinterpret_cast<void*>(q[i]),&page,sizeof(page))!=sizeof(page))continue;
+                    bool stable=Read(p,address+i*8,&repeat,8)&&repeat==q[i]&&VirtualQueryEx(p,reinterpret_cast<void*>(q[i]),&recheck,sizeof(recheck))==sizeof(recheck)&&page.AllocationBase==recheck.AllocationBase&&page.Type==recheck.Type&&page.State==recheck.State&&page.Protect==recheck.Protect;
+                    if(!ReviewJniDestination(i,stable,page.State==MEM_COMMIT&&Exec(page.Protect),page.Type==MEM_PRIVATE,page.Type==MEM_IMAGE))continue;
+                    Finding(s,"JNI dispatch destination outside JVM code (review)","Heuristically identified stable JNI table "+Hex(address)+", slot "+std::to_string(i)+" -> "+Hex(q[i])+", allocation "+Hex(reinterpret_cast<uintptr_t>(page.AllocationBase))+". Table and destination mapping were reread. Fast field accessor slots are excluded. Legitimate native instrumentation is possible; table discovery is heuristic and this does not identify a cheat.",q[i]);++findings;
+                }
+    return tableBytes;
+}
+__declspec(noinline) void Jni(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
+    BOOL wow{};if(!IsWow64Process(p,&wow)||wow){s.notes.push_back("JNI table review unavailable for this target architecture.");return;}
+    Handle snapshot{CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,GetProcessId(p))};MODULEENTRY32W m{};m.dwSize=sizeof(m);uintptr_t base{};size_t extent{};
+    if(snapshot.h!=INVALID_HANDLE_VALUE&&Module32FirstW(snapshot.h,&m))do{if(_wcsicmp(m.szModule,L"jvm.dll")==0){base=reinterpret_cast<uintptr_t>(m.modBaseAddr);extent=m.modBaseSize;break;}}while(Module32NextW(snapshot.h,&m));
+    IMAGE_DOS_HEADER dos{};IMAGE_NT_HEADERS64 nt{};
+    if(!base||!Read(p,base,&dos,sizeof(dos))||dos.e_magic!=IMAGE_DOS_SIGNATURE||dos.e_lfanew<0||size_t(dos.e_lfanew)>extent||sizeof(nt)>extent-size_t(dos.e_lfanew)||!Read(p,base+dos.e_lfanew,&nt,sizeof(nt))||nt.Signature!=IMAGE_NT_SIGNATURE||nt.OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC||nt.FileHeader.NumberOfSections>96){s.notes.push_back("JNI table review unavailable: valid x64 jvm.dll image not found.");return;}
+    std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
+    size_t off=size_t(dos.e_lfanew)+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt.FileHeader.SizeOfOptionalHeader;
+    if(off>extent||sections.size()*sizeof(IMAGE_SECTION_HEADER)>extent-off||!Read(p,base+off,sections.data(),sections.size()*sizeof(IMAGE_SECTION_HEADER)))return;
+    auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);size_t budget=32*1024*1024,tables=0,unreadable=0,findings=0;
+    constexpr size_t tableBytes=233*sizeof(uintptr_t);
+    for(const auto& sec:sections){
+        if(!(sec.Characteristics&IMAGE_SCN_MEM_WRITE)||(sec.Characteristics&IMAGE_SCN_MEM_EXECUTE)||sec.VirtualAddress>=extent||sec.Misc.VirtualSize>extent-sec.VirtualAddress)continue;
+        detail::WalkZeroPrefixedChunks(p,base+sec.VirtualAddress,sec.Misc.VirtualSize,4096,tableBytes,4,budget,unreadable,findings,16,deadline,cancel,
+            [&](std::span<const unsigned char> data,size_t n,uintptr_t address){return ReviewJniTableCandidate(data,n,address,p,base,extent,sections,s,tables,unreadable,findings);});
+    }
+    s.notes.push_back("JNI dispatch review: "+std::to_string(tables)+" stable table candidates, "+std::to_string(unreadable)+" unreadable/unstable spans. Bounded to 32 MiB and two seconds; writable x64 JVM tables only, fast accessors excluded. Missing tables are incomplete coverage, not a clean verdict.");
+}
+__declspec(noinline) void Metadata(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
     const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(1);size_t budget=16*1024*1024,readBytes=0;uintptr_t at=0;std::set<std::string> names;
     MEMORY_BASIC_INFORMATION page{};
     while(!cancel.load()&&budget>=4096&&std::chrono::steady_clock::now()<end&&names.size()<8&&VirtualQueryEx(p,reinterpret_cast<void*>(at),&page,sizeof(page))==sizeof(page)){
@@ -128,14 +132,16 @@ void Metadata(HANDLE p,ScanSummary& s,const std::atomic<bool>& cancel){
     }
     s.notes.push_back("Experimental JVM metadata review sampled "+std::to_string(readBytes)+" writable private bytes (16 MiB/one second; first 64 KiB per region). This is not a loaded-class inventory or a JNI static-field-handle detector.");
 }
-} // namespace
+}
 void ReviewJvmRuntime(HANDLE p,const std::string& command,ScanSummary& s,const std::atomic<bool>& cancel){
     if(!cancel.load()&&!command.empty())Agents(command,s,cancel);
-    if(!cancel.load())Jni(p,s,cancel);
+    if(!cancel.load())jvm_review::Jni(p,s,cancel);
     if(!cancel.load())Objects(p,s,cancel);
-    if(!cancel.load())Metadata(p,s,cancel);
+    if(!cancel.load())ReviewJvmObserverHistory(p,s,cancel);
+    if(!cancel.load())ReviewLiveJvmClasses(p,s,cancel);
+    if(!cancel.load())jvm_review::Metadata(p,s,cancel);
 }
-void ReviewSupportingHistory(ScanSummary& s,const std::atomic<bool>& cancel){
+__declspec(noinline) void ReviewSupportingHistory(ScanSummary& s,const std::atomic<bool>& cancel){
     if(cancel.load())return;
     std::set<std::string> paths;size_t enriched=0;
     for(auto& d:s.detections){if(cancel.load()||enriched>=16)break;if(!d.message.starts_with("BAM ")||d.sourceFile.empty()||!paths.insert(d.sourceFile).second)continue;d.evidence+=" Current-file metadata: "+FileIdentity(Wide(d.sourceFile),cancel)+". Current bytes do not establish the historical executable's contents.";++enriched;}

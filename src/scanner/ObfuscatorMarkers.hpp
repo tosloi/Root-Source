@@ -2,7 +2,18 @@
 #include <utility>
 #include <string>
 #include <vector>
-namespace scanner { inline const std::vector<std::pair<std::string,std::string>> ObfuscatorMarkers = {
+namespace scanner {
+inline bool MatchesObfuscatorMarker(const std::string& text,const std::string& marker){
+    if(marker.empty())return false;
+    auto identifier=[](unsigned char c){return (c>='a'&&c<='z')||(c>='0'&&c<='9')||c=='_'||c=='$';};
+    for(size_t at=text.find(marker);at!=std::string::npos;at=text.find(marker,at+1)){
+        const size_t end=at+marker.size();
+        if((at==0||!identifier(text[at-1]))&&
+           (end==text.size()||!identifier(marker.back())||!identifier(text[end])))return true;
+    }
+    return false;
+}
+inline const std::vector<std::pair<std::string,std::string>> ObfuscatorMarkers = {
 {"allatori","Allatori"},
 {"me/lpk/","SkidFuscator (LPK)"},
 {"zenix/skid","Zenix SkidFuscator"},

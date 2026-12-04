@@ -11,16 +11,17 @@ int main(){
         std::vector<unsigned char> bytes((fixed+name.size()*2+7)&~size_t(7));
         if(v3){USN_RECORD_V3 record{};record.RecordLength=DWORD(bytes.size());record.MajorVersion=3;
             record.FileNameOffset=WORD(fixed);record.FileNameLength=WORD(name.size()*2);record.Reason=USN_REASON_FILE_DELETE;
-            record.TimeStamp.QuadPart=123456;std::memcpy(bytes.data(),&record,fixed);
+            record.ParentFileReferenceNumber.Identifier[0]=42;record.TimeStamp.QuadPart=123456;std::memcpy(bytes.data(),&record,fixed);
         }else{USN_RECORD_V2 record{};record.RecordLength=DWORD(bytes.size());record.MajorVersion=2;
             record.FileNameOffset=WORD(fixed);record.FileNameLength=WORD(name.size()*2);record.Reason=USN_REASON_RENAME_NEW_NAME;
-            record.TimeStamp.QuadPart=654321;std::memcpy(bytes.data(),&record,fixed);}
+            record.ParentFileReferenceNumber=99;record.TimeStamp.QuadPart=654321;std::memcpy(bytes.data(),&record,fixed);}
         std::memcpy(bytes.data()+fixed,name.data(),name.size()*2);return bytes;
     };
     auto put=[](auto& bytes,size_t offset,const auto& value){std::memcpy(bytes.data()+offset,&value,sizeof(value));};
     for(bool v3:{false,true}){
         const auto original=fixture(v3);auto parsed=ParseUsnRecord(original);
         expect(parsed.status==UsnParseStatus::Valid&&parsed.name==L"ordinary.dll"&&parsed.length==original.size());
+        expect(parsed.parentId128==v3&&parsed.parentId[0]==(v3?42:99));
         expect(parsed.timestamp==(v3?123456:654321)&&parsed.reason==(v3?USN_REASON_FILE_DELETE:USN_REASON_RENAME_NEW_NAME));
         auto bytes=original;bytes.insert(bytes.begin(),0x77);
         expect(ParseUsnRecord(std::span<const unsigned char>(bytes).subspan(1)).status==UsnParseStatus::Valid);

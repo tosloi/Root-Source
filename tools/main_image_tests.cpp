@@ -2,11 +2,13 @@
 #include "scanner/ImageCodeEvidence.hpp"
 #include "scanner/ExecutionReview.hpp"
 #include <fstream>
+#include <filesystem>
 #include <winternl.h>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
-int main(){try{
+int main(int argc,char** argv){try{
+    const bool baselineEntry=argc==2&&std::string(argv[1])=="--baseline-entry";
     using namespace scanner;unsigned count=0;auto expect=[&](bool ok,const char* label){++count;if(!ok)throw std::runtime_error(label);};
     expect(!MainImagePathMismatch(L"\\Device\\Volume\\javaw.exe",L"\\Device\\Volume\\JAVAW.EXE",true,true),"case-only identity benign");
     expect(MainImagePathMismatch(L"\\Device\\Volume\\javaw.exe",L"\\Device\\Volume\\other.exe",true,true),"exact native-path mismatch");
@@ -14,6 +16,23 @@ int main(){try{
     expect(!MainImagePathMismatch(L"C:\\javaw.exe",L"\\Device\\Volume\\javaw.exe",true,true),"different path namespaces not compared");
     expect(!MainImagePathMismatch(L"\\Device\\Volume\\javaw.exe",L"\\Device\\Volume\\other.exe",false,true),"race rejected");
     expect(!MainImagePathMismatch(L"\\Device\\Volume\\javaw.exe",L"\\Device\\Volume\\other.exe",true,false),"non-image path rejected");
+    // Compare handles, not path spellings: owned hard links exercise the same
+    // volume/file-ID equivalence used for short/long aliases on remote reports.
+    wchar_t temporary[MAX_PATH]{};expect(GetTempPathW(MAX_PATH,temporary)!=0,"temporary directory");
+    const auto fixture=std::filesystem::path(temporary)/(L"RootImageIdentity-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
+    expect(std::filesystem::create_directory(fixture),"fresh identity fixture");
+    struct Cleanup{std::filesystem::path root;~Cleanup(){std::error_code ec;std::filesystem::remove(root/L"alias.exe",ec);std::filesystem::remove(root/L"Long Image Name.exe",ec);std::filesystem::remove(root/L"other.exe",ec);std::filesystem::remove(root,ec);}}cleanup{fixture};
+    const auto original=fixture/L"Long Image Name.exe",alias=fixture/L"alias.exe",other=fixture/L"other.exe";
+    {std::ofstream(original)<<"same bytes";std::ofstream(other)<<"same bytes";}
+    expect(CreateHardLinkW(alias.c_str(),original.c_str(),nullptr)!=FALSE,"owned hard-link alias");
+    expect(CompareMainImageFiles(original.wstring(),alias.wstring())==MainImageFileRelation::Same,"alias is same file");
+    expect(CompareMainImageFiles(original.wstring(),other.wstring())==MainImageFileRelation::Different,"same content different identity");
+    expect(CompareMainImageFiles(original.wstring(),(fixture/L"missing.exe").wstring())==MainImageFileRelation::Unavailable,"missing identity is coverage gap");
+    wchar_t shortName[32768]{};const auto shortLength=GetShortPathNameW(original.c_str(),shortName,32768);
+    if(shortLength&&shortLength<32768)expect(CompareMainImageFiles(original.wstring(),shortName)==MainImageFileRelation::Same,"short and long alias identity");
+    wchar_t nativeVolume[32768]{};const auto full=original.wstring();
+    expect(QueryDosDeviceW(full.substr(0,2).c_str(),nativeVolume,32768)!=0,"fixture native volume");
+    expect(CompareMainImageFiles(std::wstring(nativeVolume)+full.substr(2),alias.wstring())==MainImageFileRelation::Same,"native and DOS aliases");
     std::atomic<bool> stop=true;ScanSummary empty;ReviewMainImageIdentity(GetCurrentProcess(),empty,stop);expect(empty.notes.empty(),"early cancellation");stop=false;
     ScanSummary baseline;ReviewMainImageIdentity(GetCurrentProcess(),baseline,stop);expect(baseline.detections.empty()&&!baseline.notes.empty(),"owned executable baseline");
     using Query=LONG(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);auto query=reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtQueryInformationProcess"));
@@ -51,6 +70,23 @@ int main(){try{
     const auto mappedBase=reinterpret_cast<uintptr_t>(fileImage.view);std::ifstream disk(signedFile,std::ios::binary);std::vector<unsigned char> diskBytes((std::istreambuf_iterator<char>(disk)),{});
     auto plan=PlanImageCode(std::move(diskBytes),mappedBase);expect(plan.error.empty(),"real signed executable relocation plan supported");
     ScanSummary codeBaseline;ReviewMainImageCodeAt(GetCurrentProcess(),mappedBase,signedFile,codeBaseline,stop);expect(codeBaseline.detections.empty(),"unmodified mapped executable not reported");
+    // Unused private code plus a changed entry RVA in an inert signed image.
+    // Never modify the test executable's real entry point or execute this view.
+    struct ForeignCode{void* view{};~ForeignCode(){if(view)VirtualFree(view,0,MEM_RELEASE);}}foreign;
+    for(size_t attempt=0;attempt<64&&!foreign.view;++attempt){const auto at=(mappedBase+0x1000000+attempt*0x100000+0xffff)&~uintptr_t(0xffff);
+        if(at>mappedBase&&at-mappedBase<UINT32_MAX)foreign.view=VirtualAlloc(reinterpret_cast<void*>(at),4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);}
+    expect(foreign.view!=nullptr,"owned private page near inert image");*static_cast<unsigned char*>(foreign.view)=0xc3;
+    auto* liveNt=reinterpret_cast<IMAGE_NT_HEADERS64*>(static_cast<unsigned char*>(fileImage.view)+plan.ntOffset);
+    struct EntryRestore{DWORD* field;DWORD old;~EntryRestore(){DWORD protection{};if(VirtualProtect(field,sizeof(*field),PAGE_WRITECOPY,&protection)){*field=old;VirtualProtect(field,sizeof(*field),protection,&protection);}}}entryRestore{&liveNt->OptionalHeader.AddressOfEntryPoint,liveNt->OptionalHeader.AddressOfEntryPoint};
+    DWORD headerProtection{};expect(VirtualProtect(entryRestore.field,sizeof(DWORD),PAGE_WRITECOPY,&headerProtection)!=FALSE,"owned entry header COW protection");
+    *entryRestore.field=static_cast<DWORD>(reinterpret_cast<uintptr_t>(foreign.view)-mappedBase);VirtualProtect(entryRestore.field,sizeof(DWORD),headerProtection,&headerProtection);
+    ScanSummary noExecute;ReviewMainImageCodeAt(GetCurrentProcess(),mappedBase,signedFile,noExecute,stop);expect(noExecute.detections.empty(),"non-executable foreign page alone not reported");
+    expect(VirtualProtect(foreign.view,4096,PAGE_EXECUTE_READ,&old)!=FALSE,"owned unused private page executable");
+    ScanSummary entryChanged;ReviewMainImageCodeAt(GetCurrentProcess(),mappedBase,signedFile,entryChanged,stop);
+    if(baselineEntry){expect(entryChanged.detections.empty(),"baseline misses entry redirect with untouched image code");std::cout<<"BASELINE stable signed image header points to foreign executable allocation, code unchanged: findings=0\n";}
+    else {expect(entryChanged.detections.size()==1&&entryChanged.detections[0].message=="Main executable entry point redirects outside image (review)","foreign executable entry-point redirect identified");}
+    expect(VirtualProtect(entryRestore.field,sizeof(DWORD),PAGE_WRITECOPY,&headerProtection)!=FALSE,"restore inert entry field writable");*entryRestore.field=entryRestore.old;VirtualProtect(entryRestore.field,sizeof(DWORD),headerProtection,&headerProtection);
+    ScanSummary entryRestored;ReviewMainImageCodeAt(GetCurrentProcess(),mappedBase,signedFile,entryRestored,stop);expect(entryRestored.detections.empty(),"ordinary private code without entry redirect stays clean");
     size_t patched=0;for(const auto& range:plan.ranges){for(auto page:ImageSamplePages((range.size+4095)/4096,8)){
         const size_t offset=page*4096,length=(std::min)(size_t(4096),size_t(range.size)-offset);const auto rva=range.rva+offset;if(length<256||ImageChunkHasLoaderSlots(plan,static_cast<uint32_t>(rva),length))continue;
         auto at=static_cast<BYTE*>(fileImage.view)+rva;expect(VirtualProtect(at,length,PAGE_EXECUTE_WRITECOPY,&old)!=FALSE,"owned copy-on-write code protection");for(size_t i=0;i<length/2;++i)at[i]^=0x5a;

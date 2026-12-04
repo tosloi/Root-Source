@@ -1,3 +1,5 @@
+#include "scanner/NativeImportMetadata.hpp"
+#include "scanner/NativeBufferOps.hpp"
 #include "scanner/CallbackRouteChecks.hpp"
 #include <TlHelp32.h>
 #include <array>
@@ -7,14 +9,14 @@
 #include <algorithm>
 #include <vector>
 namespace scanner { namespace {
-std::string Hex(uintptr_t value){std::ostringstream out;out<<"0x"<<std::hex<<value;return out.str();}
-bool Read(HANDLE p,uintptr_t a,void* out,size_t size){SIZE_T got{};return a&&ReadProcessMemory(p,reinterpret_cast<void*>(a),out,size,&got)&&got==size;}
+__declspec(noinline) std::string Hex(uintptr_t value){std::ostringstream out;out<<"0x"<<std::hex<<value;return out.str();}
+__declspec(noinline) bool Read(HANDLE p,uintptr_t a,void* out,size_t size){SIZE_T got{};return a&&ReadProcessMemory(p,reinterpret_cast<void*>(a),out,size,&got)&&got==size;}
 bool Executable(DWORD p){return !(p&(PAGE_GUARD|PAGE_NOACCESS))&&(p&(PAGE_EXECUTE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|PAGE_EXECUTE_WRITECOPY));}
 struct Image {
     HANDLE p;uintptr_t base;size_t size;IMAGE_NT_HEADERS64 nt{};
-    bool ReadRva(size_t rva,void* out,size_t count)const{return rva<=size&&count<=size-rva&&Read(p,base+rva,out,count);}
-    bool Contains(uintptr_t a,size_t count=1)const{return a>=base&&a-base<=size&&count<=size-(a-base);}
-    bool Header(){
+    __declspec(noinline) bool ReadRva(size_t rva,void* out,size_t count)const{return rva<=size&&count<=size-rva&&Read(p,base+rva,out,count);}
+    __declspec(noinline) bool Contains(uintptr_t a,size_t count=1)const{return a>=base&&a-base<=size&&count<=size-(a-base);}
+    __declspec(noinline) bool Header(){
         IMAGE_DOS_HEADER dos{};
         if(!base||size>UINTPTR_MAX-base||!ReadRva(0,&dos,sizeof(dos))||dos.e_magic!=IMAGE_DOS_SIGNATURE||dos.e_lfanew<0||
            !ReadRva(size_t(dos.e_lfanew),&nt,sizeof(nt)))return false;
@@ -23,7 +25,7 @@ struct Image {
            !nt.OptionalHeader.SizeOfImage||nt.OptionalHeader.SizeOfImage>size||nt.OptionalHeader.NumberOfRvaAndSizes>16)return false;
         size=nt.OptionalHeader.SizeOfImage;return true;
     }
-    IMAGE_DATA_DIRECTORY Directory(size_t index)const{return index<nt.OptionalHeader.NumberOfRvaAndSizes?nt.OptionalHeader.DataDirectory[index]:IMAGE_DATA_DIRECTORY{};}
+    __declspec(noinline) IMAGE_DATA_DIRECTORY Directory(size_t index)const{return index<nt.OptionalHeader.NumberOfRvaAndSizes?nt.OptionalHeader.DataDirectory[index]:IMAGE_DATA_DIRECTORY{};}
 };
 bool StableNonImageRoute(const Image& image,uintptr_t slot,uintptr_t dest){
     if(!dest||image.Contains(dest))return false;
@@ -44,7 +46,7 @@ void AddRoute(ScanSummary& summary,const std::string& kind,const std::string& pa
 }
 struct DelayDescriptor {DWORD attributes,name,module,iat,intTable,bound,unload,timestamp;};
 }
-void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::string& path,ScanSummary& s,const std::atomic<bool>& cancel){
+__declspec(noinline) void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::string& path,ScanSummary& s,const std::atomic<bool>& cancel){
     if(cancel.load())return;Image image{p,base,extent};
     if(!image.Header()){s.notes.push_back("Callback-route metadata unavailable/unsupported: "+path);return;}
     const auto end=std::chrono::steady_clock::now()+std::chrono::milliseconds(30);
@@ -81,20 +83,21 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
             if(i*sizeof(d)>delay.Size||sizeof(d)>delay.Size-i*sizeof(d)||!image.ReadRva(uint64_t(delay.VirtualAddress)+i*sizeof(d),&d,sizeof(d))){++gaps;break;}
             if(!d.attributes&&!d.name&&!d.module&&!d.iat&&!d.intTable&&!d.bound&&!d.unload&&!d.timestamp){terminated=true;break;}
             if(d.attributes!=1||!d.name||!d.iat||!d.intTable||!image.ReadRva(uint64_t(delay.VirtualAddress)+i*sizeof(d),&again,sizeof(again))||memcmp(&d,&again,sizeof(d))){++gaps;continue;}
-            std::array<char,256> name{};bool named=false;
-            for(size_t n=0;n<name.size();++n){if(!image.ReadRva(uint64_t(d.name)+n,&name[n],1))break;if(!name[n]){named=n>0;break;}if(static_cast<unsigned char>(name[n])<32||static_cast<unsigned char>(name[n])>=127)break;}
-            if(!named){++gaps;continue;}
+            const auto name=detail::CollectImageAscii(p,base,image.size,d.name,256,32,126,end,cancel);
+            if(!name.terminated||name.value.empty()){++gaps;continue;}
             struct Route {uintptr_t slot,destination,identifier;size_t index;};std::vector<Route> candidates;
-            bool thunksEnded=false;
-            for(size_t n=0;n<256&&!stop();++n){uintptr_t identifier{},dest{};
-                if(!image.ReadRva(uint64_t(d.intTable)+n*8,&identifier,8)||!image.ReadRva(uint64_t(d.iat)+n*8,&dest,8)){++gaps;break;}
-                if(!identifier){thunksEnded=true;break;}
-                if(!(identifier&IMAGE_ORDINAL_FLAG64)){
-                    // A real import-name entry must fit in the owning image.
-                    WORD hint{};char initial{};
-                    if(!image.ReadRva(identifier,&hint,2)||!image.ReadRva(identifier+2,&initial,1)||initial<33||initial>126){++gaps;continue;}
-                }
-                ++delayEntries;auto slot=base+d.iat+n*8;
+            const auto metadata=detail::CollectImportThunkMetadata(p,base,image.size,d.intTable,d.iat,256,end,cancel);
+            gaps+=metadata.invalidIdentifiers+(metadata.readFailed?1:0);
+            delayEntries+=metadata.validIdentifiers;
+            const bool thunksEnded=metadata.terminated;
+            for(const auto& row:metadata.outsideOwner){
+                if(stop()){limited=true;break;}
+                const auto identifier=row.identifier,dest=row.destination,slot=row.slot;
+                const auto n=row.index;
+                // Native collection supplies facts only. Keep the page policy
+                // here and requery/reread every actual candidate below.
+                if(!row.pageAvailable||row.page.State!=MEM_COMMIT||
+                   (row.page.Type!=MEM_PRIVATE&&row.page.Type!=MEM_MAPPED)||!Executable(row.page.Protect))continue;
                 if(!StableNonImageRoute(image,slot,dest))continue;
                 uintptr_t idAgain{};
                 if(!image.ReadRva(uint64_t(d.intTable)+n*8,&idAgain,8)||idAgain!=identifier||
@@ -106,7 +109,7 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
                 for(const auto& route:candidates){uintptr_t identifier{};
                     if(stop())break;
                     if(!image.ReadRva(uint64_t(d.intTable)+route.index*8,&identifier,8)||identifier!=route.identifier||!StableNonImageRoute(image,route.slot,route.destination)){++gaps;continue;}
-                    AddRoute(s,"Delay-load import routes to non-image executable memory (review)",path,base,route.slot,route.destination,"PE delay-import descriptor for "+std::string(name.data())+", import index "+std::to_string(route.index)+". Ordinary unresolved delay-loader thunks inside the owner image are excluded.");
+                    AddRoute(s,"Delay-load import routes to non-image executable memory (review)",path,base,route.slot,route.destination,"PE delay-import descriptor for "+name.value+", import index "+std::to_string(route.index)+". Ordinary unresolved delay-loader thunks inside the owner image are excluded.");
                 }
             }else ++gaps;
         }
@@ -119,9 +122,16 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
            !image.ReadRva(exports.VirtualAddress,&first,sizeof(first))||!first.NumberOfFunctions||first.NumberOfFunctions>16384||
            !image.ReadRva(exports.VirtualAddress,&again,sizeof(again))||memcmp(&first,&again,sizeof(first))){++gaps;}
         else {
-            std::vector<DWORD> functions(first.NumberOfFunctions);
+            static_assert(sizeof(uint32_t)==sizeof(DWORD));
+            std::vector<uint32_t> functions(first.NumberOfFunctions);
             if(!image.ReadRva(first.AddressOfFunctions,functions.data(),functions.size()*sizeof(DWORD)))++gaps;
-            else for(size_t i=0;i<functions.size()&&!stop();++i){auto rva=functions[i];++exportEntries;
+            else for(size_t i=0;i<functions.size()&&!stop();++i){
+                // Generic native selection skips only entries already excluded
+                // by the protected ordinary in-image/zero-RVA conditions below.
+                const auto next=detail::FindU32AtLeast(functions,i,functions.size(),uint32_t(image.size));
+                exportEntries+=next==detail::NoBufferCandidate?functions.size()-i:next-i;
+                if(next==detail::NoBufferCandidate)break;
+                i=next;auto rva=functions[i];++exportEntries;
                 // Export-directory RVAs encode forwarder strings, not code.
                 if(!rva||(rva>=exports.VirtualAddress&&uint64_t(rva)-exports.VirtualAddress<exports.Size)||rva<image.size)continue;
                 if(rva>UINTPTR_MAX-base)continue;auto destination=base+rva;
@@ -160,7 +170,7 @@ void ReviewImageCallbackRoutes(HANDLE p,uintptr_t base,size_t extent,const std::
     if(tls.VirtualAddress||tls.Size||delay.VirtualAddress||delay.Size||exports.VirtualAddress||exports.Size||config.VirtualAddress||config.Size||gaps)
         s.notes.push_back("Callback-route review "+path+": "+std::to_string(tlsEntries)+" TLS slots, "+std::to_string(delayEntries)+" delay-import slots, "+std::to_string(exportEntries)+" export slots, "+std::to_string(guardEntries)+" guard slots; "+std::to_string(gaps)+" unavailable/invalid observations"+(limited?"; bounded/cancelled coverage":"")+". x64 PE only; at most 64 callbacks/descriptors, 256 imports per descriptor, 16384 exports, 30 ms per image. External image-backed destinations and erased metadata are outside these rules.");
 }
-void ReviewCallbackRoutes(HANDLE process,ScanSummary& summary,const std::atomic<bool>& cancel){
+__declspec(noinline) void ReviewCallbackRoutes(HANDLE process,ScanSummary& summary,const std::atomic<bool>& cancel){
     if(cancel.load())return;BOOL wow{};
     if(!IsWow64Process(process,&wow)||wow){summary.notes.push_back("Callback-route review requires an inspectable x64 target.");return;}
     HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPMODULE,GetProcessId(process));

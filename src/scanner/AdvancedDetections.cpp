@@ -1,4 +1,5 @@
 #include "scanner/ContextObservations.hpp"
+#include "scanner/NativeBufferOps.hpp"
 #include "scanner/AttachArtifactEvidence.hpp"
 #include "scanner/DetourEntry.hpp"
 #include "scanner/AdvancedDetections.hpp"
@@ -27,6 +28,7 @@
 #include <cctype>
 #include <cwctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -41,26 +43,34 @@
 namespace scanner {
 namespace {
 
+#ifdef ROOT_PRIVATE_FORENSICS_TRACE
+__declspec(noinline) void OwnedAdvancedPhase(unsigned phase) {
+    std::fprintf(stderr,"OWNED_ADVANCED_PHASE %u\n",phase);std::fflush(stderr);
+}
+#else
+inline void OwnedAdvancedPhase(unsigned) {}
+#endif
+
 inline uint16_t ParsePort(DWORD dwPort) {
     BYTE b1 = static_cast<BYTE>(dwPort & 0xFF);
     BYTE b2 = static_cast<BYTE>((dwPort >> 8) & 0xFF);
     return (static_cast<uint16_t>(b1) << 8) | static_cast<uint16_t>(b2);
 }
 
-std::string HexStr(uintptr_t val) {
+__declspec(noinline) std::string HexStr(uintptr_t val) {
     std::ostringstream oss;
     oss << "0x" << std::hex << val;
     return oss.str();
 }
 
-std::string ToLowerStr(std::string s) {
+__declspec(noinline) std::string ToLowerStr(std::string s) {
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
     return s;
 }
 
-std::string Utf8FromWChar(const wchar_t* wstr, size_t length) {
+__declspec(noinline) std::string Utf8FromWChar(const wchar_t* wstr, size_t length) {
     if (!wstr || length == 0) return {};
     int count = WideCharToMultiByte(CP_UTF8, 0, wstr, static_cast<int>(length), nullptr, 0, nullptr, nullptr);
     if (count <= 0) return {};
@@ -270,15 +280,15 @@ bool IsJvmCodeCacheRegion(HANDLE process, PVOID allocBase) {
         // 3. Reject if native Win32 DLL loader strings or CRT strings are present
         std::string s(reinterpret_cast<const char*>(hdr), r);
         std::string lower = ToLowerStr(s);
-        if (lower.find("kernel32") != std::string::npos ||
-            lower.find("ntdll") != std::string::npos ||
-            lower.find("virtualalloc") != std::string::npos ||
-            lower.find("virtualprotect") != std::string::npos ||
-            lower.find("loadlibrary") != std::string::npos ||
-            lower.find("getprocaddress") != std::string::npos ||
-            lower.find("bad allocation") != std::string::npos ||
-            lower.find(".rdata") != std::string::npos ||
-            lower.find(".text") != std::string::npos) {
+        if (detail::FindBufferText(lower, "kernel32") != std::string::npos ||
+            detail::FindBufferText(lower, "ntdll") != std::string::npos ||
+            detail::FindBufferText(lower, "virtualalloc") != std::string::npos ||
+            detail::FindBufferText(lower, "virtualprotect") != std::string::npos ||
+            detail::FindBufferText(lower, "loadlibrary") != std::string::npos ||
+            detail::FindBufferText(lower, "getprocaddress") != std::string::npos ||
+            detail::FindBufferText(lower, "bad allocation") != std::string::npos ||
+            detail::FindBufferText(lower, ".rdata") != std::string::npos ||
+            detail::FindBufferText(lower, ".text") != std::string::npos) {
             return false;
         }
     }
@@ -418,8 +428,9 @@ bool AnalyzeFunctionPrologue(HANDLE process,uintptr_t address,uintptr_t& destina
     destination=target;type=decoded.description;return true;
 }
 
-void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
+__declspec(noinline) void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, const std::atomic<bool>& cancel) {
     if (!process) return;
+    OwnedAdvancedPhase(0);
 
     const auto modules = GetProcessModuleExtents(pid);
     size_t unresolvedExports=0;
@@ -474,12 +485,12 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
            before.BaseAddress!=after.BaseAddress||before.AllocationBase!=after.AllocationBase||before.RegionSize!=after.RegionSize||
            before.State!=after.State||before.Protect!=after.Protect||before.Type!=after.Type){++unavailableEntries;continue;}
         const auto route=std::string(target.moduleName)+"!"+target.functionName;
-        EmitDetection("Native export redirects to private/mapped executable memory (review)",Severity::Suspicious,
+        summary.notes.push_back("Context only: native export redirects to private/mapped executable memory. "
             "Selected-process export "+route+" at "+HexStr(source)+" has stable "+transfer+" entry bytes routing to "+HexStr(destination)+
             ", allocation "+HexStr(reinterpret_cast<uintptr_t>(before.AllocationBase))+
             ". Entry bytes, indirect pointer when applicable, export resolution and destination mapping were reread. Names or plaintext cheat strings were not needed. "
             "Instrumentation, overlays and runtime trampolines may also produce this route; no external writer, prior patch, actual execution or cheating is established. "
-            "Only the first transfer is decoded; subsequent routing and image-backed destinations are outside this rule.",source,route);
+            "Only the first transfer is decoded; subsequent routing and image-backed destinations are outside this rule. An uncorroborated route is not a cheat finding.");
     }
     summary.notes.push_back("Native export entry review: "+std::to_string(reviewedEntries)+" stable entries, "+std::to_string(unavailableEntries)+
         " unavailable/unstable reads. Bounded x64 transfers, optional ENDBR64 and up to eight NOP bytes; no arbitrary instruction decoding or execution history. Absent exports and other encodings remain gaps.");
@@ -622,11 +633,11 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     for (const auto& mod : modules) {
         if (cancel.load()) break;
         std::string lowerMod = ToLowerStr(mod.name);
-        if (lowerMod.find("java") == std::string::npos && lowerMod.find("jvm") == std::string::npos &&
-            lowerMod.find("minecraft") == std::string::npos && lowerMod.find("lwjgl") == std::string::npos &&
-            lowerMod.find("glfw") == std::string::npos && lowerMod.find("opengl") == std::string::npos &&
-            lowerMod.find("user32") == std::string::npos && lowerMod.find("gdi32") == std::string::npos &&
-            lowerMod.find("ws2_32") == std::string::npos) {
+        if (detail::FindBufferText(lowerMod, "java") == std::string::npos && detail::FindBufferText(lowerMod, "jvm") == std::string::npos &&
+            detail::FindBufferText(lowerMod, "minecraft") == std::string::npos && detail::FindBufferText(lowerMod, "lwjgl") == std::string::npos &&
+            detail::FindBufferText(lowerMod, "glfw") == std::string::npos && detail::FindBufferText(lowerMod, "opengl") == std::string::npos &&
+            detail::FindBufferText(lowerMod, "user32") == std::string::npos && detail::FindBufferText(lowerMod, "gdi32") == std::string::npos &&
+            detail::FindBufferText(lowerMod, "ws2_32") == std::string::npos) {
             continue;
         }
 
@@ -791,6 +802,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     //    - Generic VP Cheat
     //    - Generic Internal SelfDestruct [Type C]
     // =========================================================================
+    OwnedAdvancedPhase(1);
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
 
@@ -831,6 +843,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 // Check if region contains payload indicators (shellcode pattern or PE header)
                 bool hasPayloadOrShellcode = false;
                 for (size_t i = 0; i + 9 <= br; ++i) {
+                    i=detail::FindBufferCandidate({buf.data(),br},i,br - 8,{{0x65,0x48,0x8B,-1,0x25,0x60,0,0,0},{0x64,0xA1,0x30,0,0,0}});
+                    if(i==detail::NoBufferCandidate)break;
                     if (buf[i] == 0x65 && buf[i + 1] == 0x48 && buf[i + 2] == 0x8B &&
                         buf[i + 4] == 0x25 && buf[i + 5] == 0x60 && buf[i + 6] == 0x00 && buf[i + 7] == 0x00 && buf[i + 8] == 0x00) {
                         hasPayloadOrShellcode = true; break;
@@ -907,6 +921,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                     size_t jmpCount = 0;
                     size_t retCount = 0;
                     for (size_t i = 0; i + 5 <= br; ++i) {
+                    i=detail::FindBufferCandidate({buf.data(),br},i,br - 4,{{0xC3},{0xE9},{0xFF,0x25}});
+                    if(i==detail::NoBufferCandidate)break;
                         if (buf[i] == 0xC3) { // RET
                             retCount++;
                         }
@@ -930,7 +946,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 // D. Generic VA Injection (Small isolated executable allocation near opengl/user32 with payload)
                 if (isExecutable && size <= 65536 && hasPayloadOrShellcode) {
                     for (const auto& mod : modules) {
-                        if (mod.name.find("opengl") != std::string::npos || mod.name.find("user32") != std::string::npos) {
+                        if (detail::FindBufferText(mod.name, "opengl") != std::string::npos || detail::FindBufferText(mod.name, "user32") != std::string::npos) {
                             int64_t diff = static_cast<int64_t>(base) - static_cast<int64_t>(mod.base);
                             if (diff != 0 && std::abs(diff) < 0x7FFF0000LL) {
                                 bool isJvmCodeCache = IsJvmCodeCacheRegion(mbi.AllocationBase);
@@ -950,6 +966,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 // E. Generic Shellcode Injection (PEB walking shellcode sequence)
                 if (isExecutable) {
                     for (size_t i = 0; i + 9 <= br; ++i) {
+                    i=detail::FindBufferCandidate({buf.data(),br},i,br - 8,{{0x65,0x48,0x8B,-1,0x25,0x60,0,0,0},{0x64,0xA1,0x30,0,0,0}});
+                    if(i==detail::NoBufferCandidate)break;
                         // 64-bit PEB access: mov reg, gs:[60h] (65 48 8B ... 25 60 00 00 00)
                         if (buf[i] == 0x65 && buf[i + 1] == 0x48 && buf[i + 2] == 0x8B &&
                             buf[i + 4] == 0x25 && buf[i + 5] == 0x60 && buf[i + 6] == 0x00 && buf[i + 7] == 0x00 && buf[i + 8] == 0x00) {
@@ -974,6 +992,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 // E2. Direct Syscall Evasion (SysWhispers / Hell's Gate / Halo's Gate)
                 if (isExecutable) {
                     for (size_t i = 0; i + 8 <= br; ++i) {
+                    i=detail::FindBufferCandidate({buf.data(),br},i,br - 7,{{0x4C,0x8B,0xD1,0xB8},{0x0F,0x05,0xC3}});
+                    if(i==detail::NoBufferCandidate)break;
                         // Pattern 1: mov r10, rcx; mov eax, <ssn>; ... syscall; ret
                         if (buf[i] == 0x4C && buf[i + 1] == 0x8B && buf[i + 2] == 0xD1 && buf[i + 3] == 0xB8) {
                             for (size_t k = i + 4; k + 3 <= br && k < i + 32; ++k) {
@@ -1004,6 +1024,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                         "selfdestruct", "silentaim", "velocity", "fastplace", "killaura"
                     };
                     for (size_t i = 0; i + 15 <= br; ++i) {
+                    i=detail::FindBufferCandidate({buf.data(),br},i,br - 14,{{0xC6,0x44,0x24},{0xC6,0x45}});
+                    if(i==detail::NoBufferCandidate)break;
                         // Check for C6 44 24 disp imm8 (mov [rsp+disp], imm8) sequence
                         if (buf[i] == 0xC6 && buf[i + 1] == 0x44 && buf[i + 2] == 0x24 && isalpha(buf[i + 4])) {
                             std::string assembled;
@@ -1018,7 +1040,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                             if (assembled.size() >= 4) {
                                 std::string assembledLower = ToLowerStr(assembled);
                                 for (const auto* target : kTargetWords) {
-                                    if (assembledLower.find(target) != std::string::npos) {
+                                    if (detail::FindBufferText(assembledLower, target) != std::string::npos) {
                                         EmitDetection("Stack-String Obfuscation: Dynamically constructed cheat string in executable memory", Severity::Detect,
                                                       "Unbacked executable memory at " + HexStr(base + i) +
                                                       " dynamically constructs cheat string '" + assembled + "' onto the stack using unrolled immediate move instructions (C6 44 24). Static string table is completely bypassed.",
@@ -1043,7 +1065,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                             if (assembled.size() >= 4) {
                                 std::string assembledLower = ToLowerStr(assembled);
                                 for (const auto* target : kTargetWords) {
-                                    if (assembledLower.find(target) != std::string::npos) {
+                                    if (detail::FindBufferText(assembledLower, target) != std::string::npos) {
                                         EmitDetection("Stack-String Obfuscation: Dynamically constructed cheat string in executable memory", Severity::Detect,
                                                       "Unbacked executable memory at " + HexStr(base + i) +
                                                       " dynamically constructs cheat string '" + assembled + "' onto the stack using unrolled immediate move instructions (C6 45). Static string table is completely bypassed.",
@@ -1059,26 +1081,20 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
                 // F. Generic Internal SelfDestruct [Type C] (Zeroed code caves / wiped remnants)
                 if (size >= 4096) {
-                    bool allZeroStart = true;
-                    for (size_t i = 0; i < 256 && i < br; ++i) {
-                        if (buf[i] != 0) { allZeroStart = false; break; }
-                    }
+                    const bool allZeroStart = detail::FindNonzeroByte({buf.data(),br},0,256)==detail::NoBufferCandidate;
                     if (allZeroStart) {
                         // Check if trailing bytes contain code or string remnants
-                        bool hasTrailingContent = false;
-                        for (size_t i = 256; i < br; ++i) {
-                            if (buf[i] != 0) { hasTrailingContent = true; break; }
-                        }
+                        const bool hasTrailingContent = detail::FindNonzeroByte({buf.data(),br},256,br)!=detail::NoBufferCandidate;
                         if (hasTrailingContent) {
                             std::string memStr(reinterpret_cast<char*>(buf.data()), br);
                             std::string lowerStr = ToLowerStr(memStr);
-                            if (lowerStr.find("selfdestruct") != std::string::npos ||
-                                lowerStr.find("uninject") != std::string::npos ||
-                                lowerStr.find("cleanupmemory") != std::string::npos ||
-                                lowerStr.find("unloadbloom") != std::string::npos ||
-                                lowerStr.find("requestselfdestruct") != std::string::npos ||
-                                lowerStr.find("bloom/shutdown") != std::string::npos ||
-                                lowerStr.find("desirable/shutdown") != std::string::npos) {
+                            if (detail::FindBufferText(lowerStr, "selfdestruct") != std::string::npos ||
+                                detail::FindBufferText(lowerStr, "uninject") != std::string::npos ||
+                                detail::FindBufferText(lowerStr, "cleanupmemory") != std::string::npos ||
+                                detail::FindBufferText(lowerStr, "unloadbloom") != std::string::npos ||
+                                detail::FindBufferText(lowerStr, "requestselfdestruct") != std::string::npos ||
+                                detail::FindBufferText(lowerStr, "bloom/shutdown") != std::string::npos ||
+                                detail::FindBufferText(lowerStr, "desirable/shutdown") != std::string::npos) {
                                 EmitDetection("Generic Internal SelfDestruct [Type C]", Severity::Detect,
                                               "Zeroed memory page with residual self-destruct artifacts detected at " + HexStr(base),
                                               base);
@@ -1091,26 +1107,26 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 {
                     std::string memStr(reinterpret_cast<char*>(buf.data()), br);
                     const std::string lowerMemStr = ToLowerStr(memStr);
-                    const bool elypvpGuiTemplate = lowerMemStr.find("elypvp") != std::string::npos &&
-                                                   lowerMemStr.find("modernvisualsgui") != std::string::npos &&
-                                                   (lowerMemStr.find("new gui template") != std::string::npos ||
-                                                    lowerMemStr.find("new_gui_template") != std::string::npos);
+                    const bool elypvpGuiTemplate = detail::FindBufferText(lowerMemStr, "elypvp") != std::string::npos &&
+                                                   detail::FindBufferText(lowerMemStr, "modernvisualsgui") != std::string::npos &&
+                                                   (detail::FindBufferText(lowerMemStr, "new gui template") != std::string::npos ||
+                                                    detail::FindBufferText(lowerMemStr, "new_gui_template") != std::string::npos);
                     if (elypvpGuiTemplate) {
                         EmitDetection("ElypPvP GUI template signature", Severity::Detect,
                                       "The same Java memory region contains an ElypPvP client path, the 'new gui template' marker, and ModernVisualsGui metadata. This is a client-specific GUI source/template attribution.",
                                       base);
                     }
-                    const bool elypvpClientRoot = lowerMemStr.find("elypvpclient") != std::string::npos ||
-                                                  lowerMemStr.find("elypvp\\client") != std::string::npos;
-                    const bool artifactServer = lowerMemStr.find("artifact_server") != std::string::npos &&
-                                                (lowerMemStr.find("127.0.0.1:27311") != std::string::npos ||
-                                                 lowerMemStr.find("localhost:27311") != std::string::npos ||
-                                                 lowerMemStr.find("/upload") != std::string::npos);
-                    const bool generatedNotifyPng = lowerMemStr.find("notifyicongeneratedaumid") != std::string::npos ||
-                                                    lowerMemStr.find("notifyicongenerated") != std::string::npos;
-                    const bool nativeInjectorSource = lowerMemStr.find("cs-injector") != std::string::npos ||
-                                                      lowerMemStr.find("nativeinjector.cs") != std::string::npos ||
-                                                      lowerMemStr.find("dll_source") != std::string::npos;
+                    const bool elypvpClientRoot = detail::FindBufferText(lowerMemStr, "elypvpclient") != std::string::npos ||
+                                                  detail::FindBufferText(lowerMemStr, "elypvp\\client") != std::string::npos;
+                    const bool artifactServer = detail::FindBufferText(lowerMemStr, "artifact_server") != std::string::npos &&
+                                                (detail::FindBufferText(lowerMemStr, "127.0.0.1:27311") != std::string::npos ||
+                                                 detail::FindBufferText(lowerMemStr, "localhost:27311") != std::string::npos ||
+                                                 detail::FindBufferText(lowerMemStr, "/upload") != std::string::npos);
+                    const bool generatedNotifyPng = detail::FindBufferText(lowerMemStr, "notifyicongeneratedaumid") != std::string::npos ||
+                                                    detail::FindBufferText(lowerMemStr, "notifyicongenerated") != std::string::npos;
+                    const bool nativeInjectorSource = detail::FindBufferText(lowerMemStr, "cs-injector") != std::string::npos ||
+                                                      detail::FindBufferText(lowerMemStr, "nativeinjector.cs") != std::string::npos ||
+                                                      detail::FindBufferText(lowerMemStr, "dll_source") != std::string::npos;
                     const int elypvpChainMarkers = static_cast<int>(elypvpClientRoot) +
                                                    static_cast<int>(artifactServer) +
                                                    static_cast<int>(generatedNotifyPng) +
@@ -1121,14 +1137,14 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                                       " correlated ElypPvP markers: client source path, localhost artifact_server, generated NotifyIcon PNG, or cs-injector/native injector source.",
                                       base);
                     }
-                    if (memStr.find("com/whisper/rendercore/RenderCoreClient") != std::string::npos ||
-                        memStr.find("com/whisper/rendercore/gui/ModernVisualsGui") != std::string::npos ||
-                        memStr.find("com/whisper/bloom/gui/BloomModuleBridge") != std::string::npos ||
-                        memStr.find("com/bloom/lol/bloom") != std::string::npos ||
-                        memStr.find("com/bloom/lol/gui/BloomModuleBridge") != std::string::npos ||
-                        memStr.find("com/desirable/cc/desirable") != std::string::npos ||
-                        memStr.find("desirable-cc.mixins.json") != std::string::npos ||
-                        memStr.find("fabric.mod-rendercore.json") != std::string::npos) {
+                    if (detail::FindBufferText(memStr, "com/whisper/rendercore/RenderCoreClient") != std::string::npos ||
+                        detail::FindBufferText(memStr, "com/whisper/rendercore/gui/ModernVisualsGui") != std::string::npos ||
+                        detail::FindBufferText(memStr, "com/whisper/bloom/gui/BloomModuleBridge") != std::string::npos ||
+                        detail::FindBufferText(memStr, "com/bloom/lol/bloom") != std::string::npos ||
+                        detail::FindBufferText(memStr, "com/bloom/lol/gui/BloomModuleBridge") != std::string::npos ||
+                        detail::FindBufferText(memStr, "com/desirable/cc/desirable") != std::string::npos ||
+                        detail::FindBufferText(memStr, "desirable-cc.mixins.json") != std::string::npos ||
+                        detail::FindBufferText(memStr, "fabric.mod-rendercore.json") != std::string::npos) {
                         EmitDetection("Bloom Client In-Memory Injection (RenderCore / Desirable)", Severity::Detect,
                                       "Bloom client class metadata / mixin definitions detected in memory region at " + HexStr(base) +
                                       ". In-process RenderCore / Bloom cheat client active or lingering in JVM metaspace/heap.",
@@ -1138,12 +1154,12 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                                       base);
                     }
 
-                    if (memStr.find("unloadBloom") != std::string::npos ||
-                        memStr.find("requestSelfDestruct") != std::string::npos ||
-                        memStr.find("Unload Bloom") != std::string::npos ||
-                        memStr.find("com/desirable/cc/features/_5") != std::string::npos ||
-                        memStr.find("com/bloom/lol/features/_5") != std::string::npos ||
-                        (memStr.find("ModMenuIntegration") != std::string::npos && memStr.find("-1481058891") != std::string::npos)) {
+                    if (detail::FindBufferText(memStr, "unloadBloom") != std::string::npos ||
+                        detail::FindBufferText(memStr, "requestSelfDestruct") != std::string::npos ||
+                        detail::FindBufferText(memStr, "Unload Bloom") != std::string::npos ||
+                        detail::FindBufferText(memStr, "com/desirable/cc/features/_5") != std::string::npos ||
+                        detail::FindBufferText(memStr, "com/bloom/lol/features/_5") != std::string::npos ||
+                        (detail::FindBufferText(memStr, "ModMenuIntegration") != std::string::npos && detail::FindBufferText(memStr, "-1481058891") != std::string::npos)) {
                         EmitDetection("Bloom Client Self-Destruct Residual Artifacts", Severity::Detect,
                                       "Bloom client self-destruct / unload artifacts detected in memory at " + HexStr(base) +
                                       " (residual unloadBloom / requestSelfDestruct / _5 handler). Confirms cheat was executed and subsequently self-destructed/unloaded to evade detection.",
@@ -1154,68 +1170,66 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                     }
                 }
 
-                // G. Generic Cheat Render / Generic Game Cheat Render / Generic UI A (ImGui / Overlay artifacts)
+                // G. Rendering-library text is context, not evidence of injection or cheating.
                 std::string memStr(reinterpret_cast<char*>(buf.data()), br);
-                if (memStr.find("Dear ImGui") != std::string::npos ||
-                    memStr.find("ImGui_ImplOpenGL3_") != std::string::npos ||
-                    memStr.find("ImGui_ImplWin32_WndProcHandler") != std::string::npos ||
-                    memStr.find("ImGui::CreateContext") != std::string::npos) {
-                    EmitDetection("Generic Cheat Render", Severity::Detect,
-                                  "External ImGui rendering engine detected in game memory at " + HexStr(base), base);
-                    EmitDetection("Generic Game Cheat Render", Severity::Detect,
-                                  "Injected external overlay graphics pipeline detected at " + HexStr(base), base);
-                    EmitDetection("Generic UI A", Severity::Detect,
-                                  "External GUI rendering framework injected into game process.", base);
+                if (detail::FindBufferText(memStr, "Dear ImGui") != std::string::npos ||
+                    detail::FindBufferText(memStr, "ImGui_ImplOpenGL3_") != std::string::npos ||
+                    detail::FindBufferText(memStr, "ImGui_ImplWin32_WndProcHandler") != std::string::npos ||
+                    detail::FindBufferText(memStr, "ImGui::CreateContext") != std::string::npos) {
+                    RecordContextObservation(summary,
+                        "Rendering-library text observed in game memory at " + HexStr(base) +
+                        ". ImGui is a general-purpose UI library used by legitimate mods and tools. "
+                        "Text presence does not establish an active renderer, overlay, hook, injection or cheating");
                 }
 
                 // H. Generic Clicker (JNativeHook)
-                if (memStr.find("org/jnativehook") != std::string::npos ||
-                    memStr.find("org.jnativehook") != std::string::npos ||
-                    memStr.find("com/github/kwhat/jnativehook") != std::string::npos ||
-                    memStr.find("GlobalScreen.registerNativeHook") != std::string::npos) {
+                if (detail::FindBufferText(memStr, "org/jnativehook") != std::string::npos ||
+                    detail::FindBufferText(memStr, "org.jnativehook") != std::string::npos ||
+                    detail::FindBufferText(memStr, "com/github/kwhat/jnativehook") != std::string::npos ||
+                    detail::FindBufferText(memStr, "GlobalScreen.registerNativeHook") != std::string::npos) {
                     EmitDetection("Generic Clicker (JNativeHook)", Severity::Detect,
                                   "JNativeHook global input hooking library detected in memory at " + HexStr(base), base);
                 }
 
                 // I. Generic JVM/JVMTI Injection
-                if (memStr.find("can_retransform_classes") != std::string::npos ||
-                    memStr.find("can_redefine_classes") != std::string::npos ||
-                    memStr.find("Agent_OnAttach") != std::string::npos ||
-                    memStr.find("sun.tools.attach") != std::string::npos ||
-                    memStr.find("defineHiddenClass") != std::string::npos ||
-                    memStr.find("JVM_LookupDefineClass") != std::string::npos ||
-                    memStr.find("JVM_DefineClass") != std::string::npos) {
-                    EmitDetection("Generic JVM/JVMTI Injection", Severity::Detect,
-                                  "JVMTI agent capabilities / dynamic attach hooks detected at " + HexStr(base), base);
+                if (detail::FindBufferText(memStr, "can_retransform_classes") != std::string::npos ||
+                    detail::FindBufferText(memStr, "can_redefine_classes") != std::string::npos ||
+                    detail::FindBufferText(memStr, "Agent_OnAttach") != std::string::npos ||
+                    detail::FindBufferText(memStr, "sun.tools.attach") != std::string::npos ||
+                    detail::FindBufferText(memStr, "defineHiddenClass") != std::string::npos ||
+                    detail::FindBufferText(memStr, "JVM_LookupDefineClass") != std::string::npos ||
+                    detail::FindBufferText(memStr, "JVM_DefineClass") != std::string::npos) {
+                    RecordContextObservation(summary,"JVM/JVMTI API text observed in memory at "+HexStr(base)+
+                        ". Capability names, agent entry-point text and class-definition API names do not establish an attached agent, executed hook or injection");
                 }
 
                 // J. Jnic Obfuscator Functions
-                if (memStr.find("jnic.obf") != std::string::npos ||
-                    memStr.find("jnic-obfuscator") != std::string::npos ||
-                    memStr.find("Java_jnic_") != std::string::npos ||
-                    memStr.find("_jnic") != std::string::npos ||
-                    memStr.find("Lorg/cliffc/high_scale_lib/") != std::string::npos) {
+                if (detail::FindBufferText(memStr, "jnic.obf") != std::string::npos ||
+                    detail::FindBufferText(memStr, "jnic-obfuscator") != std::string::npos ||
+                    detail::FindBufferText(memStr, "Java_jnic_") != std::string::npos ||
+                    detail::FindBufferText(memStr, "_jnic") != std::string::npos ||
+                    detail::FindBufferText(memStr, "Lorg/cliffc/high_scale_lib/") != std::string::npos) {
                     EmitDetection("Jnic Obfuscator Functions", Severity::Suspicious,
                                   "JNIC native method obfuscator markers detected at " + HexStr(base), base);
                 }
 
                 // K. Generic Cheat T (Invasive Minecraft Class Modifications)
-                if ((memStr.find("EntityPlayerSP") != std::string::npos || memStr.find("NetHandlerPlayClient") != std::string::npos) &&
-                    (memStr.find("$isSprinting") != std::string::npos || memStr.find("silentRotation") != std::string::npos ||
-                     memStr.find("hitboxScale") != std::string::npos || memStr.find("reachDistance") != std::string::npos)) {
+                if ((detail::FindBufferText(memStr, "EntityPlayerSP") != std::string::npos || detail::FindBufferText(memStr, "NetHandlerPlayClient") != std::string::npos) &&
+                    (detail::FindBufferText(memStr, "$isSprinting") != std::string::npos || detail::FindBufferText(memStr, "silentRotation") != std::string::npos ||
+                     detail::FindBufferText(memStr, "hitboxScale") != std::string::npos || detail::FindBufferText(memStr, "reachDistance") != std::string::npos)) {
                     EmitDetection("Generic Cheat T", Severity::Detect,
                                   "Invasive modifications and synthetic cheat fields detected in player/network classes at " + HexStr(base), base);
                 }
 
                 // L. Generic Modifications (Class redefinition / synthetic cheat fields)
-                if ((memStr.find("EntityPlayerSP") != std::string::npos ||
-                     memStr.find("NetHandlerPlayClient") != std::string::npos) &&
-                    (memStr.find("$isSprinting") != std::string::npos ||
-                     memStr.find("silentRotation") != std::string::npos ||
-                     memStr.find("hitboxScale") != std::string::npos ||
-                     memStr.find("reachDistance") != std::string::npos ||
-                     memStr.find("vape/client") != std::string::npos ||
-                     memStr.find("drip/client") != std::string::npos)) {
+                if ((detail::FindBufferText(memStr, "EntityPlayerSP") != std::string::npos ||
+                     detail::FindBufferText(memStr, "NetHandlerPlayClient") != std::string::npos) &&
+                    (detail::FindBufferText(memStr, "$isSprinting") != std::string::npos ||
+                     detail::FindBufferText(memStr, "silentRotation") != std::string::npos ||
+                     detail::FindBufferText(memStr, "hitboxScale") != std::string::npos ||
+                     detail::FindBufferText(memStr, "reachDistance") != std::string::npos ||
+                     detail::FindBufferText(memStr, "vape/client") != std::string::npos ||
+                     detail::FindBufferText(memStr, "drip/client") != std::string::npos)) {
                     EmitDetection("Generic Modifications", Severity::Detect,
                                   "Invasive bytecode modifications / synthetic cheat methods detected in game player classes at " + HexStr(base), base);
                 }
@@ -1228,6 +1242,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                         "cheststealer", "scaffold"
                     };
                     for (size_t i = 0; i + 8 < br; ++i) {
+                    i=detail::FindBufferCandidate({buf.data(),br},i,br - 8,{{-1,','},{-1,' '},{-1,'.'},{-1,'-'},{-1,'_'},{-1,'|'},{-1,0,',',0},{-1,0,' ',0},{-1,0,'.',0},{-1,0,'-',0}});
+                    if(i==detail::NoBufferCandidate)break;
                         // Check ASCII single-byte characters with delimiters
                         if (isalpha(buf[i])) {
                             static const char* const kDelims[] = { ", ", ",", " ", ".", "-", "_", "|" };
@@ -1302,6 +1318,8 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
                 // N. In-Memory Java Class Injection (Raw 0xCAFEBABE bytecode in private memory)
                 for (size_t i = 0; i + 8 < br; ++i) {
+                    i=detail::FindBufferCandidate({buf.data(),br},i,br - 8,{{0xCA,0xFE,0xBA,0xBE}});
+                    if(i==detail::NoBufferCandidate)break;
                     if (buf[i] == 0xCA && buf[i + 1] == 0xFE && buf[i + 2] == 0xBA && buf[i + 3] == 0xBE) {
                         uint16_t major = (static_cast<uint16_t>(buf[i + 6]) << 8) | buf[i + 7];
                         if (major >= 52 && major <= 75) {
@@ -1348,7 +1366,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                             };
 
                             for (const auto* tok : kCheatClassTokens) {
-                                if (lowerClass.find(tok) != std::string::npos) {
+                                if (detail::FindBufferText(lowerClass, tok) != std::string::npos) {
                                     EmitDetection("In-Memory Java Class Injection (Unbacked Bytecode)", Severity::Detect,
                                                   "Private memory region at " + HexStr(base + i) +
                                                   " contains raw Java .class bytecode (0xCAFEBABE, Java " + std::to_string(major - 44) +
@@ -1362,32 +1380,32 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                             }
 
                             // Dynamic Class Mapper Check: Class defining classes via Unsafe or Lookup in memory
-                            bool isBenignPkg = (lowerClass.find("net/fabricmc") != std::string::npos ||
-                                                lowerClass.find("net/minecraft") != std::string::npos ||
-                                                lowerClass.find("org/spongepowered") != std::string::npos ||
-                                                lowerClass.find("net/lenni0451") != std::string::npos ||
-                                                lowerClass.find("org/embeddedt") != std::string::npos ||
-                                                lowerClass.find("com/bawnorton") != std::string::npos ||
-                                                lowerClass.find("me/jellysquid") != std::string::npos ||
-                                                lowerClass.find("org/objectweb/asm") != std::string::npos ||
-                                                lowerClass.find("java/lang/classloader") != std::string::npos ||
-                                                lowerClass.find("jdk/internal") != std::string::npos ||
-                                                lowerClass.find("sun/reflect") != std::string::npos ||
-                                                lowerClass.find("caffeinemc") != std::string::npos ||
-                                                lowerClass.find("cpw/mods/fml") != std::string::npos ||
-                                                lowerClass.find("net/neoforged") != std::string::npos);
+                            bool isBenignPkg = (detail::FindBufferText(lowerClass, "net/fabricmc") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "net/minecraft") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "org/spongepowered") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "net/lenni0451") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "org/embeddedt") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "com/bawnorton") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "me/jellysquid") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "org/objectweb/asm") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "java/lang/classloader") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "jdk/internal") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "sun/reflect") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "caffeinemc") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "cpw/mods/fml") != std::string::npos ||
+                                                detail::FindBufferText(lowerClass, "net/neoforged") != std::string::npos);
 
                             bool attachHappened = HasAttachArtifactForPid(pid);
-                            bool hasHiddenClass = (lowerClass.find("definehiddenclass") != std::string::npos);
+                            bool hasHiddenClass = (detail::FindBufferText(lowerClass, "definehiddenclass") != std::string::npos);
 
                             if(hasHiddenClass&&attachHappened&&!isBenignPkg)
                                 RecordContextObservation(summary,"Hidden-class API text and attach-related IPC names observed for PID "+std::to_string(pid)+
                                     " near "+HexStr(base+i)+". These independent observations do not establish a call, ordering or a shared payload");
 
                             bool isMapperRoutine = !isBenignPkg &&
-                                ((lowerClass.find("unsafe") != std::string::npos && (lowerClass.find("defineanonymousclass") != std::string::npos || (hasHiddenClass && attachHappened))) ||
-                                 (lowerClass.find("jvm_defineclass") != std::string::npos) ||
-                                 (lowerClass.find("virtualmachine") != std::string::npos && (lowerClass.find("loadagent") != std::string::npos || lowerClass.find("attach") != std::string::npos)));
+                                ((detail::FindBufferText(lowerClass, "unsafe") != std::string::npos && (detail::FindBufferText(lowerClass, "defineanonymousclass") != std::string::npos || (hasHiddenClass && attachHappened))) ||
+                                 (detail::FindBufferText(lowerClass, "jvm_defineclass") != std::string::npos) ||
+                                 (detail::FindBufferText(lowerClass, "virtualmachine") != std::string::npos && (detail::FindBufferText(lowerClass, "loadagent") != std::string::npos || detail::FindBufferText(lowerClass, "attach") != std::string::npos)));
 
                             if(isMapperRoutine)
                                 RecordContextObservation(summary,"In-Memory Java Bytecode Mapper API text at "+HexStr(base+i)+
@@ -1398,22 +1416,22 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
                 // O. In-Memory JNI Injection (JNI_GetCreatedJavaVMs / AttachCurrentThread in unbacked executable memory)
                 if (isExecutable) {
-                    if (memStr.find("JNI_GetCreatedJavaVMs") != std::string::npos ||
-                        memStr.find("AttachCurrentThread") != std::string::npos ||
-                        memStr.find("DetachCurrentThread") != std::string::npos ||
-                        memStr.find("JVM_DefineClass") != std::string::npos ||
-                        memStr.find("JVM_DefineClassWithSource") != std::string::npos ||
-                        memStr.find("JVM_DefineClassWithSourceCond") != std::string::npos ||
-                        memStr.find("JVM_FindClassFromCaller") != std::string::npos ||
-                        memStr.find("JVM_GetClassDeclaredMethods") != std::string::npos ||
-                        memStr.find("JVM_DoPrivileged") != std::string::npos ||
-                        memStr.find("sun/misc/Unsafe") != std::string::npos ||
-                        memStr.find("defineAnonymousClass") != std::string::npos ||
-                        memStr.find("defineHiddenClass") != std::string::npos ||
-                        memStr.find("VirtualMachine.attach") != std::string::npos ||
-                        memStr.find("RedefineClasses") != std::string::npos ||
-                        memStr.find("RetransformClasses") != std::string::npos ||
-                        memStr.find("RegisterNatives") != std::string::npos) {
+                    if (detail::FindBufferText(memStr, "JNI_GetCreatedJavaVMs") != std::string::npos ||
+                        detail::FindBufferText(memStr, "AttachCurrentThread") != std::string::npos ||
+                        detail::FindBufferText(memStr, "DetachCurrentThread") != std::string::npos ||
+                        detail::FindBufferText(memStr, "JVM_DefineClass") != std::string::npos ||
+                        detail::FindBufferText(memStr, "JVM_DefineClassWithSource") != std::string::npos ||
+                        detail::FindBufferText(memStr, "JVM_DefineClassWithSourceCond") != std::string::npos ||
+                        detail::FindBufferText(memStr, "JVM_FindClassFromCaller") != std::string::npos ||
+                        detail::FindBufferText(memStr, "JVM_GetClassDeclaredMethods") != std::string::npos ||
+                        detail::FindBufferText(memStr, "JVM_DoPrivileged") != std::string::npos ||
+                        detail::FindBufferText(memStr, "sun/misc/Unsafe") != std::string::npos ||
+                        detail::FindBufferText(memStr, "defineAnonymousClass") != std::string::npos ||
+                        detail::FindBufferText(memStr, "defineHiddenClass") != std::string::npos ||
+                        detail::FindBufferText(memStr, "VirtualMachine.attach") != std::string::npos ||
+                        detail::FindBufferText(memStr, "RedefineClasses") != std::string::npos ||
+                        detail::FindBufferText(memStr, "RetransformClasses") != std::string::npos ||
+                        detail::FindBufferText(memStr, "RegisterNatives") != std::string::npos) {
                         std::string resolvedLoc = ResolveDllLocationFromMemory(process, base);
                         EmitDetection("In-Memory JNI Injection (JNI_GetCreatedJavaVMs / AttachCurrentThread)", Severity::Detect,
                                       "Unbacked executable memory at " + HexStr(base) +
@@ -1442,12 +1460,12 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 };
 
                 for (const auto* pfx : kLocalhostPrefixes) {
-                    size_t pfxPos = memStr.find(pfx);
+                    size_t pfxPos = detail::FindBufferText(memStr, pfx);
                     if (pfxPos != std::string::npos) {
                         std::string snippet = memStr.substr(pfxPos, std::min<size_t>(memStr.size() - pfxPos, 256));
                         std::string snippetLower = ToLowerStr(snippet);
                         for (const auto* tok : kStagerPayloadTokens) {
-                            if (snippetLower.find(tok) != std::string::npos) {
+                            if (detail::FindBufferText(snippetLower, tok) != std::string::npos) {
                                 std::string resolvedLoc = ResolveDllLocationFromMemory(process, base + pfxPos);
                                 EmitDetection("Localhost DLL Stager / Payload URL in Memory", Severity::Detect,
                                               "Memory region at " + HexStr(base + pfxPos) +
@@ -1467,17 +1485,17 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                 // URL, PNG name, or executable name is not enough: require two
                 // independent markers from the same memory region before adding
                 // a review finding.
-                const bool hasWazovski = memStrLower.find("wazovski") != std::string::npos ||
-                                         memStrLower.find("bypass ez") != std::string::npos;
-                const bool hasElypvp = memStrLower.find("elypvp") != std::string::npos ||
-                                       memStrLower.find("elypvpinjector") != std::string::npos;
-                const bool hasFixedPort = memStrLower.find("127.0.0.1:27311") != std::string::npos ||
-                                          memStrLower.find("localhost:27311") != std::string::npos;
-                const bool hasGeneratedArtifact = memStrLower.find("notifyicongenerated") != std::string::npos ||
-                                                  memStrLower.find("gen_jar_h.exe") != std::string::npos ||
-                                                  memStrLower.find("make_dll_png.exe") != std::string::npos;
-                const bool hasProxyMarker = memStrLower.find("client.proxy") != std::string::npos ||
-                                             memStrLower.find("/upload") != std::string::npos;
+                const bool hasWazovski = detail::FindBufferText(memStrLower, "wazovski") != std::string::npos ||
+                                         detail::FindBufferText(memStrLower, "bypass ez") != std::string::npos;
+                const bool hasElypvp = detail::FindBufferText(memStrLower, "elypvp") != std::string::npos ||
+                                       detail::FindBufferText(memStrLower, "elypvpinjector") != std::string::npos;
+                const bool hasFixedPort = detail::FindBufferText(memStrLower, "127.0.0.1:27311") != std::string::npos ||
+                                          detail::FindBufferText(memStrLower, "localhost:27311") != std::string::npos;
+                const bool hasGeneratedArtifact = detail::FindBufferText(memStrLower, "notifyicongenerated") != std::string::npos ||
+                                                  detail::FindBufferText(memStrLower, "gen_jar_h.exe") != std::string::npos ||
+                                                  detail::FindBufferText(memStrLower, "make_dll_png.exe") != std::string::npos;
+                const bool hasProxyMarker = detail::FindBufferText(memStrLower, "client.proxy") != std::string::npos ||
+                                             detail::FindBufferText(memStrLower, "/upload") != std::string::npos;
                 const int elypvpMarkers = static_cast<int>(hasElypvp || hasWazovski) + static_cast<int>(hasFixedPort) +
                                           static_cast<int>(hasGeneratedArtifact) + static_cast<int>(hasProxyMarker);
                 if (elypvpMarkers >= 2) {
@@ -1499,9 +1517,9 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
                 for (const auto* pfx : kRemotePrefixes) {
                     size_t pos = 0;
-                    while ((pos = memStr.find(pfx, pos)) != std::string::npos) {
+                    while ((pos = detail::FindBufferText(memStr, pfx, pos)) != std::string::npos) {
                         std::string urlPfx = memStr.substr(pos, std::min<size_t>(20, memStr.size() - pos));
-                        if (urlPfx.find("127.0.0.1") == std::string::npos && urlPfx.find("localhost") == std::string::npos) {
+                        if (detail::FindBufferText(urlPfx, "127.0.0.1") == std::string::npos && detail::FindBufferText(urlPfx, "localhost") == std::string::npos) {
                             size_t endUrl = pos;
                             while (endUrl < memStr.size() && static_cast<unsigned char>(memStr[endUrl]) > 0x20 && static_cast<unsigned char>(memStr[endUrl]) < 0x7F) {
                                 char ch = memStr[endUrl];
@@ -1512,34 +1530,34 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
                             std::string snippet = memStr.substr(pos, endUrl - pos);
                             std::string snippetLower = ToLowerStr(snippet);
 
-                            bool isBenignDomain = (snippetLower.find("mojang.com") != std::string::npos ||
-                                                   snippetLower.find("minecraft.net") != std::string::npos ||
-                                                   snippetLower.find("fabricmc.net") != std::string::npos ||
-                                                   snippetLower.find("microsoft.com") != std::string::npos ||
-                                                   snippetLower.find("oracle.com") != std::string::npos ||
-                                                   snippetLower.find("apache.org") != std::string::npos ||
-                                                   snippetLower.find("w3.org") != std::string::npos ||
-                                                   snippetLower.find("schema.org") != std::string::npos ||
-                                                   snippetLower.find("feathercdn.net") != std::string::npos ||
-                                                   snippetLower.find("featherclient.com") != std::string::npos ||
-                                                   snippetLower.find("lunarclient.com") != std::string::npos ||
-                                                   snippetLower.find("badlion.net") != std::string::npos ||
-                                                   snippetLower.find("curseforge.com") != std::string::npos ||
-                                                   snippetLower.find("modrinth.com") != std::string::npos ||
-                                                   snippetLower.find("github.com") != std::string::npos ||
-                                                   snippetLower.find("githubusercontent.com") != std::string::npos ||
-                                                   snippetLower.find("discord.com") != std::string::npos ||
-                                                   snippetLower.find("discordapp.com") != std::string::npos ||
-                                                   snippetLower.find("cloudflare.com") != std::string::npos ||
-                                                   snippetLower.find("cloudfront.net") != std::string::npos ||
-                                                   snippetLower.find("crafatar.com") != std::string::npos ||
-                                                   snippetLower.find("minotar.net") != std::string::npos ||
-                                                   snippetLower.find("optifine.net") != std::string::npos ||
-                                                   snippetLower.find("hypixel.net") != std::string::npos);
+                            bool isBenignDomain = (detail::FindBufferText(snippetLower, "mojang.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "minecraft.net") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "fabricmc.net") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "microsoft.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "oracle.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "apache.org") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "w3.org") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "schema.org") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "feathercdn.net") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "featherclient.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "lunarclient.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "badlion.net") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "curseforge.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "modrinth.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "github.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "githubusercontent.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "discord.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "discordapp.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "cloudflare.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "cloudfront.net") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "crafatar.com") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "minotar.net") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "optifine.net") != std::string::npos ||
+                                                   detail::FindBufferText(snippetLower, "hypixel.net") != std::string::npos);
 
                             if (!isBenignDomain) {
                                 for (const auto* tok : kRemoteStagerTokens) {
-                                    if (snippetLower.find(tok) != std::string::npos) {
+                                    if (detail::FindBufferText(snippetLower, tok) != std::string::npos) {
                                         std::string resolvedLoc = ResolveDllLocationFromMemory(process, base + pos);
                                         EmitDetection("Remote Payload Stager / Download URL in Memory", Severity::Detect,
                                                       "Memory region at " + HexStr(base + pos) +
@@ -1562,14 +1580,14 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
 
                 // Q. Unbacked Localhost Network Client / Stager
                 if (isExecutable) {
-                    if ((memStr.find("127.0.0.1") != std::string::npos || memStr.find("localhost") != std::string::npos) &&
-                        (memStr.find("connect") != std::string::npos || memStr.find("WSAConnect") != std::string::npos ||
-                         memStr.find("WinHttpConnect") != std::string::npos || memStr.find("InternetConnect") != std::string::npos ||
-                         memStr.find("socket") != std::string::npos || memStr.find("WSASocket") != std::string::npos) &&
-                        (memStr.find("VirtualAlloc") != std::string::npos || memStr.find("VirtualProtect") != std::string::npos ||
-                         memStr.find("LoadLibrary") != std::string::npos || memStr.find("ReflectiveLoader") != std::string::npos ||
-                         memStr.find("payload") != std::string::npos || memStr.find("dll") != std::string::npos ||
-                         memStr.find("png") != std::string::npos)) {
+                    if ((detail::FindBufferText(memStr, "127.0.0.1") != std::string::npos || detail::FindBufferText(memStr, "localhost") != std::string::npos) &&
+                        (detail::FindBufferText(memStr, "connect") != std::string::npos || detail::FindBufferText(memStr, "WSAConnect") != std::string::npos ||
+                         detail::FindBufferText(memStr, "WinHttpConnect") != std::string::npos || detail::FindBufferText(memStr, "InternetConnect") != std::string::npos ||
+                         detail::FindBufferText(memStr, "socket") != std::string::npos || detail::FindBufferText(memStr, "WSASocket") != std::string::npos) &&
+                        (detail::FindBufferText(memStr, "VirtualAlloc") != std::string::npos || detail::FindBufferText(memStr, "VirtualProtect") != std::string::npos ||
+                         detail::FindBufferText(memStr, "LoadLibrary") != std::string::npos || detail::FindBufferText(memStr, "ReflectiveLoader") != std::string::npos ||
+                         detail::FindBufferText(memStr, "payload") != std::string::npos || detail::FindBufferText(memStr, "dll") != std::string::npos ||
+                         detail::FindBufferText(memStr, "png") != std::string::npos)) {
                         std::string resolvedLoc = ResolveDllLocationFromMemory(process, base);
                         EmitDetection("Unbacked Localhost Network Stager (In-Memory DLL Fetcher)", Severity::Detect,
                                       "Unbacked executable memory at " + HexStr(base) +
@@ -1589,6 +1607,7 @@ void RunAdvancedDetections(HANDLE process, uint32_t pid, ScanSummary& summary, c
     }
 
     // =========================================================================
+    OwnedAdvancedPhase(2);
     // Localhost is connection context, not evidence of DLL loading or injection.
     struct TcpRow { DWORD state,localAddress,localPort,remoteAddress,remotePort,pid; };
     struct TcpTable { DWORD count; TcpRow rows[1]; };

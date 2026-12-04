@@ -1,4 +1,7 @@
+#include "protection/UiText.hpp"
+#include "protection/Integrity.hpp"
 #include "gui/WebApp.hpp"
+#include "gui/RuntimeSetup.hpp"
 #include "report/ReportGenerator.hpp"
 #include "scanner/AdvancedDetections.hpp"
 #include <algorithm>
@@ -36,6 +39,8 @@ std::string JavaScriptString(const std::string& value) {
 }
 
 bool WebApp::Initialize(HINSTANCE instance) {
+    protection::HardenProcess();
+    if(!protection::Initialize()){m_startupError=protection::FailureMessage();return false;}
     m_instance=instance;
     if(GetEnvironmentVariableW(L"ROOT_DESIGN_PREVIEW",nullptr,0)==0) {
         try { m_session=session::LoadEmbeddedConfig(); }
@@ -45,8 +50,6 @@ bool WebApp::Initialize(HINSTANCE instance) {
         }
     }
     if(!PrepareWebUi()){MessageBoxW(nullptr,L"Root could not load its menu. Please download a new copy.",L"Root",MB_OK|MB_ICONERROR);return false;}
-    LPWSTR runtime=nullptr;const auto runtimeResult=GetAvailableCoreWebView2BrowserVersionString(nullptr,&runtime);CoTaskMemFree(runtime);
-    if(FAILED(runtimeResult)){MessageBoxW(nullptr,L"Install Microsoft Edge WebView2 Runtime, then open Root again.",L"Root",MB_OK|MB_ICONERROR);return false;}
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)))return false;
     m_comInitialized=true;
@@ -63,11 +66,42 @@ bool WebApp::Initialize(HINSTANCE instance) {
     if(!m_window)return false;
     SetWindowRgn(m_window,CreateRoundRectRgn(0,0,width+1,height+1,MulDiv(36,dpi,96),MulDiv(36,dpi,96)),TRUE);
     const DWORD corner=DWMWCP_ROUND;DwmSetWindowAttribute(m_window,DWMWA_WINDOW_CORNER_PREFERENCE,&corner,sizeof(corner));
-    scanner::StartAttachWatcher();m_startedWatcher=true;
-    CreateWebView();
     ShowWindow(m_window,SW_SHOW);UpdateWindow(m_window);
+    const bool runtime=m_runtimeSetup?m_runtimeSetup(m_window):EnsureWebViewRuntime(m_window);
+    if(m_closing||!IsWindow(m_window))return false;
+    if(runtime)StartMenu();else ShowRuntimeFallback();
     SetTimer(m_window,1,16,nullptr);
     return true;
+}
+
+void WebApp::StartMenu() {
+    for(const auto control:{m_runtimeText,m_runtimeInstall,m_runtimeClose})if(control)DestroyWindow(control);
+    m_runtimeText=m_runtimeInstall=m_runtimeClose=nullptr;
+    if(m_runtimeFont){DeleteObject(m_runtimeFont);m_runtimeFont=nullptr;}
+    if(!m_startedWatcher){scanner::StartAttachWatcher();m_startedWatcher=true;}
+    CreateWebView();
+}
+void WebApp::ShowRuntimeFallback() {
+    if(m_runtimeText||m_closing)return;
+    const auto dpi=GetDpiForWindow(m_window);
+    m_runtimeFont=CreateFontW(-MulDiv(16,dpi,96),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,DEFAULT_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    m_runtimeText=CreateWindowExW(0,L"STATIC",L"Root needs Microsoft Edge WebView2 to open its menu.\n\nYou can install it when you are ready.",WS_CHILD|WS_VISIBLE|SS_CENTER,0,0,0,0,m_window,nullptr,m_instance,nullptr);
+    m_runtimeInstall=CreateWindowExW(0,L"BUTTON",L"Install WebView2",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,0,0,0,0,m_window,reinterpret_cast<HMENU>(RuntimeInstallId),m_instance,nullptr);
+    m_runtimeClose=CreateWindowExW(0,L"BUTTON",L"Close",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,0,0,0,0,m_window,reinterpret_cast<HMENU>(RuntimeCloseId),m_instance,nullptr);
+    for(const auto control:{m_runtimeText,m_runtimeInstall,m_runtimeClose})if(control)SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(m_runtimeFont),TRUE);
+    LayoutRuntimeFallback();
+}
+void WebApp::LayoutRuntimeFallback() {
+    if(!m_runtimeText)return;const auto dpi=GetDpiForWindow(m_window);auto scale=[&](int value){return MulDiv(value,dpi,96);};
+    MoveWindow(m_runtimeText,scale(40),scale(100),scale(360),scale(100),TRUE);
+    MoveWindow(m_runtimeInstall,scale(72),scale(225),scale(170),scale(36),TRUE);
+    MoveWindow(m_runtimeClose,scale(258),scale(225),scale(110),scale(36),TRUE);
+}
+void WebApp::RetryRuntimeSetup() {
+    if(m_runtimeInstalling||!m_runtimeText)return;m_runtimeInstalling=true;EnableWindow(m_runtimeInstall,FALSE);
+    const bool ready=m_runtimeSetup?m_runtimeSetup(m_window):EnsureWebViewRuntime(m_window);
+    m_runtimeInstalling=false;if(m_closing||!IsWindow(m_window))return;
+    if(ready)StartMenu();else EnableWindow(m_runtimeInstall,TRUE);
 }
 
 void WebApp::CreateWebView() {
@@ -151,6 +185,7 @@ void WebApp::FailWebView(HRESULT result,const wchar_t* stage) {
 
 bool WebApp::PrepareWebUi() {
     auto load=[this](int id)->std::string {
+        if(auto text=protection::UiText(id);!text.empty())return text;
         HRSRC resource=FindResourceW(m_instance,MAKEINTRESOURCEW(id),MAKEINTRESOURCEW(10));
         if(!resource)return {};
         HGLOBAL loaded=LoadResource(m_instance,resource);const auto* data=static_cast<const char*>(LockResource(loaded));
@@ -182,7 +217,7 @@ bool WebApp::PrepareWebUi() {
 
 void WebApp::HandleWebMessage(const std::wstring& message) {
     if(message==L"start")BeginScan();
-    else if(message==L"results"&&!m_reportPath.empty())report::OpenInDefaultBrowser(m_reportPath);
+    else if(message==L"results"&&m_state==NativeState::Ready&&!m_reportPath.empty()&&CheckIntegrity())report::OpenInDefaultBrowser(m_reportPath);
     else if(message==L"website")ShellExecuteW(m_window,L"open",L"https://github.com/tosloi/Root",nullptr,nullptr,SW_SHOWNORMAL);
     else if(message==L"discord")ShellExecuteW(m_window,L"open",L"https://discord.gg/rootscanner",nullptr,nullptr,SW_SHOWNORMAL);
     else if(message==L"drag"){ReleaseCapture();SendMessageW(m_window,WM_NCLBUTTONDOWN,HTCAPTION,0);}
@@ -190,6 +225,7 @@ void WebApp::HandleWebMessage(const std::wstring& message) {
 }
 
 void WebApp::BeginScan() {
+    if(!CheckIntegrity())return;
     if(m_state==NativeState::FindingProcess||m_state==NativeState::Scanning||m_state==NativeState::Uploading)return;
     m_reportPath.clear();m_error.clear();m_pid=0;m_lastProgress=-1;m_lastStatus.clear();
     m_processes=std::async(std::launch::async,[]{return scanner::EnumerateMinecraftProcesses();});
@@ -218,6 +254,7 @@ void WebApp::NotifyComplete(bool succeeded) {
 }
 
 void WebApp::CompleteScan() {
+    if(!CheckIntegrity())return;
     NotifyProgress(100);NotifyStatus("Preparing your report...");
     const auto seconds=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now()-m_scanStarted).count();
     m_error=m_scanner.LastError();
@@ -226,11 +263,16 @@ void WebApp::CompleteScan() {
         std::filesystem::create_directories(directory);
         m_reportPath=report::GenerateHtmlReport(m_scanner.Summary(),(directory/("scan-"+std::to_string(GetTickCount64())+".html")).string());
     } catch(...) { m_error="Could not save the report."; }
+    if(!CheckIntegrity())return;
     if(m_error.empty()&&m_session.linked) {
         NotifyStatus("Sending results to session creator...");
         auto payload=session::SerializeResult(m_scanner.Summary(),seconds);
         m_upload=std::async(std::launch::async,[config=m_session,payload=std::move(payload)]{
-            try{return session::Upload(config,payload);}catch(...){return session::UploadResult{false,"Upload failed. Local results saved."};}
+#ifdef ROOT_TECHNICAL_REPORT
+            return session::UploadResult{false,"Technical test build: upload disabled. Local report saved."};
+#else
+            try{if(!protection::VerifyNow())return session::UploadResult{false,"Executable integrity could not be verified. Results were not sent."};return session::Upload(config,payload);}catch(...){return session::UploadResult{false,"Upload failed. Local results saved."};}
+#endif
         });
         m_state=NativeState::Uploading;
     } else {
@@ -239,7 +281,16 @@ void WebApp::CompleteScan() {
     }
 }
 
+bool WebApp::CheckIntegrity(bool full) {
+    if(m_integrityStopped)return false;
+    if(full?protection::VerifyNow():protection::Healthy())return true;
+    m_integrityStopped=true;m_scanner.Cancel();m_reportPath.clear();m_error="Root integrity could not be verified. Close Root and download a fresh copy.";
+    m_state=NativeState::Ready;NotifyStatus(m_error);NotifyComplete(false);
+    MessageBoxW(m_window,protection::FailureMessage().c_str(),L"Root integrity check",MB_OK|MB_ICONERROR);return false;
+}
+
 void WebApp::PollNativeWork() {
+    if(!CheckIntegrity(false))return;
     using namespace std::chrono_literals;
     if(m_state==NativeState::FindingProcess&&!m_processes.valid()&&std::chrono::steady_clock::now()>=m_nextProcessSearch)
         m_processes=std::async(std::launch::async,[]{return scanner::EnumerateMinecraftProcesses();});
@@ -252,6 +303,7 @@ void WebApp::PollNativeWork() {
         }
         const auto& process=processes.front();m_pid=process.pid;NotifyPid(m_pid);
         m_foundAt=std::chrono::steady_clock::now();NotifyStatus("Minecraft found (PID "+std::to_string(m_pid)+")");
+        if(!CheckIntegrity())return;
         m_scanStarted=std::chrono::steady_clock::now();m_scanner.Start(process.pid,{},process.startTime);
         m_state=NativeState::Scanning;NotifyProgress(0);
     }
@@ -285,8 +337,15 @@ LRESULT WebApp::HandleMessage(UINT message,WPARAM wparam,LPARAM lparam) {
     case WM_SIZE: {
         RECT bounds{};GetClientRect(m_window,&bounds);const auto corner=MulDiv(36,GetDpiForWindow(m_window),96);
         SetWindowRgn(m_window,CreateRoundRectRgn(0,0,bounds.right+1,bounds.bottom+1,corner,corner),TRUE);
-        if(m_controller)m_controller->put_Bounds(bounds);return 0;
+        if(m_controller)m_controller->put_Bounds(bounds);LayoutRuntimeFallback();return 0;
     }
+    case WM_COMMAND:
+        if(LOWORD(wparam)==RuntimeInstallId){RetryRuntimeSetup();return 0;}
+        if(LOWORD(wparam)==RuntimeCloseId){DestroyWindow(m_window);return 0;}
+        return DefWindowProcW(m_window,message,wparam,lparam);
+    case WM_CTLCOLORSTATIC:
+        if(reinterpret_cast<HWND>(lparam)==m_runtimeText){auto dc=reinterpret_cast<HDC>(wparam);SetTextColor(dc,RGB(255,255,255));SetBkColor(dc,RGB(0,0,0));return reinterpret_cast<LRESULT>(GetStockObject(BLACK_BRUSH));}
+        return DefWindowProcW(m_window,message,wparam,lparam);
     case WM_TIMER:PollNativeWork();return 0;
     case WM_DESTROY:m_closing=true;KillTimer(m_window,1);m_scanner.Cancel();PostQuitMessage(0);return 0;
     default:return DefWindowProcW(m_window,message,wparam,lparam);
@@ -300,8 +359,9 @@ int WebApp::Run() {
 }
 
 void WebApp::Shutdown() {
-    m_closing=true;KillTimer(m_window,1);m_scanner.Cancel();if(m_startedWatcher){scanner::StopAttachWatcher();m_startedWatcher=false;}
+    m_closing=true;KillTimer(m_window,1);m_scanner.Cancel();if(m_runtimeFont){DeleteObject(m_runtimeFont);m_runtimeFont=nullptr;}if(m_startedWatcher){scanner::StopAttachWatcher();m_startedWatcher=false;}
     if(m_controller)m_controller->Close();m_webView.Reset();m_controller.Reset();
     if(m_comInitialized){CoUninitialize();m_comInitialized=false;}
+    protection::Shutdown();
 }
 }

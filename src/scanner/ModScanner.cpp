@@ -2,18 +2,30 @@
 #include "scanner/JvmLaunchInputs.hpp"
 #include "scanner/ManifestReferences.hpp"
 #include "scanner/LocalArchiveRead.hpp"
+#include "scanner/ZipDirectoryCompatibility.hpp"
 #include "scanner/ArchivePayloadEvidence.hpp"
+#include "scanner/ArchiveResourceEnvelope.hpp"
+#include "scanner/CompressedArchiveResource.hpp"
 #include "scanner/EmbeddedPayload.hpp"
 #include "scanner/ArchiveResourceReferences.hpp"
 #include <deque>
+#include <functional>
 #include "scanner/JvmBytecode.hpp"
 #include "scanner/ClassAnalysis.hpp"
 #include "scanner/JavaExecutorEvidence.hpp"
+#include "scanner/DragoniteEvidence.hpp"
+#include "scanner/EmbeddedExecutor.hpp"
 #include "scanner/JvmCodeCapabilities.hpp"
 #include "scanner/JvmLiteralStrings.hpp"
 #include "scanner/ModScanner.hpp"
 #include "scanner/RuntimeJars.hpp"
 #include "scanner/KnownClientEvidence.hpp"
+#include "scanner/KnownModArchives.hpp"
+#include "scanner/KnownModComponents.hpp"
+#include "scanner/KnownAimingCode.hpp"
+#include "scanner/KnownTriggerCode.hpp"
+#include "scanner/ClientFamilyEvidence.hpp"
+#include "scanner/ReviewedCombatCohort.hpp"
 #include "scanner/SignatureMatcher.hpp"
 #include "scanner/UserSignatures.hpp"
 #include "scanner/ObfuscatorMarkers.hpp"
@@ -32,7 +44,7 @@
 #include <chrono>
 
 namespace scanner {
-namespace {
+namespace mod_review {
 std::wstring Wide(const std::string& s) {
     int size=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),nullptr,0);
     std::wstring w(size,0);MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),static_cast<int>(s.size()),w.data(),size);return w;
@@ -52,18 +64,45 @@ using MethodReference=JvmMethodReference;
 using class_analysis::ClassInfo;
 using class_analysis::ParseClass;
 struct Zip {
+    std::string compatible;
     mz_zip_archive zip{};bool open{};
-    explicit Zip(const std::string& data) {open=mz_zip_reader_init_mem(&zip,data.data(),data.size(),0)!=0;}
+    explicit Zip(const std::string& data) {
+        open=mz_zip_reader_init_mem(&zip,data.data(),data.size(),0)!=0;
+        if(!open&&NormalizeEmptyZipDirectories(data,compatible)){
+            if(zip.m_pState)mz_zip_reader_end(&zip);
+            zip={};open=mz_zip_reader_init_mem(&zip,compatible.data(),compatible.size(),0)!=0;
+        }
+    }
     ~Zip(){if(open)mz_zip_reader_end(&zip);}
 };
+} // mod_review helpers
+__declspec(noinline) void ReviewExecutorArchiveCohort(const std::vector<std::string>& cohort,
+    std::set<std::string>& emitted,const std::function<void(const std::string&,const std::string&)>& emit) {
+            if(cohort.empty()||cohort.front().starts_with("com/vora/agent/"))return;
+            const auto key=mod_review::Sha256(cohort.front());
+            if(!key.empty()&&!emitted.insert(key).second)return;
+            std::string components;for(const auto& name:cohort)components+=name+"; ";
+            emit("Java executor agent components (review)","Independently parsed classes within this archive/container form a coherent agent bootstrap and script-loader/dispatch cohort: "+components+
+                "Typed entry points, matching property namespace and reachable loader/dispatch calls were checked. Related components may reside in different nested archives; class-loader visibility is not established. This is static archive content, not proof of agent attachment, script execution or cheating.");
+        }
+namespace mod_review {
+struct ArchiveExecutorScope {ExecutorCohorts cohorts;std::set<std::string> emitted;};
 struct Analyzer {
     ScanSummary& summary;const std::atomic<bool>& cancel;
     SignatureMatcher matcher;
     size_t budget=512*1024*1024,inputBudget=256*1024*1024,archives=0,classes=0,skipped=0;
+    size_t contextMatches=0,contextOmitted=0;
+    static constexpr unsigned maxArchiveDepth=6;
+    size_t nestedDepthLimited=0;
+    size_t envelopeInputs=0,envelopeIncomplete=0,envelopeBudget=64*1024*1024;
+    std::chrono::steady_clock::duration envelopeWork{};
+    CombatBudget combatBudget;size_t combatClassesReviewed=0,combatStates=0;
+    size_t compressedResources=0,compressedIncomplete=0,compressedBudget=32*1024*1024,base64Archives=0;
+    std::chrono::steady_clock::duration compressedWork{};
     size_t codeBudget=32*1024*1024,codeInspected=0,codeUnavailable=0,codeReviews=0;
     size_t prefixProbes=0,referencedProbes=0,referencedSelections=0,prefixUnavailable=0;bool prefixLimited=false;
     std::chrono::steady_clock::duration prefixWork{};
-    size_t archivePrefixProbes=0;
+    size_t archivePrefixProbes=0,directoryDataEntries=0;
     size_t containerImages=0,containerIncomplete=0,archiveContainerImages=0;
     size_t literalBudget=16*1024*1024,builderCodeBudget=16*1024*1024,encodedInputBudget=32*1024*1024,encodedInputs=0,encodedIncomplete=0;
     struct ContainerAllowance{size_t images{},bytes=32*1024*1024;std::chrono::steady_clock::duration work{};};
@@ -83,18 +122,33 @@ struct Analyzer {
         prefixWork+=std::chrono::steady_clock::now()-started;
         if(prefix.bytes.size()<2)++prefixUnavailable;
         if(prefix.bytes==std::string_view("\x89PNG",4))return ArchivePrefixKind::Png;
+        if(EnvelopeXorPrefix(prefix.bytes)||EnvelopeHexPrefix(prefix.bytes)||EnvelopeBase64Prefix(prefix.bytes))return ArchivePrefixKind::Base64Zip;
         return ClassifyArchivePrefix(prefix.bytes);
     }
     Analyzer(ScanSummary& s,const std::atomic<bool>& c):summary(s),cancel(c) {
         for(size_t i=0;i<UserSignatures.size();++i)matcher.Add(UserSignatures[i],static_cast<int>(i));
         matcher.Build();
     }
-    void Finding(const std::string& file,const std::string& message,const std::string& evidence,Severity severity,const std::string& hash) {
+    __declspec(noinline) void Finding(const std::string& file,const std::string& message,const std::string& evidence,Severity severity,const std::string& hash) {
+        const bool referenceOnly=message.starts_with("Detected mod ghost client")||message.starts_with("Detected mod cheat signature: ")||
+            message.starts_with("Embedded native client indicator")||message.starts_with("Native client indicator in mod/profile file")||
+            message=="Native content under archive extension (context)"||message=="Suspicious combat attack mixin injection"||
+            message=="Detected obfuscated cheat string: Mathematical double-struck unicode"||message=="Detected target-triggered auto-attack logic"||
+            message=="Detected reach/hitbox expander logic"||message=="Detected mod string encryption routine"||message=="Detected cross-class aim assist logic (review)";
+        if(referenceOnly){
+            if(contextMatches<512){++contextMatches;summary.notes.push_back("Context only: static naming/capability rule '"+message+"' matched "+file+
+                " (SHA-256 "+hash+"). Rule input: "+evidence+" Names, unused constants, API combinations and file extensions do not establish implemented behavior, invocation, injection or cheating.");}
+            else ++contextOmitted;
+            return;
+        }
         // These features exist in vanilla Minecraft, launchers and ordinary libraries.
         // Keep inspection coverage without turning capability/naming into accusations.
         if(message=="Detected aim assist rotation logic"||message=="Detected triggerbot combat logic"||
            message=="Java agent capability in manifest"||message=="Possible obfuscation: dense short-name pattern"||
            message=="Secondary code loading capability (review)"||
+           message=="Mod capability combination (review)"||
+           message=="Bytecode acquisition/decoding and class definition in one method (review)"||
+           message.starts_with("Possible obfuscator reference: ")||
            message=="Map lookup and inherited class definition in one method (review)") {
             summary.notes.push_back("Context only (not a cheat finding): "+file+" | "+
                 (message=="Detected aim assist rotation logic" ? "Rotation API references" :
@@ -105,7 +159,26 @@ struct Analyzer {
         Detection d;d.message=message;d.evidence=evidence;d.sourceFile=file;d.severity=severity;d.hits=1;
         d.fileHash=hash;summary.detections.push_back(std::move(d));
     }
-    void Archive(const std::string& data,const std::string& path,unsigned depth,bool requireMetadata) {
+    __declspec(noinline) void ReviewEncodedLiteral(std::string_view text,const std::string& origin,const std::string& path,const std::string& name,const std::string& hash,unsigned depth,ArchiveExecutorScope* containerScope,std::set<std::string>& encodedPayloadHashes) {
+                    if(text.size()<128)return;
+                    std::string prefix;for(char c:text){if(prefix.size()==4)break;if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;prefix+=c;}
+                    const bool archiveCandidate=HasBase64ArchivePrefix(prefix);if(!prefix.starts_with("TV")&&!archiveCandidate)return;
+                    if(text.size()>encodedInputBudget){++encodedIncomplete;return;}encodedInputBudget-=text.size();++encodedInputs;
+                    const auto decoded=DecodePayloadBase64(text,cancel,2*1024*1024);
+                    if(decoded.limited){++encodedIncomplete;return;}if(!decoded.valid)return;
+                    if(archiveCandidate&&ClassifyArchivePrefix(decoded.bytes)==ArchivePrefixKind::Zip){
+                        const auto archiveHash=Sha256(decoded.bytes);if(!archiveHash.empty()&&!encodedPayloadHashes.insert(archiveHash).second)return;
+                        if(depth<maxArchiveDepth)Archive(decoded.bytes,path+"!"+name+"[Base64 literal]",depth+1,false,containerScope);else {++skipped;++encodedIncomplete;++nestedDepthLimited;}
+                        return;
+                    }
+                    const auto native=ValidateEmbeddedPe(decoded.bytes);if(!native)return;
+                    const auto payloadHash=Sha256(decoded.bytes.substr(0,native.extent));if(!encodedPayloadHashes.insert(payloadHash).second)return;
+                    Finding(path,"Embedded encoded native payload in class (review): "+name,
+                        "Class resource "+name+" contains a bounded "+(native.dll?"DLL":"native executable")+" layout after strict complete Base64 decoding of "+origin+
+                        ", extent "+std::to_string(native.extent)+" bytes, decoded candidate SHA-256 "+payloadHash+
+                        ". Native headers/sections were validated; a client name or API string was not required. This is static content, not proof it was decoded, loaded, injected or used to cheat. No class or native code was executed.",Severity::Suspicious,hash);
+    }
+    __declspec(noinline) void Archive(const std::string& data,const std::string& path,unsigned depth,bool requireMetadata,ArchiveExecutorScope* containerScope=nullptr) {
         if(cancel||archives>=512){++skipped;return;}
         Zip archive(data);
         if(!archive.open){summary.notes.push_back("Unreadable mod archive: "+path);++skipped;return;}
@@ -130,7 +203,20 @@ struct Analyzer {
                 "Archive bytes exactly match the sample supplied as Doomsday (SHA-256 "+hash+
                 "). This identifies the archive, not successful injection or execution in the selected game. Review archive provenance and runtime evidence.",
                 Severity::Suspicious,hash);
+        if(const auto* known=FindKnownModArchive(hash))
+            Finding(path,std::string(known->name)+" archive identified (review)",
+                std::string(known->supplied?"Archive bytes exactly match the user-supplied ":"Archive bytes exactly match the independently reviewed published ")+std::string(known->name)+" release "+std::string(known->release)+
+                " (SHA-256 "+hash+"). This identifies current archive content, not a verified loaded mod, execution, injection or cheating. Review the selected profile, file provenance and other findings. Modified or different releases require independent review.",Severity::Suspicious,hash);
         size_t memberCount=0,shortMembers=0,classCount=0,shortClasses=0;
+        ExecutorCohorts executorCohorts;
+        DragoniteCohorts dragoniteCohorts;
+        ReviewedCombatCohort reviewedCombat;
+        uint32_t cleanupRoles=0;bool replacementWithTimestamp=false,cleanResource=false,configReference=false;
+        KnownModComponentReview knownComponents;
+        std::set<std::string> familyDeclarations,familyClasses;
+        std::vector<CombatClassCode> combatClasses;
+        ArchiveExecutorScope ownContainerScope;const bool ownsContainerScope=!containerScope;
+        if(!containerScope)containerScope=&ownContainerScope;
         std::string shortEvidence;
         std::map<int,std::string> matches;
         std::map<std::string,std::string> markers;
@@ -162,12 +248,19 @@ struct Analyzer {
             const auto [i,referenced]=work.front();work.pop_front();if(visited[i])continue;
             mz_zip_archive_file_stat stat{};
             if(!mz_zip_reader_file_stat(&archive.zip,i,&stat)){++skipped;visited[i]=true;continue;}
+            // miniz treats directory-marked members as empty even when sizes
+            // advertise data. Do not report that unsupported interpretation as
+            // a successful inspection or infer a cheat from directory metadata.
+            if(stat.m_is_directory){
+                if(stat.m_uncomp_size||stat.m_comp_size){++directoryDataEntries;++skipped;}
+                visited[i]=true;continue;
+            }
             const auto& name=entryNames[i];
             std::string lowerName = lower(name);
-            bool isClass=lowerName.ends_with(".class");const bool isJar=lowerName.ends_with(".jar");
-            const bool isManifest=lowerName=="meta-inf/manifest.mf";
-            const bool isJson=lowerName=="fabric.mod.json"||name.ends_with(".mixins.json")||name.ends_with("mixin.json");
-            const bool isDll=lowerName.ends_with(".dll");
+            bool isClass=lowerName.ends_with(".class"),isJar=lowerName.ends_with(".jar");
+            bool isManifest=lowerName=="meta-inf/manifest.mf";
+            bool isJson=lowerName=="fabric.mod.json"||name.ends_with(".mixins.json")||name.ends_with("mixin.json");
+            bool isDll=lowerName.ends_with(".dll");
             bool isPotentialDisguised = !isClass && !isJar && !isManifest && !isJson &&
                 (name.ends_with(".bin") || name.ends_with(".dat") || name.ends_with(".so") || name.ends_with(".tmp") ||
                  lowerName.find("native") != std::string::npos || lowerName.find("payload") != std::string::npos ||
@@ -187,6 +280,55 @@ struct Analyzer {
             budget-=static_cast<size_t>(stat.m_uncomp_size);
             std::string bytes(static_cast<size_t>(stat.m_uncomp_size),'\0');
             if(!mz_zip_reader_extract_to_mem(&archive.zip,i,bytes.data(),bytes.size(),0)){++skipped;continue;}
+
+            // Entry names select bounded candidates, not the parser for complete
+            // captured ZIP/class content. Reserved metadata/class/native names
+            // must not suppress independently parsed nested components.
+            const auto contentKind=ClassifyArchivePrefix(bytes);
+            if(contentKind==ArchivePrefixKind::Zip&&!isJar){
+                summary.notes.push_back("Context only: archive content in resource "+path+"!"+name+" is inspected recursively. Resource naming does not prove malicious packaging or loading.");
+                hasEmbeddedMod=true;if(embeddedModName.empty())embeddedModName=name;
+                if(depth<maxArchiveDepth)Archive(bytes,path+"!"+name,depth+1,false,containerScope);else {++skipped;++nestedDepthLimited;}
+                continue;
+            }
+            if(contentKind==ArchivePrefixKind::JavaClass){
+                isClass=true;isJar=isManifest=isJson=isDll=isPotentialDisguised=false;
+            }
+
+            if((EnvelopeXorPrefix(bytes)||EnvelopeHexPrefix(bytes)||EnvelopeBase64Prefix(bytes)||HasCompressedResourceHeader(bytes)||std::string_view(bytes).substr(0,std::min<size_t>(4096,bytes.size())).find(std::string_view("PK\x03\x04",4),1)!=std::string::npos)&&contentKind!=ArchivePrefixKind::Zip&&contentKind!=ArchivePrefixKind::JavaClass&&contentKind!=ArchivePrefixKind::NativeCandidate){
+                if(envelopeInputs>=64||!envelopeBudget||envelopeWork>=std::chrono::seconds(2)){++envelopeIncomplete;}
+                else {++envelopeInputs;const auto started=std::chrono::steady_clock::now();
+                    auto decoded=DecodeArchiveEnvelope(bytes,cancel,envelopeBudget,started+(std::chrono::seconds(2)-envelopeWork));envelopeWork+=std::chrono::steady_clock::now()-started;
+                    if(decoded.limited)++envelopeIncomplete;
+                    if(decoded.valid){if(depth<maxArchiveDepth)Archive(decoded.bytes,path+"!"+name+"[decoded resource]",depth+1,false,containerScope);else {++skipped;++envelopeIncomplete;++nestedDepthLimited;}continue;}
+                }
+            }
+
+            if(HasBase64ArchivePrefix(bytes)){
+                if(base64Archives>=64||bytes.size()>encodedInputBudget){++encodedIncomplete;continue;}
+                ++base64Archives;encodedInputBudget-=bytes.size();
+                const auto decoded=DecodePayloadBase64(bytes,cancel,2*1024*1024);
+                if(!decoded.valid){++encodedIncomplete;continue;}
+                if(ClassifyArchivePrefix(decoded.bytes)==ArchivePrefixKind::Zip){
+                    if(depth<maxArchiveDepth)Archive(decoded.bytes,path+"!"+name+"[Base64]",depth+1,false,containerScope);else {++skipped;++encodedIncomplete;++nestedDepthLimited;}
+                }
+                continue;
+            }
+
+            if(HasCompressedResourceHeader(bytes)){
+                if(compressedResources>=64||!compressedBudget||compressedWork>=std::chrono::seconds(1)){++compressedIncomplete;continue;}
+                ++compressedResources;const auto started=std::chrono::steady_clock::now();
+                auto decoded=DecodeCompressedArchiveResource(bytes,cancel,std::min<size_t>(8*1024*1024,compressedBudget));
+                compressedWork+=std::chrono::steady_clock::now()-started;
+                if(!decoded.valid){++compressedIncomplete;continue;}
+                compressedBudget-=decoded.bytes.size();
+                if(ClassifyArchivePrefix(decoded.bytes)==ArchivePrefixKind::Zip){
+                    if(depth<maxArchiveDepth)Archive(decoded.bytes,path+"!"+name+"["+decoded.format+"]",depth+1,false,containerScope);else {++skipped;++compressedIncomplete;++nestedDepthLimited;}
+                }
+                // Only complete decoded ZIP streams enter archive analysis.
+                // Other decoded data and compression itself produce no finding.
+                continue;
+            }
 
             if(IsPngPayload(bytes)){
                 auto& allowance=referenced?referencedContainers:ordinaryContainers;
@@ -208,18 +350,13 @@ struct Analyzer {
 
             if(isDll || isPotentialDisguised) {
                 const bool isPe=HasBoundedPeSignature(bytes);
-                bool isNestedArchive = (bytes.size() >= 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3 && bytes[3] == 4);
-
-                if (isNestedArchive && !isJar) {
-                    summary.notes.push_back("Context only: archive content in resource "+path+"!"+name+" is inspected recursively. Resource naming does not prove malicious packaging or loading.");
-                    hasEmbeddedMod = true;
-                    if (embeddedModName.empty()) embeddedModName = name;
-                    if (depth < 2) Archive(bytes, path + "!" + name, depth + 1, false);else ++skipped;
-                    continue;
-                }
-
                 if (isDll || isPe) {
                     if(isPe){hasEmbeddedNative=true;if(embeddedNativeName.empty())embeddedNativeName=name;}
+                    const auto native=ValidateEmbeddedPe(bytes);const auto resourceName=lower(name);
+                    if(native&&(resourceName.ends_with(".png")||resourceName.ends_with(".jpg")||resourceName.ends_with(".gif")||resourceName.ends_with(".webp")))
+                        Finding(path,"Embedded native file under image extension (review): "+name,
+                            "Resource "+name+" is a complete bounded native "+(native.dll?"DLL":"executable")+" layout, extent "+std::to_string(native.extent)+
+                            " bytes, rather than image bytes. Headers and section extents were validated independently of client-marker text. This is current archive content, not proof of loading, external injection, cheating or deliberate disguise.",Severity::Suspicious,hash);
                     const std::string lowerDllBytes=lower(bytes);
                     static const char* const clientMarkers[]={"driplite","drip_","dreamclient","kuraclient","ravenbplus","doomsday","bloomclient","dragoniteclient","silentaim","killaura","velocityspoof","reachadjust","javainjector","pemapper"};
                     std::string marker;
@@ -234,10 +371,11 @@ struct Analyzer {
                 if (isPotentialDisguised) continue;
             }
             if(isJson) {
+                if(!ReadClientFamilyDeclarations(bytes,familyDeclarations))summary.notes.push_back("Client-family metadata was invalid or outside its size/nesting limit in "+path+"!"+name+"; class and byte identities remain independently reviewed.");
                 if(bytes.find("com.arctic.yourmod")!=std::string::npos)
                     Finding(path,"Detected mod ghost client: Arctic","Mod config references Arctic ghost client package: com.arctic.yourmod",Severity::Detect,hash);
                 if(bytes.find("me.foksha.whoami")!=std::string::npos)
-                    Finding(path,"Detected mod ghost client: Whoami","Mod config references Whoami ghost client package: me.foksha.whoami",Severity::Detect,hash);
+                    summary.notes.push_back("Context only: mod configuration in "+path+" references namespace me.foksha.whoami. Package naming alone does not establish cheat behavior.");
                 if(bytes.find("dev.isxander.debugify.client.modzik")!=std::string::npos)
                     Finding(path,"Detected mod ghost client: Modzik backdoor","Mod config references Modzik backdoor package",Severity::Detect,hash);
                 if(bytes.find("MinecraftClientDoAttackFriendsMixin")!=std::string::npos||
@@ -300,24 +438,30 @@ struct Analyzer {
                     hasEmbeddedMod = true;
                     if (embeddedModName.empty()) embeddedModName = name;
                 }
-                if(depth<2)Archive(bytes,path+"!"+name,depth+1,false);else ++skipped;
+                if(depth<maxArchiveDepth)Archive(bytes,path+"!"+name,depth+1,false,containerScope);else {++skipped;++nestedDepthLimited;}
                 continue;
             }
             try {
-                auto info=ParseClass(bytes,codeBudget,literalBudget,builderCodeBudget);++classes;++classCount;encodedIncomplete+=info.literalLimited;
+                auto info=ParseClass(bytes,codeBudget,literalBudget,builderCodeBudget,&combatBudget);
+                if(info.extent==bytes.size()){
+                    if(const auto match=MatchClientPackage(info.internalName);match.family)familyClasses.insert(match.family->name);
+                    dragoniteCohorts.Observe(info);executorCohorts.Observe(info);containerScope->cohorts.Observe(info);
+                    if(ReviewedCombatCohort::CandidateSize(bytes.size())||KnownModComponentReview::CandidateSize(bytes.size())||
+                       KnownAimingCandidateSize(bytes.size())||KnownTriggerCandidateSize(bytes.size())){
+                        const auto classHash=Sha256(bytes);
+                        reviewedCombat.Observe(bytes.size(),classHash);knownComponents.Observe(bytes.size(),classHash);
+                        if(const auto* trigger=FindKnownTriggerCode(bytes.size(),classHash))
+                            Finding(path,"Known trigger module identified","A complete parsed class matches the independently reviewed published trigger implementation "+std::string(trigger->name)+
+                                ". This is exact code identity in inspected content, not proof of attachment, automatic attack execution or use.",Severity::Detect,hash);
+                        if(const auto* aiming=FindKnownAimingCode(bytes.size(),classHash))
+                            Finding(path,"Known aiming module identified","A complete parsed class matches the independently reviewed published aiming implementation "+std::string(aiming->name)+
+                                ". This is exact code identity in the inspected archive, not a class-name or resource-name match, live class identity, feature execution or proof of use.",Severity::Detect,hash);
+                    }
+                }
+                ++classes;++classCount;encodedIncomplete+=info.literalLimited;
                 std::set<std::string> encodedPayloadHashes;
                 auto inspectEncoded=[&](std::string_view text,const std::string& origin){
-                    if(text.size()<128)return;
-                    std::string prefix;for(char c:text){if(prefix.size()==2)break;if(c==' '||c=='\r'||c=='\n'||c=='\t')continue;prefix+=c;}if(prefix!="TV")return;
-                    if(text.size()>encodedInputBudget){++encodedIncomplete;return;}encodedInputBudget-=text.size();++encodedInputs;
-                    const auto decoded=DecodePayloadBase64(text,cancel,2*1024*1024);
-                    if(decoded.limited){++encodedIncomplete;return;}if(!decoded.valid)return;
-                    const auto native=ValidateEmbeddedPe(decoded.bytes);if(!native)return;
-                    const auto payloadHash=Sha256(decoded.bytes.substr(0,native.extent));if(!encodedPayloadHashes.insert(payloadHash).second)return;
-                    Finding(path,"Embedded encoded native payload in class (review): "+name,
-                        "Class resource "+name+" contains a bounded "+(native.dll?"DLL":"native executable")+" layout after strict complete Base64 decoding of "+origin+
-                        ", extent "+std::to_string(native.extent)+" bytes, decoded candidate SHA-256 "+payloadHash+
-                        ". Native headers/sections were validated; a client name or API string was not required. This is static content, not proof it was decoded, loaded, injected or used to cheat. No class or native code was executed.",Severity::Suspicious,hash);
+                    ReviewEncodedLiteral(text,origin,path,name,hash,depth,containerScope,encodedPayloadHashes);
                 };
                 for(const auto& literal:info.literals)inspectEncoded(literal,"one CONSTANT_String literal (possibly unused)");
                 for(const auto& literal:info.assembled)inspectEncoded(literal.text,"a typed linear literal-only StringBuilder/StringBuffer sequence at bytecode offset "+std::to_string(literal.pc)+", "+std::to_string(literal.parts)+" parts; method execution is unverified");
@@ -332,6 +476,8 @@ struct Analyzer {
                     }
                 }
                 codeInspected+=info.codeInspected;codeUnavailable+=info.codeUnavailable;
+                for(const auto& literal:info.strings){cleanResource|=literal.ends_with("clean.jar");configReference|=literal.find("continuity_config.json")!=std::string::npos;}
+                for(const auto& method:info.code){uint32_t roles=0;for(const auto& call:method.calls)roles|=JvmInvocationRoles(call);cleanupRoles|=roles;replacementWithTimestamp|=(roles&(JvmArchiveWrite|JvmTimestampRestore))==(JvmArchiveWrite|JvmTimestampRestore);}
                 for(const auto& method:info.code)for(const auto& message:JvmMethodCapabilityReviews(method.calls)){
                     if(codeReviews>=128){++codeUnavailable;continue;}++codeReviews;
                     std::string evidence="Class resource "+name+", method "+method.method+" has decoded invocation sites for ";
@@ -341,8 +487,11 @@ struct Analyzer {
                 }
                 if(const auto identity=VoraClassEvidence(info);!identity.empty())Finding(path,"Vora Java executor components (review): "+info.internalName,
                     "Class resource "+name+" matches "+identity+". Full class structure and typed declarations were parsed; code evidence uses instruction boundaries and reachable calls when applicable. Archive filename was not used. This identifies executor code in the inspected archive, not proof that an agent attached, a script ran or cheating occurred.",Severity::Suspicious,hash);
+                if(info.extent==bytes.size()&&(!info.combat.methods.empty()||!info.combat.aliases.empty())){
+                    if(combatClasses.size()<256)combatClasses.push_back(std::move(info.combat));else ++combatBudget.limited;
+                }
                 const auto logicalName=info.internalName.empty()?name:info.internalName+".class";
-                if(logicalName!=name)summary.notes.push_back("Class internal-name reference recovered in "+path+"!"+name+
+                if(logicalName!=name)summary.notes.push_back("Class internal-name reference '"+info.internalName.substr(0,4096)+"' recovered in "+path+"!"+name+
                     ". Class bytes are analyzed independently of the resource name; a declaration is not proof of loading.");
                 auto simple=logicalName.substr(logicalName.find_last_of('/')==std::string::npos?0:logicalName.find_last_of('/')+1);
                 if(simple.ends_with(".class"))simple.resize(simple.size()-6);
@@ -357,20 +506,20 @@ struct Analyzer {
                 // 1. Direct ghost client class check
                 if(logicalName.find("com/arctic/yourmod/")!=std::string::npos||simple=="PandoraClientScreen"||
                    simple=="AimAssistHandler"||simple=="TriggerbotHandler"||simple=="HitboxExpanderConfig")
-                    Finding(path,"Detected mod ghost client: Arctic","Cheat class found: "+name,Severity::Detect,hash);
+                    Finding(path,"Detected mod ghost client: Arctic","Declared class-name match: "+logicalName+" (resource "+name+")",Severity::Detect,hash);
                 else if(logicalName.find("com/vladmarica/betterpingdisplay/module/combat/")!=std::string::npos||
                         simple=="ReachAdjust"||simple=="SnapAim"||simple=="SmoothLook"||simple=="TargetTracker"||simple=="HellionScreen")
-                    Finding(path,"Detected mod ghost client: ReachAdjust / Combat backdoor","Hidden combat cheat class found: "+name,Severity::Detect,hash);
+                    Finding(path,"Detected mod ghost client: ReachAdjust / Combat backdoor","Declared class-name match: "+logicalName+" (resource "+name+")",Severity::Detect,hash);
                 else if(logicalName.find("dev/isxander/debugify/client/modzik/")!=std::string::npos||
                         simple=="ModzikSubsystem"||simple=="TBot")
-                    Finding(path,"Detected mod ghost client: Modzik backdoor","Backdoored cheat subsystem found: "+name,Severity::Detect,hash);
+                    Finding(path,"Detected mod ghost client: Modzik backdoor","Declared class-name match: "+logicalName+" (resource "+name+")",Severity::Detect,hash);
                 else if(logicalName.find("me/foksha/whoami/")!=std::string::npos)
-                    Finding(path,"Detected mod ghost client: Whoami","Ghost client class found: "+name,Severity::Detect,hash);
+                    summary.notes.push_back("Context only: class "+name+" in "+path+" declares namespace me/foksha/whoami. Package naming alone does not establish cheat behavior.");
                 else if(logicalName.find("com/desirable/cc/")!=std::string::npos||
                         logicalName.find("javainjector/")!=std::string::npos||
                         simple=="GameRendererGhostHandMixin"||simple=="GhostHandHelper"||
                         simple=="GhostHandState"||simple=="TooltipOverlayRender")
-                    Finding(path,"Detected mod ghost client: Bloom","Bloom cheat client class found: "+name,Severity::Detect,hash);
+                    Finding(path,"Detected mod ghost client: Bloom","Declared class-name match: "+logicalName+" (resource "+name+")",Severity::Detect,hash);
 
                 // 2. Reversed and obfuscated cheat method names
                 static const std::set<std::string> kReversedCheatNames = {
@@ -636,13 +785,53 @@ struct Analyzer {
                 for(const auto& value:info.strings) {
                     matcher.Search(value,0,[&](int id,size_t offset){if(offset==0 && value.size()==UserSignatures[id].size() && !matches.contains(id))matches[id]=name;});
                     auto folded=lower(value);
-                    for(const auto& [pattern,tool]:ObfuscatorMarkers)if(folded.find(pattern)!=std::string::npos)markers.try_emplace(tool,name+" / marker: "+pattern);
+                    for(const auto& [pattern,tool]:ObfuscatorMarkers)if(MatchesObfuscatorMarker(folded,pattern))markers.try_emplace(tool,name+" / marker: "+pattern);
                     if(value=="java/net/Socket"||value=="java/net/HttpURLConnection"||value=="java/net/URLConnection"||value=="javax/net/ssl/SSLSocket")network=true;
                 }
                 if(network)++networkClasses;
             } catch(const std::exception&) {++skipped;}
         }
 
+        if(!cancel){
+            std::map<CombatMethodKey,uint16_t> aliases;std::set<CombatMethodKey> ambiguous;
+            for(const auto& c:combatClasses)for(const auto& a:c.aliases){const auto key=CombatKey(a.from);if(!aliases.emplace(key,a.role).second)ambiguous.insert(key);}
+            for(const auto& key:ambiguous)aliases.erase(key);
+            combatClassesReviewed+=combatClasses.size();const auto result=ReviewCombatArchive(combatClasses,aliases,combatBudget);combatStates+=result.states;
+            if(result.attack)Finding(path,"Combat automation code pattern (review)","Decoded normal-edge instruction paths and statically resolved archive-local helper calls connect typed crosshair/entity selection, attack timing, a conditional branch and attack dispatch. Parsed Mixin invokers may resolve the dispatch. "
+                "Unused constants, disconnected methods and ambiguous duplicate class/method definitions do not select the rule. This static pattern does not prove predicate data dependence, runtime dispatch, automatic execution or cheating; legitimate input/combat mods may match.",Severity::Suspicious,hash);
+            if(result.rotation)Finding(path,"Aim-assist code pattern (review)","Decoded normal-edge paths and statically resolved archive-local helper calls connect entity enumeration, angle calculation, conditional flow and both yaw/pitch writes. "
+                "This is a static targeting/rotation pattern, not proof of data dependence, execution or intent; legitimate camera and targeting mods may match.",Severity::Suspicious,hash);
+        }
+        bool strongFamily=FindKnownModArchive(hash)!=nullptr;
+        for(size_t i=0;i<KnownModComponentCohorts.size();++i)strongFamily|=knownComponents.Complete(i);
+        if(!cancel&&!strongFamily)for(const auto& family:familyClasses)if(familyDeclarations.contains(family))
+            Finding(path,"Client-family declarations (review): "+family,"A complete parsed class internal name and a separate parsed JSON metadata declaration agree on a catalogued client-family namespace/identifier. This is naming corroboration, not verified feature implementation, loading, execution or cheating. Compatibility code, copied declarations and modified distributions require review.",Severity::Warning,hash);
+        if(!cancel)for(size_t i=0;i<KnownModComponentCohorts.size();++i)if(knownComponents.Complete(i))
+            Finding(path,std::string(KnownModComponentCohorts[i].name)+" code components identified (review)",
+                "Three distinct, complete parsed feature classes in this archive exactly match independently reviewed published client components. "
+                "Archive names, mod metadata and ZIP ordering/compression did not select the identity. This can identify retained reviewed content in repacked or disguised mods; it does not establish a past file replacement, loading, execution or cheating.",Severity::Suspicious,hash);
+        if(!cancel&&replacementWithTimestamp&&cleanResource&&configReference&&
+           (cleanupRoles&(JvmDeleteRequest|JvmGcRequest))==(JvmDeleteRequest|JvmGcRequest))
+            Finding(path,"Mod archive restoration and cleanup code (review)",
+                "Parsed reachable invocation sites include archive copying/writing and timestamp restoration in one method, plus deletion and garbage-collection requests in this archive; clean.jar and continuity_config.json references corroborate the supplied cleanup layout. This identifies static cleanup-capable code, not execution, a completed self-destruct, or the objects/files affected. Generic garbage collection, config deletion and filenames alone do not select this rule.",Severity::Suspicious,hash);
+        if(!cancel&&reviewedCombat.Complete())
+            Finding(path,"Reviewed disguised combat mod components (review)",
+                "Three complete parsed class files in this archive exactly match the statically reviewed supplied combat-automation sample. "
+                "Review confirmed automatic target attacks, target-directed look adjustment and their client event wiring. "
+                "This identifies reviewed code content, not execution, successful injection or use in the selected game. "
+                "Ordinary Continuity naming and generic combat/rotation API references do not select this rule.",Severity::Suspicious,hash);
+        if(!cancel&&(dragoniteCohorts.Complete()||IsSuppliedDragoniteArchive(hash)))Finding(path,"Dragonite loader archive identified (review)",
+            dragoniteCohorts.Complete()?"Five complete parsed class components in one archive share the loader namespace, typed device-authentication/download/memory-mount declarations and the supplied Dragonite markers. This identifies static loader content, not a valid license, successful download, class replacement, execution or cheating. Fabric ClassTweaker/AccessWidener classes alone do not match.":"Archive bytes exactly match the user-supplied Dragonite loader sample. This identifies the archive, not licensing, download, loading, execution or cheating.",Severity::Suspicious,hash);
+        auto emitCohort=[&](const auto& cohort){
+            ReviewExecutorArchiveCohort(cohort,containerScope->emitted,[&](const std::string& title,const std::string& evidence){
+                Finding(path,title,evidence,Severity::Suspicious,hash);
+            });
+        };
+        if(!cancel){
+            for(const auto& cohort:executorCohorts.Findings())emitCohort(cohort);
+            if(ownsContainerScope)for(const auto& cohort:containerScope->cohorts.Findings())emitCohort(cohort);
+        }
+        if(executorCohorts.limited||(ownsContainerScope&&containerScope->cohorts.limited))summary.notes.push_back("Executor cohort limit reached in "+path);
         if(nameFailures)summary.notes.push_back("Archive resource-name inspection incomplete in "+path+": "+std::to_string(nameFailures)+
             " unavailable/invalid names. Four-KiB name and eight-MiB name-table limits; truncated stat names were not substituted.");
         // 9. Cross-class capability evaluation (#9 remediation)
@@ -728,7 +917,7 @@ struct Analyzer {
         };
         for(const auto& [id,entry]:matches) {
             summary.notes.push_back("Informational mod string: "+UserSignatures[id]+" in "+path+" / "+entry+". Generic text alone is not a finding.");
-            if(kDefiniteCheatSignatures.contains(UserSignatures[id]) && path.find("supply.jar")==std::string::npos) {
+            if(kDefiniteCheatSignatures.contains(UserSignatures[id])) {
                 Finding(path,"Detected mod cheat signature: "+UserSignatures[id],"Class "+entry+" contains confirmed cheat signature: "+UserSignatures[id],Severity::Detect,hash);
             }
         }
@@ -740,8 +929,9 @@ struct Analyzer {
         if(networkClasses)summary.notes.push_back(path+": "+std::to_string(networkClasses)+" classes reference networking APIs (informational only).");
     }
 };
-}
-std::vector<std::filesystem::path> DiscoverModPaths(const std::string& commandLine, HANDLE process) {
+} // mod_review
+using namespace mod_review;
+__declspec(noinline) std::vector<std::filesystem::path> DiscoverModPaths(const std::string& commandLine, HANDLE process) {
     int argc=0;auto argv=CommandLineToArgvW(Wide(commandLine).c_str(),&argc);
     std::set<std::filesystem::path> found;
     std::filesystem::path cwd;
@@ -876,27 +1066,11 @@ std::vector<std::filesystem::path> DiscoverModPaths(const std::string& commandLi
 
     return {found.begin(),found.end()};
 }
-void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::atomic<bool>& cancel,HANDLE process,const RuntimeJarInventory* earlier,const std::vector<std::filesystem::path>* launchArchives) {
-    auto paths=DiscoverModPaths(commandLine,process);
-    if(launchArchives){paths.insert(paths.begin(),launchArchives->begin(),launchArchives->end());summary.notes.push_back("Added "+std::to_string(launchArchives->size())+" target-specific environment/argument-file and class-path archive references. These are prioritized before general folders; current files are inspected and launch-time contents/execution remain unverified.");}
-    const auto runtime=DiscoverOpenJars(process,cancel);
-    paths.insert(paths.end(),runtime.paths.begin(),runtime.paths.end());
-    summary.notes.insert(summary.notes.end(),runtime.notes.begin(),runtime.notes.end());
-    if(earlier) {
-        if(runtime.created && earlier->pid==runtime.pid && earlier->created==runtime.created) {
-            paths.insert(paths.end(),earlier->paths.begin(),earlier->paths.end());
-            summary.notes.insert(summary.notes.end(),earlier->notes.begin(),earlier->notes.end());
-            summary.notes.push_back("Retained "+std::to_string(earlier->paths.size())+" archive paths from the scan-start snapshot of this process. Files are reopened now and may have changed; a retained path does not establish current loading.");
-        } else summary.notes.push_back("Earlier runtime archive inventory rejected: process identity unavailable or mismatched.");
-    }
-    summary.notes.push_back("Mod scope: startup Java-agent archives, instance mods directories, live JVM memory-mapped JARs, and open archive handles in the selected process. Already-closed and memory-only payloads may be unavailable; loader capabilities are review evidence, not confirmed cheats.");
-    if(paths.empty()){summary.notes.push_back("Mod paths could not be resolved from Java launch arguments or active process; mod inspection was not completed.");return;}
-    Analyzer analyzer(summary,cancel);
-    std::set<std::filesystem::path> seen;
-    std::vector<std::pair<std::filesystem::path,unsigned>> manifestPending;
-    std::map<std::filesystem::path,unsigned> manifestDepth;
-    size_t manifestReferences=0,manifestUnavailable=0;
-    auto inspect=[&](const std::filesystem::path& file,bool metadata){
+__declspec(noinline) void LowerModCandidateBytes(std::string& bytes) {
+    for (auto& c : bytes) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+}
+
+__declspec(noinline) void ReviewModFile(const std::filesystem::path& file,bool metadata,const std::atomic<bool>& cancel,Analyzer& analyzer,ScanSummary& summary,std::set<std::filesystem::path>& seen,std::vector<std::pair<std::filesystem::path,unsigned>>& manifestPending,std::map<std::filesystem::path,unsigned>& manifestDepth,size_t& manifestReferences,size_t& manifestUnavailable) {
         if(cancel)return;
         try {
             auto canonical=std::filesystem::absolute(std::filesystem::path(LocalArchiveSpelling(file))).lexically_normal();
@@ -939,16 +1113,26 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
                 std::string ext = file.extension().string();
                 for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                 const auto hash = Sha256(bytes);
+                const auto executors=InspectEmbeddedExecutors(bytes,cancel);
+                for(const auto& archive:executors.findings){
+                    std::string components;for(const auto& component:archive.components)components+=component+"; ";
+                    analyzer.Finding(Utf8(file),archive.relocated?"Java executor agent components inside executable (review)":"Vora executor components inside executable (review)",
+                        "Complete ZIP at file offset "+std::to_string(archive.offset)+", length "+std::to_string(archive.size)+
+                        " in a validated PE contains independently parsed executor components: "+components+
+                        "Typed declarations and reachable calls were checked. Container filename and signature status were not used. This identifies current file content, not execution, agent attachment or injection into Minecraft.",Severity::Suspicious,hash);
+                }
+                if(executors.limited)summary.notes.push_back("Embedded executor inspection reached its archive/class/byte limits in "+Utf8(file));
+
                 if (ext == ".jar") {
                     analyzer.Finding(Utf8(file),
-                        "Disguised Native DLL in Mods Folder (PE disguised as .jar)",
-                        "File '" + Utf8(file) + "' has a .jar extension but is actually a native Windows PE dynamic library (starts with 'MZ'). Attackers disguise DLLs as mod JARs to evade inspection.",
+                        "Native content under archive extension (context)",
+                        "File '" + Utf8(file) + "' has a .jar extension and an MZ prefix. The prefix and extension alone do not establish a valid PE, a DLL, loading or intent.",
                         Severity::Detect, hash);
                 } else {
                     std::string filename = file.filename().string();
                     for (auto& c : filename) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                     std::string lowerBytes = bytes;
-                    for (auto& c : lowerBytes) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                    LowerModCandidateBytes(lowerBytes);
                     // Paths and filenames never suppress content review. Generic
                     // JNI/agent/auth APIs are capabilities, not client identities.
                     static const char* const kClientStrings[] = {
@@ -975,11 +1159,36 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
             }
             analyzer.Archive(bytes,Utf8(file),0,metadata);
         }catch(const std::exception&){++analyzer.skipped;}
+}
+
+__declspec(noinline) void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::atomic<bool>& cancel,HANDLE process,const RuntimeJarInventory* earlier,const std::vector<std::filesystem::path>* launchArchives) {
+    auto paths=DiscoverModPaths(commandLine,process);
+    if(launchArchives){paths.insert(paths.begin(),launchArchives->begin(),launchArchives->end());summary.notes.push_back("Added "+std::to_string(launchArchives->size())+" target-specific environment/argument-file and class-path archive references. These are prioritized before general folders; current files are inspected and launch-time contents/execution remain unverified.");}
+    const auto runtime=DiscoverOpenJars(process,cancel);
+    paths.insert(paths.end(),runtime.paths.begin(),runtime.paths.end());
+    summary.notes.insert(summary.notes.end(),runtime.notes.begin(),runtime.notes.end());
+    if(earlier) {
+        if(runtime.created && earlier->pid==runtime.pid && earlier->created==runtime.created) {
+            ReviewRuntimeArchiveReplacement(process,*earlier,runtime,summary,cancel);
+            paths.insert(paths.end(),earlier->paths.begin(),earlier->paths.end());
+            summary.notes.insert(summary.notes.end(),earlier->notes.begin(),earlier->notes.end());
+            summary.notes.push_back("Retained "+std::to_string(earlier->paths.size())+" archive paths from the scan-start snapshot of this process. Files are reopened now and may have changed; a retained path does not establish current loading.");
+        } else summary.notes.push_back("Earlier runtime archive inventory rejected: process identity unavailable or mismatched.");
+    }
+    summary.notes.push_back("Mod scope: startup Java-agent archives, instance mods directories, live JVM memory-mapped JARs, and open archive handles in the selected process. Already-closed and memory-only payloads may be unavailable; loader capabilities are review evidence, not confirmed cheats.");
+    if(paths.empty()){summary.activity.push_back({"mod_archives","unavailable",0});summary.notes.push_back("Mod paths could not be resolved from Java launch arguments or active process; mod inspection was not completed.");return;}
+    Analyzer analyzer(summary,cancel);
+    std::set<std::filesystem::path> seen;
+    std::vector<std::pair<std::filesystem::path,unsigned>> manifestPending;
+    std::map<std::filesystem::path,unsigned> manifestDepth;
+    size_t manifestReferences=0,manifestUnavailable=0;
+    auto inspect=[&](const std::filesystem::path& file,bool metadata){
+        ReviewModFile(file,metadata,cancel,analyzer,summary,seen,manifestPending,manifestDepth,manifestReferences,manifestUnavailable);
     };
     for(const auto& path:paths) {
         if(cancel)break;
         auto extension=path.extension().wstring();for(auto& c:extension)if(c>=L'A'&&c<=L'Z')c+=32;
-        if(extension==L".jar"||extension==L".zip"){inspect(path,false);continue;}
+        if(extension==L".jar"||extension==L".zip"||extension==L".exe"){inspect(path,false);continue;}
         std::error_code error;
         if(std::filesystem::is_directory(path,error)) {
             summary.notes.push_back("Mod folder inspected: "+Utf8(path)+" (folder contents are candidates, not proof all are loaded)");
@@ -988,7 +1197,7 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
                 if(seen.size()>=512){++analyzer.skipped;break;}
                 auto extension=it->path().extension().wstring();
                 for(auto& ch:extension)ch=static_cast<wchar_t>(towlower(ch));
-                if(extension==L".jar" || extension==L".dll")inspect(it->path(),false);
+                if(extension==L".jar" || extension==L".dll" || extension==L".exe")inspect(it->path(),false);
             }
             // Check adjacent profile directory and natives folder for DLLs
             std::filesystem::path parent = path.parent_path();
@@ -1022,6 +1231,10 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
         "Ordinary resources cannot consume reserved class-reference review work. Each input is at most 8 MiB, 1024 chunks and 100 ms. "
         "Supports IEND trailing bytes, same-type ancillary chunks, strict complete base64 text, compressed PNG text and inflated IDAT streams. "
         "Does not reconstruct arbitrary separate files, PNG filters/pixel-channel encodings, encryption or truncated/unsupported payloads. Findings describe static structure, not actual injection.");
+    summary.notes.push_back("Compressed archive-resource review: "+std::to_string(analyzer.compressedResources)+" streams, "+std::to_string(analyzer.compressedIncomplete)+
+        " invalid/unsupported/limited observations. Complete gzip CRC/size or zlib checksum verification required; only decoded ZIP content is reviewed. No compression-only finding. Eight-MiB stream/output, 32-MiB total decoded bytes, 64 streams, one-second work and existing recursion limits. Unsupported data is not a clean result.");
+    summary.notes.push_back("Archive directory data review: "+std::to_string(analyzer.directoryDataEntries)+
+        " data-bearing entries marked as directories could not be inspected with this ZIP reader. Directory metadata alone is not a cheat finding; nonempty directory entries are coverage gaps, not clean content.");
     summary.notes.push_back("Archive resource-prefix review: "+std::to_string(analyzer.prefixProbes)+
         " otherwise-unclassified resources probed, "+std::to_string(analyzer.referencedProbes)+" prioritized by class string references; "+
         std::to_string(analyzer.referencedSelections)+" reference selections, "+std::to_string(analyzer.prefixUnavailable)+" prefix reads unavailable. "
@@ -1029,12 +1242,22 @@ void ScanMods(const std::string& commandLine,ScanSummary& summary,const std::ato
         (analyzer.prefixLimited?std::string(" reached; coverage incomplete"):std::string(""))+
         ". Full class entries are processed first, then exact root/package-relative CONSTANT_String resource candidates receive priority. "
         "References do not prove access or loading. Four-byte magic selects candidates; full bounded extraction/CRC checks precede analysis. Computed/encoded references, changed/deleted/encrypted/oversized resources and exhausted budgets remain gaps.");
+    summary.notes.push_back("Base64 archive-resource review: "+std::to_string(analyzer.base64Archives)+" streams considered. A framing hint selects full strict Base64 decoding and normal ZIP/class validation; encoding alone never emits a finding. 64 resource streams, two-MiB decoded stream and shared 32-MiB encoded-input/recursion bounds. Class literals/constant builders may also contain complete archives, possibly unused; decoding does not establish loading or invocation.");
     summary.notes.push_back("Encoded class payload review: "+std::to_string(analyzer.encodedInputs)+" literal/constructed strings inspected, "+std::to_string(analyzer.encodedIncomplete)+
         " limited observations. Complete strict Base64 and native-file section validation required. Only literal-only typed StringBuilder/StringBuffer chains without internal branch/handler entries are reconstructed. "
-        "Bounds: 16 MiB construction work, 16 MiB separate builder-only bytecode, 32 MiB encoded input, 256 parts/2 MiB per string, 32 strings/4 MiB per method. Native Base64 prefix selects candidates; UTF8 constant references are deduplicated before copying. "
+        "Bounds: 16 MiB construction work, 16 MiB separate builder-only bytecode, 32 MiB encoded input, 256 parts/2 MiB per string, 32 strings/4 MiB per method. Native or archive Base64 prefixes select candidates; UTF8 constant references are deduplicated before copying. "
         "Computed keys, fields/locals, arbitrary arrays, invokedynamic concatenation and encrypted payloads remain gaps. Static content does not establish invocation or injection.");
     summary.notes.push_back("Instruction-based archive review: "+std::to_string(analyzer.codeInspected)+" candidate methods decoded, "+
         std::to_string(analyzer.codeUnavailable)+" unavailable/limited; 32 MiB aggregate code and 128-review limits. Only direct typed invocation sites with normal branch reachability and exception edges from reached protected instructions are considered. Reflection, invokedynamic resolution, data flow and actual execution are not established.");
+    summary.notes.push_back("Nested resource-envelope review: "+std::to_string(analyzer.envelopeInputs)+" candidates, "+std::to_string(analyzer.envelopeIncomplete)+" incomplete. Decoded content is inspected independently; unavailable content is not a clean result.");
+    summary.notes.push_back("Combat instruction-pattern review: "+std::to_string(analyzer.combatClassesReviewed)+" classes, "+std::to_string(analyzer.combatStates)+" path states, "+std::to_string(analyzer.combatBudget.limited)+
+        " limited/unavailable observations. Separate eight-MiB expanded storage, 200000 instructions/states, 400000 edges, 16384 events and 2048 methods; per archive 256 classes/131072 path states and per class 128 methods. "
+        "Four nested statically resolved archive-local calls; normal edges only. Parsed client-target Mixin/Invoker declarations can resolve interface bridges; declarations do not establish Mixin application. "
+        "Only classes with recognized typed API references or parsed Mixin declarations are retained. Relay-only helper classes, unresolved virtual/interface dispatch, reflection, exception-only paths, symbolic stack/data-flow verification and runtime invocation remain gaps. Input/accessibility, camera and legitimate combat mods can contain these patterns. Exhaustion is incomplete coverage, not clean content.");
+    summary.notes.push_back("Context-only mod naming/capability matches retained: "+std::to_string(analyzer.contextMatches)+", "+std::to_string(analyzer.contextOmitted)+" omitted by the 512-detail cap. This cap does not suppress structural payload/identity findings.");
+    const bool limited=analyzer.skipped||manifestUnavailable||analyzer.codeUnavailable||analyzer.combatBudget.limited||analyzer.encodedIncomplete||analyzer.compressedIncomplete||analyzer.containerIncomplete||analyzer.directoryDataEntries||analyzer.prefixLimited;
+    summary.activity.push_back({"mod_archives",cancel?"unavailable":limited?"limited":"observed",analyzer.archives});
+    summary.notes.push_back("Nested archive coverage: maximum six embedded levels; 512 archives and shared 512 MiB extraction budget. Depth-limited entries: "+std::to_string(analyzer.nestedDepthLimited)+". Ordinary nested libraries are not cheat findings.");
     summary.notes.push_back("Mod Analyzer: evaluated "+std::to_string(analyzer.archives)+" mod archives, "+std::to_string(analyzer.classes)+" class files, "+std::to_string(analyzer.skipped)+" skipped/unreadable items. Static bytecode decompilation; no mod code executed.");
 }
 }

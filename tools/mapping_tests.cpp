@@ -1,3 +1,4 @@
+#include "owned_protection_fixture.hpp"
 #include "scanner/MappingChecks.hpp"
 #include "scanner/UnloadEvidence.hpp"
 #include <iostream>
@@ -7,6 +8,7 @@ using namespace scanner;
 unsigned checks=0;
 void expect(bool ok,const char* what){++checks;if(!ok)throw std::runtime_error(what);}
 int main(){
+    OwnedProtectionFixture protectionGuard;
     auto allocation=static_cast<unsigned char*>(VirtualAlloc(reinterpret_cast<void*>(0x10000000),256*1024,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
     if(!allocation)allocation=static_cast<unsigned char*>(VirtualAlloc(nullptr,256*1024,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
     expect(allocation!=nullptr,"fixture allocation");
@@ -74,5 +76,6 @@ int main(){
     expect(!UnloadDeletionCandidate("test.dll",rec,100,149),"future deletion");
     rec.isDeleted=false;expect(!UnloadDeletionCandidate("test.dll",rec,100,200),"rename not deletion");
     cancel=true;expect(CaptureMappedImages(GetCurrentProcess(),cancel).images.empty(),"cancel");
+    protectionGuard.Verify();
     std::cout<<"PASS "<<checks<<" mapping/unload tests; inert bytes only, no code executed\n";
 }

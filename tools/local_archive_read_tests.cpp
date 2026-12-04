@@ -17,6 +17,13 @@ int main(){try{
     expect(!scanner::ReadLocalArchive(L"\\\\?\\UNC\\invalid.example\\share\\fixture.jar",1024,bytes,reason,cancel),"extended UNC rejected without open");
     expect(!scanner::ReadLocalArchive(L"\\\\.\\PhysicalDrive0",1024,bytes,reason,cancel),"device namespace rejected without open");
     cancel=true;expect(!scanner::ReadLocalArchive(file,1024,bytes,reason,cancel)&&reason=="cancelled","cancellation");cancel=false;
+    for(const DWORD access:{DWORD(GENERIC_WRITE),DWORD(DELETE)}){
+        HANDLE competing=CreateFileW(file.c_str(),access,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        expect(competing!=INVALID_HANDLE_VALUE,"owned competing handle available");
+        const auto read=scanner::ReadLocalArchive(file,1024,bytes,reason,cancel);CloseHandle(competing);
+        expect(!read&&bytes.empty(),"active write/delete access cannot yield trusted archive bytes");
+        expect(scanner::ReadLocalArchive(file,1024,bytes,reason,cancel),"read recovers after competing handle closes");
+    }
     auto link=root/L"redirect.jar";
     bool symbolic=CreateSymbolicLinkW(link.c_str(),file.c_str(),2)!=FALSE;
     if(symbolic){expect(!scanner::ReadLocalArchive(link,1024,bytes,reason,cancel),"symbolic redirect rejected");std::filesystem::remove(link);}

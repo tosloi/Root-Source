@@ -126,22 +126,24 @@ const resultsButton = document.querySelector("#show-results");
 const resultsDialog = document.querySelector("#results-dialog");
 const nativeHost = window.chrome?.webview;
 let nativeScanReady = !nativeHost;
+let nativeScanActive = false;
 let nativeReturnPending = false;
 let nativeScanSucceeded = true;
 let nativeProgress = 0;
-let nativeCompletedAt = 0;
+let nativeCompletedAt = null;
 const resultCopy = {
   en: { button: "Show results", title: "Scan results", kind: "Demo scan", note: "No detection data is available in this preview.", close: "Close results" },
   ru: { button: "Результаты", title: "Результаты проверки", kind: "Демо-проверка", note: "В этой демоверсии нет данных об обнаружениях.", close: "Закрыть результаты" },
   lt: { button: "Rezultatai", title: "Patikros rezultatai", kind: "Demonstracinė patikra", note: "Šioje demonstracijoje aptikimo duomenų nėra.", close: "Uždaryti rezultatus" },
 };
 const revealResults = () => {
-  if (nativeScanSucceeded) {
+  if ((!nativeHost || nativeScanReady) && nativeScanSucceeded) {
     stage.classList.add("has-results");
     resultsButton.disabled = false;
   }
 };
 resultsButton.addEventListener("click", () => {
+  if (resultsButton.disabled || (nativeHost && (!nativeScanReady || !nativeScanSucceeded))) return;
   if (nativeHost) {
     nativeHost.postMessage("results");
     return;
@@ -563,6 +565,8 @@ const expandButton = () => {
 };
 
 const finish = () => {
+  if (nativeHost && !nativeScanReady) return;
+  nativeScanActive = false;
   isSpinning = false;
   setIsland("idle");
   alignOutline();
@@ -665,9 +669,16 @@ const beginMorph = () => {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) {
     setFrame(1, 0, 0, 1, 1);
     stage.classList.add("is-loading");
-    setProgress(100, true);
-    setIsland("found");
-    setTimeout(finish, 600);
+    const started = performance.now();
+    const reducedTick = now => {
+      setProgress(nativeHost ? nativeProgress : 100, true);
+      const complete = nativeHost
+        ? nativeScanReady && nativeCompletedAt !== null && now - nativeCompletedAt >= completionHoldTime
+        : now - started >= 600;
+      if (complete) { startReturn(); return; }
+      frame = requestAnimationFrame(reducedTick);
+    };
+    frame = requestAnimationFrame(reducedTick);
     return;
   }
 
@@ -694,7 +705,7 @@ const beginMorph = () => {
       let value;
       if (nativeHost) {
         value = nativeProgress;
-        if (nativeScanReady && nativeCompletedAt && now - nativeCompletedAt >= completionFadeDelay) {
+        if (nativeScanReady && nativeCompletedAt !== null && now - nativeCompletedAt >= completionFadeDelay) {
           stage.classList.remove("is-loading");
         } else {
           stage.classList.add("is-loading");
@@ -712,7 +723,7 @@ const beginMorph = () => {
     if (progress === 1 && !isSpinning) {
       isSpinning = true;
     }
-    const nativeFinished = nativeHost && progress === 1 && nativeScanReady && nativeCompletedAt && now - nativeCompletedAt >= completionHoldTime;
+    const nativeFinished = nativeHost && progress === 1 && nativeScanReady && nativeCompletedAt !== null && now - nativeCompletedAt >= completionHoldTime;
     const demoFinished = !nativeHost && elapsed >= rampTime + 100 * countStepTime + completionHoldTime;
     if (nativeFinished || demoFinished) {
       startReturn();
@@ -725,11 +736,12 @@ const beginMorph = () => {
 
 button.addEventListener("click", event => {
   if (button.disabled) return;
+  nativeScanActive = true;
   nativeScanReady = !nativeHost;
   nativeReturnPending = false;
   nativeScanSucceeded = true;
   nativeProgress = 0;
-  nativeCompletedAt = 0;
+  nativeCompletedAt = null;
   nativeHost?.postMessage("start");
   const stageRect = stage.getBoundingClientRect();
   const buttonRect = button.getBoundingClientRect();
@@ -893,6 +905,7 @@ window.rootSetStatus = status => {
   }
 };
 window.rootScanComplete = (pid, succeeded = true) => {
+  if (nativeHost && (!nativeScanActive || nativeScanReady)) return;
   window.rootSetPid(pid);
   nativeScanSucceeded = Boolean(succeeded);
   nativeProgress = 100;

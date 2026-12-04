@@ -5,6 +5,6 @@ namespace scanner {
 struct PayloadHostReview {
     bool available{},stable{},managed{};size_t bytes{},resources{},images{},arrays{};std::string reason;
 };
-PayloadHostReview ReviewPayloadHostFile(HANDLE process,ScanSummary& summary,const std::atomic<bool>& cancel,size_t byteLimit=8*1024*1024);
+__declspec(noinline) PayloadHostReview ReviewPayloadHostFile(HANDLE process,ScanSummary& summary,const std::atomic<bool>& cancel,size_t byteLimit=32*1024*1024);
 void ReviewRunningPayloadHosts(ScanSummary& summary,const std::atomic<bool>& cancel);
 }

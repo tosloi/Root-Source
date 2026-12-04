@@ -81,6 +81,15 @@ inline ClrChunkResult InspectClrPayloadChunks(std::string_view bytes,const std::
             auto r=offsets[1]+(row-1)*sizes[1];return strings.String(tables.U(r+scope,strIndex))=="String"&&strings.String(tables.U(r+scope+strIndex,strIndex))=="System";};
         auto arrayField=[&](uint32_t token){const auto row=token&0xffffff;if(token>>24!=4||!row||row>rows[4])return false;
             auto r=offsets[4]+(row-1)*sizes[4];return (tables.U(r,2)&0x10)&&blobs.Blob(tables.U(r+2+strIndex,blobIndex))==std::string_view("\x06\x1d\x0e",3);};
+        auto concatArity=[&](uint32_t token)->unsigned{
+            const auto row=token&0xffffff;if(token>>24!=10||!row||row>rows[10])return 0;
+            const auto parentSize=coded({2,1,26,6,27},3);const auto at=offsets[10]+(row-1)*sizes[10];const auto parent=tables.U(at,parentSize);
+            if((parent&7)!=1||!stringType(0x01000000u|(parent>>3))||strings.String(tables.U(at+parentSize,strIndex))!="Concat")return 0;
+            const auto signature=blobs.Blob(tables.U(at+parentSize+strIndex,blobIndex));
+            if(signature.size()<5||signature[0]!=0||signature[1]<2||signature[1]>4||signature[2]!=0x0e||signature.size()!=size_t(signature[1])+3)return 0;
+            for(size_t i=3;i<signature.size();++i)if(signature[i]!=0x0e)return 0;
+            return static_cast<unsigned char>(signature[1]);
+        };
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);size_t work=0;
         for(uint32_t method=1;method<=rows[6];++method){
             if(cancel.load()||std::chrono::steady_clock::now()>=deadline){++result.limited;result.complete=false;result.reason="CLR time/cancellation limit";break;}
@@ -116,22 +125,36 @@ inline ClrChunkResult InspectClrPayloadChunks(std::string_view bytes,const std::
                     if(local&&*local>=localCount)throw std::runtime_error("CLR array local index");
                     if(maxStack<(local?3u:4u))throw std::runtime_error("CLR array stack bound");
                     auto loadLocal=[&](){skipNop();auto op=code.U(pc++,1);uint32_t slot=UINT32_MAX;if(op>=6&&op<=9)slot=op-6;else if(op==0x11)slot=code.U(pc++,1);if(!local||slot!=*local)throw std::runtime_error("CLR array local relationship");};
-                    std::vector<std::optional<std::string>> parts(count);size_t total=0;
+                    std::vector<std::optional<std::string>> parts(count);size_t total=0,concats=0;
                     for(uint32_t i=0;i<count;++i){if(cancel.load()||std::chrono::steady_clock::now()>=deadline){++result.limited;throw std::runtime_error("CLR array time/cancellation limit");}if(local)loadLocal();else{skipNop();if(code.U(pc++,1)!=0x25)throw std::runtime_error("unsupported CLR array stack use");}const auto slot=integer();
-                        skipNop();if(slot>=count||parts[slot]||code.U(pc++,1)!=0x72)throw std::runtime_error("CLR array index/string operation");const auto token=code.U(pc,4);pc+=4;
-                        if(token>>24!=0x70)throw std::runtime_error("CLR user-string token type");auto value=user.UserString(token&0xffffff);
-                        // Encoding expands bytes: permit a 4 MiB encoded array
-                        // while retaining the independent 2 MiB decoded cap.
-                        if(value.size()>4*1024*1024-total||value.size()>8*1024*1024-work)throw std::runtime_error("CLR string assembly byte bound");
-                        total+=value.size();work+=value.size();parts[slot]=std::move(value);skipNop();if(code.U(pc++,1)!=0xa2)throw std::runtime_error("unsupported CLR array store");}
+                        if(slot>=count||parts[slot])throw std::runtime_error("CLR array index/string operation");
+                        std::vector<std::string> values;size_t expressions=0;
+                        for(;;){
+                            skipNop();const auto op=code.U(pc,1);if(op==0xa2)break;
+                            if(++expressions>64)throw std::runtime_error("CLR literal-expression instruction bound");
+                            if(op==0x72){++pc;const auto token=code.U(pc,4);pc+=4;if(token>>24!=0x70)throw std::runtime_error("CLR user-string token type");
+                                auto value=user.UserString(token&0xffffff);if(value.size()>8*1024*1024-work)throw std::runtime_error("CLR literal byte bound");
+                                work+=value.size();values.push_back(std::move(value));
+                                if(values.size()>16||values.size()+(local?2u:3u)>maxStack)throw std::runtime_error("CLR literal stack bound");
+                            }else if(op==0x28){++pc;const auto arity=concatArity(code.U(pc,4));pc+=4;
+                                if(!arity||values.size()<arity)throw std::runtime_error("unsupported CLR call in literal expression");
+                                size_t size=0;for(size_t n=values.size()-arity;n<values.size();++n){if(values[n].size()>4*1024*1024-size)throw std::runtime_error("CLR concatenation extent");size+=values[n].size();}
+                                if(size>8*1024*1024-work||size>4*1024*1024-total)throw std::runtime_error("CLR concatenation work bound");work+=size;
+                                std::string joined;joined.reserve(size);for(size_t n=values.size()-arity;n<values.size();++n)joined+=values[n];
+                                values.resize(values.size()-arity);values.push_back(std::move(joined));++concats;
+                            }else throw std::runtime_error("unsupported CLR literal expression");
+                        }
+                        if(values.size()!=1||values[0].size()>4*1024*1024-total)throw std::runtime_error("CLR literal result/array byte bound");
+                        total+=values[0].size();parts[slot]=std::move(values[0]);++pc;}
                     if(local)loadLocal();skipNop();if(code.U(pc++,1)!=0x80||!arrayField(code.U(pc,4)))throw std::runtime_error("CLR static array field/signature");const auto field=code.U(pc,4)&0xffffff;pc+=4;
                     if(++arrays>16)throw std::runtime_error("CLR array count bound");std::string joined;joined.reserve(total);for(const auto& value:parts)joined+=*value;
                     auto decoded=DecodePayloadBase64(joined,cancel,2*1024*1024,deadline);if(decoded.limited){++result.limited;throw std::runtime_error("CLR decoding bound");}
                     if(!decoded.valid)continue;
-                    if(const auto native=ValidateEmbeddedPe(decoded.bytes))pending.push_back({{"CLR fixed string array / Base64 native file",0,native.extent,native.dll},method,field,count});
+                    const auto route=std::string("CLR fixed string array / ")+(concats?"typed literal String.Concat / ":"");
+                    if(const auto native=ValidateEmbeddedPe(decoded.bytes))pending.push_back({{route+"Base64 native file",0,native.extent,native.dll},method,field,count});
                     else if(IsPngPayload(decoded.bytes)){const auto png=InspectEmbeddedPayload(decoded.bytes,cancel,8*1024*1024);
                         if(!png.complete){result.complete=false;result.reason="CLR decoded PNG incomplete: "+png.reason;}
-                        for(auto found:png.findings){found.route="CLR fixed string array / Base64 / "+found.route;if(pending.size()>=32)throw std::runtime_error("CLR result count bound");pending.push_back({std::move(found),method,field,count});}}
+                        for(auto found:png.findings){found.route=route+"Base64 / "+found.route;if(pending.size()>=32)throw std::runtime_error("CLR result count bound");pending.push_back({std::move(found),method,field,count});}}
                 }
                 if(!ended)throw std::runtime_error("CLR initializer contains unsupported IL or trailing bytes");
                 result.arrays+=arrays;

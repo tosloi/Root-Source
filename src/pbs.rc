@@ -1,14 +1,39 @@
 101 ICON "../assets/root.ico"
-201 RCDATA "../assets/fonts/Poppins-Regular.ttf"
-202 RCDATA "../assets/fonts/Poppins-Bold.ttf"
-203 RCDATA "../assets/fonts/Poppins-SemiBold.ttf"
-301 RCDATA "report/report.html"
 
-302 RCDATA "../assets/summer-oak.rgba"
 
-401 RCDATA "../assets/webui/index.html"
-402 RCDATA "../assets/webui/styles.css"
-403 RCDATA "../assets/webui/native.css"
-404 RCDATA "../assets/webui/app.js"
 
 405 RCDATA "../assets/root-icon.png"
+
+406 RCDATA "../assets/root-tree-fill.webp"
+
+// Preserve bundled BSD notices even when the executable is copied by itself.
+407 RCDATA "../THIRD-PARTY-NOTICES.txt"
+
+// Descriptive Windows version metadata. This is not a publisher signature.
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "Root Scanner\0"
+            VALUE "FileDescription", "Root Minecraft Screenshare Scanner\0"
+            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "InternalName", "Root\0"
+            VALUE "OriginalFilename", "Root.exe\0"
+            VALUE "ProductName", "Root Scanner\0"
+            VALUE "ProductVersion", "1.0.0.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

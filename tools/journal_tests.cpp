@@ -213,6 +213,12 @@ int main() {
         };
         memcpy(sparseBytes + 256, stackOpcodes, sizeof(stackOpcodes));
 
+        // Benign stack stores in executable memory must not establish obfuscation.
+        void* ordinaryStack = VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE);
+        if(!ordinaryStack)throw std::runtime_error("ordinary stack fixture allocation failed");
+        memset(ordinaryStack,0,4096);
+        const BYTE ordinaryWrites[]={0xC7,0x44,0x24,0x20,1,0,0,0,0xC7,0x44,0x24,0x28,2,0,0,0};
+        memcpy(ordinaryStack,ordinaryWrites,sizeof(ordinaryWrites));
         // 5f. Allocate region with raw Java .class bytecode (0xCAFEBABE, Java 21, with cheat token "aimassist" and "defineHiddenClass")
         void* fakeClassBytes = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!fakeClassBytes) throw std::runtime_error("VirtualAlloc fakeClassBytes failed");
@@ -334,7 +340,7 @@ int main() {
         bool foundVP = false;
         bool foundRegionHooking = false;
         bool foundShellcode = false;
-        bool foundCheatRender = false;
+        bool foundRenderContext = false;
         bool foundJNativeHook = false;
         bool foundJvmInjection = false;
         bool foundJnic = false;
@@ -363,6 +369,8 @@ int main() {
         bool foundHiddenClass = false;
 
         for (const auto& d : summary.detections) {
+            if(d.message=="Stack-String Obfuscation in Unbacked Memory")throw std::runtime_error("Stack writes alone promoted to obfuscation");
+            if(d.message=="Native export redirects to private/mapped executable memory (review)")throw std::runtime_error("Uncorroborated native route promoted to cheat finding");
             if (d.message.find("Unbacked executable PE image") != std::string::npos) foundUnbackedPe = true;
             if (d.message.find("In-memory JAR archive") != std::string::npos) foundInjectedJar = true;
             if (d.message.find("Deleted .jar file record") != std::string::npos) foundDeletedJar = true;
@@ -372,9 +380,10 @@ int main() {
             if (d.message == "Generic VP Cheat") foundVP = true;
             if (d.message == "Generic Region Hooking") foundRegionHooking = true;
             if (d.message == "Generic Shellcode Injection") foundShellcode = true;
-            if (d.message == "Generic Cheat Render") foundCheatRender = true;
+            if (d.message == "Generic Cheat Render" || d.message == "Generic Game Cheat Render" || d.message == "Generic UI A")
+                throw std::runtime_error("Rendering-library text falsely promoted to cheat/injection finding");
             if (d.message == "Generic Clicker (JNativeHook)") foundJNativeHook = true;
-            if (d.message == "Generic JVM/JVMTI Injection") foundJvmInjection = true;
+            if (d.message == "Generic JVM/JVMTI Injection") throw std::runtime_error("JVMTI API text alone promoted to injection");
             if (d.message == "Jnic Obfuscator Functions") foundJnic = true;
             if (d.message == "Generic Cheat T") foundCheatT = true;
             if (d.message == "Generic Modifications") foundModifications = true;
@@ -422,6 +431,8 @@ int main() {
         }
 
         for (const auto& note : summary.notes) {
+            if(note.find("Rendering-library text observed")!=std::string::npos)foundRenderContext=true;
+            if(note.find("JVM/JVMTI API text observed")!=std::string::npos)foundJvmInjection=true;
             if (note.find("Deleted .jar file record") != std::string::npos) foundDeletedJar = true;
             if (note.find("Renamed .dll file record") != std::string::npos) foundRenamedDll = true;
             if (note.find("Deleted .png file record") != std::string::npos) foundDeletedPng = true;
@@ -443,9 +454,9 @@ int main() {
         if (!foundVP) throw std::runtime_error("Failed to detect Generic VP Cheat");
         if (!foundRegionHooking) throw std::runtime_error("Failed to detect Generic Region Hooking");
         if (!foundShellcode) throw std::runtime_error("Failed to detect Generic Shellcode Injection");
-        if (!foundCheatRender) throw std::runtime_error("Failed to detect Generic Cheat Render");
+        if (!foundRenderContext) throw std::runtime_error("Rendering-library context missing");
         if (!foundJNativeHook) throw std::runtime_error("Failed to detect Generic Clicker (JNativeHook)");
-        if (!foundJvmInjection) throw std::runtime_error("Failed to detect Generic JVM/JVMTI Injection");
+        if (!foundJvmInjection) throw std::runtime_error("JVM/JVMTI API context missing");
         if (!foundJnic) throw std::runtime_error("Failed to detect Jnic Obfuscator Functions");
         if (!foundCheatT) throw std::runtime_error("Failed to detect Generic Cheat T");
         if (!foundModifications) throw std::runtime_error("Failed to detect Generic Modifications");
@@ -463,6 +474,10 @@ int main() {
         if (!foundDirectSyscall) throw std::runtime_error("Failed to detect Direct Syscall Evasion");
         if (!foundHeaderStrippedPe) throw std::runtime_error("Failed to detect Header-Stripped Manual-Mapped PE");
         if (!foundSparseCheatString) throw std::runtime_error("Failed to detect Obfuscated Cheat String (Delimited / Sparse Character Sequence)");
+        bool ordinaryContext=false;for(const auto& note:summary.notes)
+            ordinaryContext|=note.find("stack-write opcode patterns")!=std::string::npos;
+        VirtualFree(ordinaryStack,0,MEM_RELEASE);
+        if(!ordinaryContext)throw std::runtime_error("Ordinary stack patterns missing from context");
         if (!foundStackString) throw std::runtime_error("Failed to detect Stack-String Obfuscation");
         if (!foundClassBytecode) throw std::runtime_error("Failed to detect In-Memory Java Class Injection");
         if (!foundBytecodeMapper) throw std::runtime_error("Failed to detect In-Memory Java Bytecode Mapper");

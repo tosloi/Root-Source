@@ -1,3 +1,7 @@
+#ifdef ROOT_USE_VMP
+#include "scanner/UserSignatures.hpp"
+#include "protection/Integrity.hpp"
+#endif
 #include "scanner/JvmCodeCapabilities.hpp"
 #include "scanner/ModScanner.hpp"
 #include "mod_fixtures.hpp"
@@ -62,6 +66,12 @@ std::string Fixture(const std::string& mode){
 }
 }
 int main(){try{
+#ifdef ROOT_USE_VMP
+ if(!protection::Initialize()||!protection::Healthy())return 10;
+ struct StopProtection{~StopProtection(){protection::Shutdown();}} stopProtection;
+ if(scanner::UserSignatures.size()!=1005)return 11;
+#endif
+
     using namespace scanner;unsigned count=0;auto expect=[&](bool ok,const char* label){++count;if(!ok)throw std::runtime_error(label);};
     expect(JvmInvocationRoles({"example/Lookup","defineHiddenClass","([B)Ljava/lang/Class;"})==JvmNoRole,"name-only lookalike is not a typed API");
     expect(JvmInvocationRoles({"java/lang/System","load","()V"})==JvmNoRole,"descriptor must match the API");
@@ -78,15 +88,25 @@ int main(){try{
         const auto path=fixture.root/L"mods"/filename;std::vector<std::filesystem::path> archives{path};ScanSummary result;std::atomic<bool> cancel=false;
         ScanMods("javaw.exe",result,cancel,nullptr,nullptr,&archives);
         std::vector<Detection> codeFindings;for(const auto& d:result.detections)if(d.message.find(" in one method (review)")!=std::string::npos)codeFindings.push_back(d);
+        std::vector<std::string> loaderContext;
+        for(const auto& note:result.notes)if(note.find("Bytecode acquisition/decoding and class definition in one method (review)")!=std::string::npos)loaderContext.push_back(note);
+        for(const auto& d:result.detections)expect(d.message!="Bytecode acquisition/decoding and class definition in one method (review)","generic loader capability retained only as context");
         const bool positive=std::string(mode)=="acquire"||std::string(mode)=="native"||std::string(mode)=="transform"||std::string(mode)=="handler"||std::string(mode)=="dead-tail"||std::string(mode)=="dead-legacy"||
             std::string(mode)=="attach"||std::string(mode)=="attach-path"||std::string(mode)=="attach-framework"||std::string(mode)=="source-delete";
         bool falseLegacy=false;for(const auto& finding:result.detections)falseLegacy|=finding.message=="Detected Java Bytecode Mapper / Class Injection Routine"||
             finding.message=="Detected Dynamic JVM Attach Routine in Mod"||finding.message=="Detected Anti-Forensics Log Tampering in Mod";
         expect(!falseLegacy,"constant-pool text cannot attest mapping, successful attach or log deletion");
-        if(positive){expect(codeFindings.size()==1,"typed reachable invocation combination recovered");expect(codeFindings[0].severity==Severity::Suspicious,"static method evidence remains review");
+        if(!loaderContext.empty()){
+            expect(positive&&loaderContext.size()==1&&codeFindings.empty(),"generic loader recovered without a finding");
+            expect(loaderContext[0].find("method inspect")!=std::string::npos,"loader method provenance retained");
+        }else if(positive){expect(codeFindings.size()==1,"typed reachable invocation combination recovered");expect(codeFindings[0].severity==Severity::Suspicious,"static method evidence remains review");
             expect(codeFindings[0].evidence.find("method inspect")!=std::string::npos,"method provenance retained");}
         else expect(codeFindings.empty(),"unused/operand/unreachable/malformed references do not become call findings");
         bool coverage=false;for(const auto& note:result.notes)coverage|=note.starts_with("Instruction-based archive review:");expect(coverage,"code inspection coverage recorded");
     }
-    std::cout<<"PASS "<<count<<" typed JVM API, real Code-attribute, archive routing, unused-reference and reachability checks; fixtures not executed\n";return 0;
+    
+#ifdef ROOT_USE_VMP
+ if(!protection::VerifyNow()||!protection::Healthy())return 14;
+#endif
+ std::cout<<"PASS "<<count<<" typed JVM API, real Code-attribute, archive routing, unused-reference and reachability checks; fixtures not executed\n";return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}

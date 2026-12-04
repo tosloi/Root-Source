@@ -1,6 +1,7 @@
 #include "scanner/ArchivePayloadEvidence.hpp"
 #include "scanner/ArchiveResourceReferences.hpp"
 #include "scanner/ModScanner.hpp"
+#include "embedded_payload_fixtures.hpp"
 #include "miniz.h"
 #include <Windows.h>
 #include <fstream>
@@ -23,7 +24,7 @@ int main(){try{
     const auto root=std::filesystem::temp_directory_path()/(L"RootResourceFixture-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
     expect(std::filesystem::create_directory(root),"fresh owned fixture directory");const auto jar=root/L"resources.jar";
     struct Clean{std::filesystem::path file,root,late;~Clean(){std::error_code e;std::filesystem::remove(file,e);if(!late.empty())std::filesystem::remove(late,e);std::filesystem::remove(root,e);}}cleanup{jar,root};
-    auto payload=native+"driplite_fixture_marker";auto capability=native+"JNI_GetCreatedJavaVMs Agent_OnAttach keyauth";
+    auto payload=payload_fixture::Native()+"driplite_fixture_marker";auto capability=payload_fixture::Native()+"JNI_GetCreatedJavaVMs Agent_OnAttach keyauth";
     mz_zip_archive nested{};expect(mz_zip_writer_init_heap(&nested,0,1024)!=0,"owned nested zip");
     expect(mz_zip_writer_add_mem(&nested,"assets/normal.png",payload.data(),payload.size(),MZ_BEST_COMPRESSION)!=0,"nested hidden native candidate");
     void* nestedBytes{};size_t nestedSize{};expect(mz_zip_writer_finalize_heap_archive(&nested,&nestedBytes,&nestedSize)!=0,"nested zip finalized");mz_zip_writer_end(&nested);
@@ -48,7 +49,12 @@ int main(){try{
         capabilityFalse|=d.message.find("natives/ordinary.dll")!=d.message.npos;
         classRecovered|=d.message=="Detected mod ghost client: Arctic";
         if(d.message.starts_with("Embedded native client indicator"))expect(d.severity==Severity::Suspicious,"static native marker is review evidence");}
-    expect(hidden,"native bytes hidden in PNG resource routed to review");expect(renamed,"common library name cannot suppress embedded content");expect(inner,"zip under image extension inspected recursively");expect(!capabilityFalse,"JNI/agent-only library stays contextual");
+    for(const auto& note:result.notes){
+        renamed|=note.find("natives/LWJGL.DLL")!=note.npos&&note.find("static naming/capability")!=note.npos;
+        classRecovered|=note.find("Detected mod ghost client: Arctic")!=note.npos&&note.find("com/arctic/yourmod/Fixture")!=note.npos;
+    }
+    for(const auto& d:result.detections)expect(!d.message.starts_with("Embedded native client indicator")&&!d.message.starts_with("Detected mod ghost"),"native marker/name alone not a cheat finding");
+    expect(hidden,"validated native bytes under PNG extension routed to review");expect(renamed,"ordinary native resource inspected without a marker verdict");expect(inner,"zip under image extension inspected recursively");expect(!capabilityFalse,"JNI/agent-only library stays contextual");
     expect(classRecovered,"class internal name recovered despite unrelated one-character resource name");
     // The referenced resources and their referencing class are deliberately
     // after more ordinary entries than the unreferenced sampling allowance.

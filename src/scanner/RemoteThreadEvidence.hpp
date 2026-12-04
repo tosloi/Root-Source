@@ -10,7 +10,7 @@ struct RemoteThreadEvidence {
     std::string selectedImage, targetImage;
     bool executablePrivatePe{};
 };
-inline bool CorrelatedRemoteThread(const RemoteThreadEvidence& e) {
+__declspec(noinline) inline bool CorrelatedRemoteThread(const RemoteThreadEvidence& e) {
     if (!e.selectedPid || e.selectedPid != e.targetPid || e.liveThreadPid != e.selectedPid ||
         !e.sourcePid || e.sourcePid == e.selectedPid || !e.processCreated ||
         e.eventTime < e.processCreated || e.threadCreated < e.processCreated ||

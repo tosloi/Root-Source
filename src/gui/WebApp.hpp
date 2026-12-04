@@ -13,6 +13,7 @@
 #include <future>
 #include <string>
 #include <vector>
+#include <functional>
 
 namespace gui {
 
@@ -28,10 +29,22 @@ private:
     static LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
     LRESULT HandleMessage(UINT message, WPARAM wparam, LPARAM lparam);
     void CreateWebView();
+    void StartMenu();
+    void ShowRuntimeFallback();
+    void LayoutRuntimeFallback();
+    void RetryRuntimeSetup();
+    static constexpr WORD RuntimeInstallId=2001,RuntimeCloseId=2002;
+    HWND m_runtimeText{},m_runtimeInstall{},m_runtimeClose{};
+    HFONT m_runtimeFont{};
+    bool m_runtimeInstalling{};
+    std::function<bool(HWND)> m_runtimeSetup;
+
     void HandleWebMessage(const std::wstring& message);
     void BeginScan();
     void PollNativeWork();
     void CompleteScan();
+    bool CheckIntegrity(bool full=true);
+    bool m_integrityStopped{};
     void NotifyPid(unsigned long pid);
     void NotifyProgress(int progress);
     void NotifyStatus(const std::string& status);
